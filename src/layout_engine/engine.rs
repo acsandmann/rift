@@ -3056,67 +3056,61 @@ impl LayoutEngine {
             }
         }
 
-        self.retile_workspaces.retain(|id| self.workspaces.workspaces.contains_key(*id));
-        let active = self.workspaces.active_workspace(space);
-        for (id, workspace) in self.workspaces.workspaces.iter() {
-            if workspace.space != space || Some(id) == active {
-                continue;
-            }
-            let tile_sizes = (self.retile_workspaces.remove(&id)
-                && window_store.workspace_window_count(id) != 0
-                && !matches!(workspace.layout_system, LayoutSystemKind::Floating(_)))
-            .then(|| {
-                self.calculate_workspace_layout(space, id, screen, gaps, stack_line)
-                    .into_iter()
-                    .map(|(wid, frame)| (wid, frame.size))
-                    .collect::<HashMap<_, _>>()
-            });
-
-            for wid in window_store.workspace_windows(id) {
-                let original_frame = get_window_frame(wid);
-                let floating = self.floating.is_floating(wid);
-                if floating && self.floating_positions.get(id, wid).is_none() {
-                    let candidate = original_frame.or_else(|| positions.get(&wid).copied());
-                    self.floating_positions.store_if_absent(
-                        id,
-                        wid,
-                        floating_frame(wid, candidate),
+        let mut tile_sizes = HashMap::default();
+        if !self.retile_workspaces.is_empty() {
+            self.retile_workspaces.retain(|id| self.workspaces.workspaces.contains_key(*id));
+            for (id, workspace) in self.workspaces.workspaces.iter() {
+                if workspace.space == space
+                    && self.retile_workspaces.remove(&id)
+                    && window_store.workspace_window_count(id) != 0
+                    && !matches!(workspace.layout_system, LayoutSystemKind::Floating(_))
+                {
+                    tile_sizes.extend(
+                        self.calculate_workspace_layout(space, id, screen, gaps, stack_line)
+                            .into_iter()
+                            .filter(|(wid, _)| window_store.workspace_for_window(*wid) == Some(id))
+                            .map(|(wid, frame)| (wid, frame.size)),
                     );
                 }
-
-                if window_store.is_temporarily_unavailable(wid) {
-                    continue;
-                }
-                let reference = original_frame
-                    .unwrap_or_else(|| CGRect::new(screen.origin, CGSize::new(500.0, 500.0)));
-                let resized = tile_sizes
-                    .as_ref()
-                    .and_then(|sizes| sizes.get(&wid))
-                    .filter(|&&size| size != reference.size)
-                    .filter(|_| {
-                        !floating
-                            && window_store.can_place_window(wid)
-                            && window_store.window(wid).is_some_and(|w| w.info.is_resizable)
-                    })
-                    .and_then(|&size| {
-                        HiddenWindowPlacement::calculate_resized(
-                            screen,
-                            reference,
-                            size,
-                            all_screens,
-                        )
-                    });
-                let (hidden_rect, location) = resized.unwrap_or_else(|| {
-                    HiddenWindowPlacement::calculate(
-                        screen,
-                        reference,
-                        HideCorner::BottomRight,
-                        all_screens,
-                    )
-                });
-                parked(wid, location, hidden_rect);
-                positions.insert(wid, hidden_rect);
             }
+        }
+
+        for wid in self.workspaces.windows_in_inactive_workspaces(window_store, space) {
+            let original_frame = get_window_frame(wid);
+            let floating = self.floating.is_floating(wid);
+            if floating
+                && let Some(id) = window_store.workspace_for_window(wid)
+                && self.floating_positions.get(id, wid).is_none()
+            {
+                let candidate = original_frame.or_else(|| positions.get(&wid).copied());
+                self.floating_positions.store_if_absent(id, wid, floating_frame(wid, candidate));
+            }
+
+            if window_store.is_temporarily_unavailable(wid) {
+                continue;
+            }
+            let reference = original_frame
+                .unwrap_or_else(|| CGRect::new(screen.origin, CGSize::new(500.0, 500.0)));
+            let resized = if let Some(&size) = tile_sizes.get(&wid)
+                && size != reference.size
+                && !floating
+                && window_store.can_place_window(wid)
+                && window_store.window(wid).is_some_and(|w| w.info.is_resizable)
+            {
+                HiddenWindowPlacement::calculate_resized(screen, reference, size, all_screens)
+            } else {
+                None
+            };
+            let (hidden_rect, location) = resized.unwrap_or_else(|| {
+                HiddenWindowPlacement::calculate(
+                    screen,
+                    reference,
+                    HideCorner::BottomRight,
+                    all_screens,
+                )
+            });
+            parked(wid, location, hidden_rect);
+            positions.insert(wid, hidden_rect);
         }
 
         // Membership survives native fullscreen; geometry never targets it.
@@ -3777,9 +3771,7 @@ impl LayoutEngine {
         self.native_layouts.remove(&source);
         self.native_layouts.remove(&destination);
         if self.workspaces[source].layout_system.window_participates(window)
-            && self.workspaces[source].active_layout().is_some_and(|layout| {
-                self.workspaces[source].layout_system.contains_window(layout, window)
-            })
+            && self.active_workspace_contains_window(self.workspaces[source].space, source, window)
         {
             self.retile_workspaces.insert(source);
         }

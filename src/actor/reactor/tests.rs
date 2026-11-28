@@ -4312,60 +4312,41 @@ fn move_and_follow_retiles_the_source_before_parking_it() {
 
 #[test]
 fn inactive_workspaces_keep_floating_and_unchanged_tile_sizes() {
-    for mode in [LayoutMode::Bsp, LayoutMode::Floating] {
-        let (mut apps, mut reactor) = test_context_with_workspace_count(2);
-        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
-        let space = SpaceId::new(1);
-        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
-        let floating = WindowId::new(1, 1);
-        let resident = WindowId::new(1, 2);
-        for window in [floating, resident] {
-            reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
-                workspace: WorkspaceSelector::Index(1),
-                follow: window == resident,
-                window_id: Some(window.idx.get().into()),
-            });
-            apps.simulate_until_quiet(&mut reactor);
-        }
-        if mode == LayoutMode::Bsp {
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
-            });
-            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
-            reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
-            apps.simulate_until_quiet(&mut reactor);
-        }
-        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
-        apps.simulate_until_quiet(&mut reactor);
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.make_app_and_settle(&mut reactor, 2, make_windows(2));
+    let floating = WindowId::new(2, 1);
+    let tiled = WindowId::new(2, 2);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+    let floating_size = apps.windows[&floating].frame.size;
 
-        let floating_size = apps.windows[&floating].frame.size;
-        if mode == LayoutMode::Floating {
-            // Converting a parked workspace must leave initial floating geometry
-            // to its first activation. The current size still comes from tiling.
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: Some(1),
-                mode,
-            });
-            apps.simulate_until_quiet(&mut reactor);
-        } else {
-            // Model a different size reported by an app after an AX write. An
-            // unrelated arrangement must leave this parked tile alone.
-            let mut observed = apps.windows[&resident].frame;
-            observed.size.width -= 40.;
-            apps.windows.get_mut(&resident).unwrap().frame = observed;
-            reactor.state.windows.window_mut(resident).unwrap().frame_monotonic = observed;
-        }
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    // Model an app reporting a different size after an AX write.
+    let mut observed = apps.windows[&tiled].frame;
+    observed.size.width -= 40.;
+    apps.windows.get_mut(&tiled).unwrap().frame = observed;
+    reactor.state.windows.window_mut(tiled).unwrap().frame_monotonic = observed;
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&floating].frame.size, floating_size);
+    assert_eq!(apps.windows[&tiled].frame.size, observed.size);
 
-        let resident_size = apps.windows[&resident].frame.size;
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Scrolling,
-        });
-        apps.simulate_until_quiet(&mut reactor);
-        assert_eq!(apps.windows[&floating].frame.size, floating_size, "{mode:?}");
-        assert_eq!(apps.windows[&resident].frame.size, resident_size, "{mode:?}");
-    }
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: Some(1),
+        mode: LayoutMode::Floating,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&floating].frame.size, floating_size);
+    assert_eq!(apps.windows[&tiled].frame.size, observed.size);
 }
 
 #[test]
