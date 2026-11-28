@@ -753,11 +753,13 @@ impl LayoutSystemKind {
         groups: &mut Vec<crate::layout_engine::engine::GroupContainerInfo>,
         selection_path_only: bool,
     ) -> Option<Vec<(WindowId, CGRect)>> {
+        let shown;
         let (forest, root, regions) = match self {
             Self::Traditional(system) => (&system.tiles, system.tiles.root(layout), None),
             Self::MasterStack(system) => {
-                let (root, master, stack) = system.region_roots(layout);
-                (&system.tiles, root, Some((master, stack)))
+                shown = system.shown(layout);
+                let (root, master, stack) = shown.region_roots(layout);
+                (&shown.tiles, root, Some((master, stack)))
             }
             _ => return None,
         };

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nix::libc::pid_t;
 use objc2_core_foundation::CGRect;
 use serde::{Deserialize, Serialize};
@@ -217,6 +219,26 @@ impl MasterStackLayoutSystem {
         self.tiles.tree.map[stack].layout.size = stack_size;
     }
 
+    /// Read geometry and command targets with vacant master slots filled by visible
+    /// windows. Apply edits by window ID to the original tree to preserve away slots.
+    pub(super) fn shown(&self, layout: LayoutId) -> Cow<'_, Self> {
+        let tiles = &self.tiles;
+        if tiles.inactive.is_empty() || {
+            let (_, master, _) = self.region_roots(layout);
+            tiles
+                .windows_from(master, Some(master), true)
+                .all(|window| tiles.window_participates(window))
+        } {
+            return Cow::Borrowed(self);
+        }
+        let mut shown = self.clone();
+        // Remove every away window, so none is promoted into the vacated master area.
+        for &window in &tiles.inactive {
+            shown.update(WindowChange::Remove(window));
+        }
+        Cow::Owned(shown)
+    }
+
     pub(super) fn region_roots(&self, layout: LayoutId) -> (NodeId, NodeId, NodeId) {
         let root = self.tiles.root(layout);
         let (master, stack) = self.tiles.map().region_pair(root).expect("master stack region pair");
@@ -371,6 +393,20 @@ impl MasterStackLayoutSystem {
     }
 
     pub fn promote_to_master(&mut self, layout: LayoutId) {
+        if let Cow::Owned(shown) = self.shown(layout) {
+            // An away master keeps its slot: promotion acts among the shown windows,
+            // swapping the focused window into the shown master area's last tile.
+            let (_, master, _) = shown.region_roots(layout);
+            let masters: Vec<_> = shown.tiles.windows_from(master, Some(master), true).collect();
+            if let Some(focused) = self.tiles.selected_window(layout)
+                && !masters.contains(&focused)
+                && let Some(&last) = masters.last()
+            {
+                self.tiles.swap_windows(layout, focused, last);
+                let _ = self.tiles.focus(layout, Focus::Select(focused));
+            }
+            return;
+        }
         let (_root, master, stack) = self.region_roots(layout);
         let Some((node, focused_wid)) = self.tiles.focused_leaf(layout) else {
             return;
@@ -401,10 +437,11 @@ impl MasterStackLayoutSystem {
     }
 
     pub fn swap_master_stack(&mut self, layout: LayoutId) {
-        let (_root, master, stack) = self.region_roots(layout);
+        let shown = self.shown(layout);
+        let (_root, master, stack) = shown.region_roots(layout);
         let (Some(master_wid), Some(stack_wid)) = (
-            self.focused_window_in_container(master),
-            self.focused_window_in_container(stack),
+            shown.focused_window_in_container(master),
+            shown.focused_window_in_container(stack),
         ) else {
             return;
         };
@@ -412,12 +449,13 @@ impl MasterStackLayoutSystem {
     }
 
     pub fn rotate_master_stack(&mut self, layout: LayoutId, backwards: bool) -> bool {
-        let (_, master, stack) = self.region_roots(layout);
-        let mut windows: Vec<_> = self
+        let shown = self.shown(layout);
+        let (_, master, stack) = shown.region_roots(layout);
+        let mut windows: Vec<_> = shown
             .tiles
             .windows_from(master, Some(master), true)
-            .chain(self.tiles.windows_from(stack, Some(stack), true))
-            .filter(|&window| self.tiles.window_participates(window))
+            .chain(shown.tiles.windows_from(stack, Some(stack), true))
+            .filter(|&window| shown.tiles.window_participates(window))
             .collect();
         if windows.len() < 2 {
             return false;
@@ -468,7 +506,7 @@ impl LayoutSystem for MasterStackLayoutSystem {
     fn remove_layout(&mut self, layout: LayoutId) { self.tiles.remove_layout(layout); }
 
     fn window_in_direction(&self, layout: LayoutId, direction: Direction) -> Option<WindowId> {
-        self.tiles.window_in_direction(layout, direction)
+        self.shown(layout).tiles.window_in_direction(layout, direction)
     }
 
     fn create_layout(&mut self) -> LayoutId {
@@ -491,9 +529,10 @@ impl LayoutSystem for MasterStackLayoutSystem {
         gaps: &crate::common::config::GapSettings,
         stack_line: crate::common::config::StackLineReserve,
     ) -> Vec<(WindowId, CGRect)> {
-        let (root, master, stack) = self.region_roots(layout);
+        let shown = self.shown(layout);
+        let (root, master, stack) = shown.region_roots(layout);
         super::tiles::project(
-            &self.tiles,
+            &shown.tiles,
             root,
             |active| super::tiles::project_root(root, Some((master, stack)), active),
             screen,
@@ -515,6 +554,16 @@ impl LayoutSystem for MasterStackLayoutSystem {
     }
 
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
+        if let Focus::Direction(_) = focus
+            && let Cow::Owned(mut shown) = self.shown(layout)
+        {
+            // Move among the shown windows, then select the target in the real tree.
+            let result = shown.tiles.focus(layout, focus);
+            if let Some(window) = result.window {
+                let _ = self.tiles.focus(layout, Focus::Select(window));
+            }
+            return result;
+        }
         self.tiles.focus(layout, focus)
     }
 
@@ -632,17 +681,14 @@ impl MasterStackLayoutSystem {
         direction: Direction,
     ) -> bool {
         self.window_participates(window)
-            && self
-                .tiles
-                .window_node(layout, window)
-                .is_some_and(|node| self.move_target(layout, node, direction).is_some())
+            && self.shown(layout).move_target(layout, window, direction).is_some()
     }
 
     fn move_selection(&mut self, layout: LayoutId, direction: Direction) -> bool {
-        let Some((node, focused)) = self.tiles.focused_leaf(layout) else {
+        let Some((_, focused)) = self.tiles.focused_leaf(layout) else {
             return false;
         };
-        let Some(target) = self.move_target(layout, node, direction) else {
+        let Some(target) = self.shown(layout).move_target(layout, focused, direction) else {
             return false;
         };
         if !self.tiles.swap_windows(layout, focused, target) {
@@ -655,9 +701,10 @@ impl MasterStackLayoutSystem {
     fn move_target(
         &self,
         layout: LayoutId,
-        node: NodeId,
+        window: WindowId,
         direction: Direction,
     ) -> Option<WindowId> {
+        let node = self.tiles.window_node(layout, window)?;
         let (_, master, stack) = self.region_roots(layout);
         let map = self.tiles.map();
         let in_master = node.ancestors(map).any(|ancestor| ancestor == master);
@@ -800,6 +847,149 @@ mod tests {
         assert_eq!(restored.container_tree(layout), after);
     }
 
+    /// Master-stack with `count` windows, added in order (the newest takes master).
+    fn master_stack(master_count: usize, count: u32) -> (MasterStackLayoutSystem, LayoutId) {
+        let mut system = MasterStackLayoutSystem::new(MasterStackSettings {
+            master_count,
+            ..Default::default()
+        });
+        let layout = system.create_layout();
+        for window in (1..=count).map(w) {
+            system.update(WindowChange::Add(layout, window, None));
+        }
+        (system, layout)
+    }
+
+    /// Four windows with the master away: returns the away master and the stack in
+    /// order (its first window is the one shown in the master area).
+    fn away_master_fixture() -> (MasterStackLayoutSystem, LayoutId, WindowId, Vec<WindowId>) {
+        let (mut system, layout) = master_stack(1, 4);
+        let (_, master, stack) = system.region_roots(layout);
+        let away = system.tiles.windows_from(master, Some(master), true).next().unwrap();
+        let stack: Vec<_> = system.tiles.windows_from(stack, Some(stack), true).collect();
+        system.set_window_participation(away, false);
+        (system, layout, away, stack)
+    }
+
+    fn layout_frames(
+        system: &MasterStackLayoutSystem,
+        layout: LayoutId,
+    ) -> Vec<(WindowId, CGRect)> {
+        use objc2_core_foundation::{CGPoint, CGSize};
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 1000.0));
+        let gaps = crate::common::config::GapSettings::default();
+        system.calculate_layout(
+            layout,
+            screen,
+            0.0,
+            &Default::default(),
+            &gaps,
+            Default::default(),
+        )
+    }
+
+    fn in_master_area(system: &MasterStackLayoutSystem, layout: LayoutId) -> Vec<WindowId> {
+        let frames = layout_frames(system, layout);
+        frames.iter().filter(|(_, f)| f.origin.x == 0.0).map(|(wid, _)| *wid).collect()
+    }
+
+    #[test]
+    fn commands_target_the_window_shown_in_the_master_area() {
+        let (system, layout, _, stack) = away_master_fixture();
+        assert_eq!(in_master_area(&system, layout), vec![stack[0]]);
+
+        // Focus left from the stack reaches the window drawn in the master area.
+        let mut focus = system.clone();
+        let _ = focus.focus(layout, Focus::Select(stack[1]));
+        assert_eq!(
+            focus.focus(layout, Focus::Direction(Direction::Left)).window,
+            Some(stack[0])
+        );
+        assert_eq!(focus.selected_window(layout), Some(stack[0]));
+        // And right from it reaches the stack.
+        assert!(focus.focus(layout, Focus::Direction(Direction::Right)).window.is_some());
+        assert_ne!(focus.selected_window(layout), Some(stack[0]));
+
+        // Moving a stack window left swaps it into the master area.
+        let mut moved = system.clone();
+        let _ = moved.focus(layout, Focus::Select(stack[1]));
+        assert!(
+            moved
+                .edit_layout(layout, LayoutEdit::Move {
+                    direction: Direction::Left,
+                    has_display_neighbor: false,
+                })
+                .changed()
+        );
+        assert_eq!(in_master_area(&moved, layout), vec![stack[1]]);
+
+        // Moving the master-area window right swaps it into the stack.
+        let mut moved = system.clone();
+        let _ = moved.focus(layout, Focus::Select(stack[0]));
+        assert!(moved.can_move_window(layout, stack[0], Direction::Right));
+        assert!(
+            moved
+                .edit_layout(layout, LayoutEdit::Move {
+                    direction: Direction::Right,
+                    has_display_neighbor: false,
+                })
+                .changed()
+        );
+        assert_ne!(in_master_area(&moved, layout), vec![stack[0]]);
+
+        // Swapping master and stack exchanges the shown master with the stack.
+        let mut swapped = system.clone();
+        swapped.swap_master_stack(layout);
+        assert_ne!(in_master_area(&swapped, layout), vec![stack[0]]);
+    }
+
+    #[test]
+    fn promotion_never_takes_the_away_masters_slot() {
+        let (system, layout, away, stack) = away_master_fixture();
+        let before = layout_frames(&system, layout);
+
+        // Promoting the window already shown in the master area changes nothing.
+        let mut promoted = system.clone();
+        let _ = promoted.focus(layout, Focus::Select(stack[0]));
+        promoted.promote_to_master(layout);
+        assert_eq!(layout_frames(&promoted, layout), before);
+        promoted.set_window_participation(away, true);
+        assert_eq!(
+            in_master_area(&promoted, layout),
+            vec![away],
+            "the master returns to its slot"
+        );
+
+        // Promoting another stack window shows it in the master area; the away master
+        // still gets its slot back on return.
+        let mut promoted = system.clone();
+        let _ = promoted.focus(layout, Focus::Select(stack[1]));
+        promoted.promote_to_master(layout);
+        assert_eq!(in_master_area(&promoted, layout), vec![stack[1]]);
+        promoted.set_window_participation(away, true);
+        assert_eq!(
+            in_master_area(&promoted, layout),
+            vec![away],
+            "the master returns to its slot"
+        );
+    }
+
+    #[test]
+    fn away_master_is_replaced_until_it_returns() {
+        for master_count in [1, 2] {
+            let (mut system, layout) = master_stack(master_count, 5);
+            let original = layout_frames(&system, layout);
+            let away = in_master_area(&system, layout)[0];
+
+            system.set_window_participation(away, false);
+            assert_eq!(in_master_area(&system, layout).len(), master_count);
+            assert!(layout_frames(&system, layout).iter().all(|(window, _)| *window != away));
+
+            system.set_window_participation(away, true);
+            assert_eq!(layout_frames(&system, layout), original);
+        }
+    }
+
     #[test]
     fn master_count_moves_a_complete_nested_group_without_flattening_it() {
         use crate::layout_engine::WindowDropAction;
@@ -816,7 +1006,7 @@ mod tests {
                 system.edit(layout, LayoutEdit::Drop { source, target: w(2), action }).changed()
             );
         }
-        system.focus(layout, Focus::Select(w(2))).handled;
+        let _ = system.focus(layout, Focus::Select(w(2)));
         let before = system.container_tree(layout);
         let group = &before.children[1].children[0];
         assert!(group.children.iter().any(|child| child.children.len() == 2));
