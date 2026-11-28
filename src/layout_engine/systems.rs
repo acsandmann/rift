@@ -753,9 +753,8 @@ impl LayoutSystemKind {
             Self::Traditional(system) => (&system.tiles, system.tiles.root(layout), None),
             Self::MasterStack(system) => {
                 shown = system.shown(layout);
-                let system = shown.system();
-                let (root, master, stack) = system.region_roots(layout);
-                (&system.tiles, root, Some((master, stack)))
+                let (root, master, stack) = shown.region_roots(layout);
+                (&shown.tiles, root, Some((master, stack)))
             }
             _ => return None,
         };

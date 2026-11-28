@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nix::libc::pid_t;
 use objc2_core_foundation::CGRect;
 use serde::{Deserialize, Serialize};
@@ -217,23 +219,24 @@ impl MasterStackLayoutSystem {
         self.tiles.tree.map[stack].layout.size = stack_size;
     }
 
-    /// The arrangement as shown; see [`Shown`].
-    pub(super) fn shown(&self, layout: LayoutId) -> Shown<'_> {
-        let (_, master, _) = self.region_roots(layout);
+    /// Read geometry and command targets with vacant master slots filled by visible
+    /// windows. Apply edits by window ID to the original tree to preserve away slots.
+    pub(super) fn shown(&self, layout: LayoutId) -> Cow<'_, Self> {
         let tiles = &self.tiles;
-        if tiles.inactive.is_empty()
-            || tiles
+        if tiles.inactive.is_empty() || {
+            let (_, master, _) = self.region_roots(layout);
+            tiles
                 .windows_from(master, Some(master), true)
                 .all(|window| tiles.window_participates(window))
-        {
-            return Shown::Tree(self);
+        } {
+            return Cow::Borrowed(self);
         }
         let mut shown = self.clone();
         // Remove every away window, so none is promoted into the vacated master area.
         for &window in &tiles.inactive {
             shown.update(WindowChange::Remove(window));
         }
-        Shown::WithoutAway(Box::new(shown))
+        Cow::Owned(shown)
     }
 
     pub(super) fn region_roots(&self, layout: LayoutId) -> (NodeId, NodeId, NodeId) {
@@ -390,7 +393,7 @@ impl MasterStackLayoutSystem {
     }
 
     pub fn promote_to_master(&mut self, layout: LayoutId) {
-        if let Shown::WithoutAway(shown) = self.shown(layout) {
+        if let Cow::Owned(shown) = self.shown(layout) {
             // An away master keeps its slot: promotion acts among the shown windows,
             // swapping the focused window into the shown master area's last tile.
             let (_, master, _) = shown.region_roots(layout);
@@ -435,7 +438,6 @@ impl MasterStackLayoutSystem {
 
     pub fn swap_master_stack(&mut self, layout: LayoutId) {
         let shown = self.shown(layout);
-        let shown = shown.system();
         let (_root, master, stack) = shown.region_roots(layout);
         let (Some(master_wid), Some(stack_wid)) = (
             shown.focused_window_in_container(master),
@@ -448,7 +450,6 @@ impl MasterStackLayoutSystem {
 
     pub fn rotate_master_stack(&mut self, layout: LayoutId, backwards: bool) -> bool {
         let shown = self.shown(layout);
-        let shown = shown.system();
         let (_, master, stack) = shown.region_roots(layout);
         let mut windows: Vec<_> = shown
             .tiles
@@ -505,7 +506,7 @@ impl LayoutSystem for MasterStackLayoutSystem {
     fn remove_layout(&mut self, layout: LayoutId) { self.tiles.remove_layout(layout); }
 
     fn window_in_direction(&self, layout: LayoutId, direction: Direction) -> Option<WindowId> {
-        self.shown(layout).system().tiles.window_in_direction(layout, direction)
+        self.shown(layout).tiles.window_in_direction(layout, direction)
     }
 
     fn create_layout(&mut self) -> LayoutId {
@@ -529,10 +530,9 @@ impl LayoutSystem for MasterStackLayoutSystem {
         stack_line: crate::common::config::StackLineReserve,
     ) -> Vec<(WindowId, CGRect)> {
         let shown = self.shown(layout);
-        let system = shown.system();
-        let (root, master, stack) = system.region_roots(layout);
+        let (root, master, stack) = shown.region_roots(layout);
         super::tiles::project(
-            &system.tiles,
+            &shown.tiles,
             root,
             |active| super::tiles::project_root(root, Some((master, stack)), active),
             screen,
@@ -555,7 +555,7 @@ impl LayoutSystem for MasterStackLayoutSystem {
 
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
         if let Focus::Direction(_) = focus
-            && let Shown::WithoutAway(mut shown) = self.shown(layout)
+            && let Cow::Owned(mut shown) = self.shown(layout)
         {
             // Move among the shown windows, then select the target in the real tree.
             let result = shown.tiles.focus(layout, focus);
@@ -697,13 +697,13 @@ impl MasterStackLayoutSystem {
         true
     }
 
-    /// Only [`Shown::move_target`] calls this, so targets come from the shown arrangement.
-    fn region_move_target(
+    fn move_target(
         &self,
         layout: LayoutId,
-        node: NodeId,
+        window: WindowId,
         direction: Direction,
     ) -> Option<WindowId> {
+        let node = self.tiles.window_node(layout, window)?;
         let (_, master, stack) = self.region_roots(layout);
         let map = self.tiles.map();
         let in_master = node.ancestors(map).any(|ancestor| ancestor == master);
@@ -745,40 +745,6 @@ impl MasterStackLayoutSystem {
         } else {
             None
         }
-    }
-}
-
-/// Master-stack as it is shown.
-///
-/// A window that is away (minimized, hidden with its app, native fullscreen, or an
-/// invalid AX identity) keeps its slot in the tree so it returns to the same place,
-/// but it takes no space and no master quota: the first `master_count` shown
-/// windows are the masters. Geometry and command targets are read from this view
-/// only; edits apply to the real tree by window id.
-pub(super) enum Shown<'a> {
-    /// No away window holds a master slot: the tree is what is shown.
-    Tree(&'a MasterStackLayoutSystem),
-    /// A copy of the tree with every away window removed.
-    WithoutAway(Box<MasterStackLayoutSystem>),
-}
-
-impl Shown<'_> {
-    pub(super) fn system(&self) -> &MasterStackLayoutSystem {
-        match self {
-            Shown::Tree(system) => system,
-            Shown::WithoutAway(system) => system,
-        }
-    }
-
-    fn move_target(
-        &self,
-        layout: LayoutId,
-        window: WindowId,
-        direction: Direction,
-    ) -> Option<WindowId> {
-        let system = self.system();
-        let node = system.tiles.window_node(layout, window)?;
-        system.region_move_target(layout, node, direction)
     }
 }
 
@@ -881,26 +847,22 @@ mod tests {
     }
 
     /// Master-stack with `count` windows, added in order (the newest takes master).
-    fn master_stack(
-        master_count: usize,
-        count: u32,
-    ) -> (MasterStackLayoutSystem, LayoutId, Vec<WindowId>) {
+    fn master_stack(master_count: usize, count: u32) -> (MasterStackLayoutSystem, LayoutId) {
         let mut system = MasterStackLayoutSystem::new(MasterStackSettings {
             master_count,
             ..Default::default()
         });
         let layout = system.create_layout();
-        let windows: Vec<_> = (1..=count).map(w).collect();
-        for &window in &windows {
+        for window in (1..=count).map(w) {
             system.update(WindowChange::Add(layout, window, None));
         }
-        (system, layout, windows)
+        (system, layout)
     }
 
     /// Four windows with the master away: returns the away master and the stack in
     /// order (its first window is the one shown in the master area).
     fn away_master_fixture() -> (MasterStackLayoutSystem, LayoutId, WindowId, Vec<WindowId>) {
-        let (mut system, layout, _) = master_stack(1, 4);
+        let (mut system, layout) = master_stack(1, 4);
         let (_, master, stack) = system.region_roots(layout);
         let away = system.tiles.windows_from(master, Some(master), true).next().unwrap();
         let stack: Vec<_> = system.tiles.windows_from(stack, Some(stack), true).collect();
@@ -1014,7 +976,7 @@ mod tests {
     #[test]
     fn away_master_is_replaced_until_it_returns() {
         for master_count in [1, 2] {
-            let (mut system, layout, _) = master_stack(master_count, 5);
+            let (mut system, layout) = master_stack(master_count, 5);
             let original = layout_frames(&system, layout);
             let away = in_master_area(&system, layout)[0];
 
