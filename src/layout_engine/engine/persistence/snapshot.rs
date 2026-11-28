@@ -253,6 +253,7 @@ impl PersistedLayout {
             scroll_boundary: None,
             native_layouts: HashMap::default(),
             native_reconcile_batch: None,
+            retile_workspaces: Default::default(),
             evicted: HashMap::default(),
             floating: self.floating,
             floating_positions: FloatingPositionStore::default(),

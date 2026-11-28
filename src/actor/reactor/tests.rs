@@ -4300,8 +4300,103 @@ fn move_and_follow_retiles_the_source_before_parking_it() {
         "source window kept its old tile: {parked:?}"
     );
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    let requests = apps.requests();
+    assert!(requests.iter().any(|request| {
+        matches!(request, Request::SetWindowFrames(frames, _, crate::actor::app::FrameMode::Position, ..)
+            if frames.iter().any(|(window, _)| *window == a))
+    }));
+    apps.simulate_events_for_requests(requests);
     apps.simulate_until_quiet(&mut reactor);
     assert_eq!(parked.size, apps.windows[&a].frame.size);
+}
+
+#[test]
+fn inactive_workspaces_keep_floating_and_unchanged_tile_sizes() {
+    for mode in [LayoutMode::Bsp, LayoutMode::Floating] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+        let space = SpaceId::new(1);
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+        let floating = WindowId::new(1, 1);
+        let resident = WindowId::new(1, 2);
+        for window in [floating, resident] {
+            reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(1),
+                follow: window == resident,
+                window_id: Some(window.idx.get().into()),
+            });
+            apps.simulate_until_quiet(&mut reactor);
+        }
+        if mode == LayoutMode::Bsp {
+            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                workspace: None,
+                mode,
+            });
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
+            reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+            apps.simulate_until_quiet(&mut reactor);
+        }
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+        apps.simulate_until_quiet(&mut reactor);
+
+        let floating_size = apps.windows[&floating].frame.size;
+        if mode == LayoutMode::Floating {
+            // Converting a parked workspace must leave initial floating geometry
+            // to its first activation. The current size still comes from tiling.
+            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                workspace: Some(1),
+                mode,
+            });
+            apps.simulate_until_quiet(&mut reactor);
+        } else {
+            // Model a different size reported by an app after an AX write. An
+            // unrelated arrangement must leave this parked tile alone.
+            let mut observed = apps.windows[&resident].frame;
+            observed.size.width -= 40.;
+            apps.windows.get_mut(&resident).unwrap().frame = observed;
+            reactor.state.windows.window_mut(resident).unwrap().frame_monotonic = observed;
+        }
+
+        let resident_size = apps.windows[&resident].frame.size;
+        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+            workspace: None,
+            mode: LayoutMode::Scrolling,
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(apps.windows[&floating].frame.size, floating_size, "{mode:?}");
+        assert_eq!(apps.windows[&resident].frame.size, resident_size, "{mode:?}");
+    }
+}
+
+#[test]
+fn closing_a_parked_scrolling_row_retiles_the_remaining_row() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    let a = WindowId::new(1, 1);
+    let b = WindowId::new(1, 2);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, a));
+    reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Right));
+    apps.simulate_until_quiet(&mut reactor);
+
+    let before = apps.windows[&a].frame;
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::WindowDestroyed(b));
+    apps.simulate_until_quiet(&mut reactor);
+    let parked = apps.windows[&a].frame;
+    assert!(parked.intersection(&screen).size.width <= 1.);
+    assert!(parked.size.height > before.size.height);
+    assert_eq!(parked.size.width, before.size.width);
+
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&a].frame.size, parked.size);
 }
 
 #[test]

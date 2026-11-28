@@ -4850,7 +4850,8 @@ impl Reactor {
             | LayoutEvent::WindowRemovedPreserveFloating(wid)
             | LayoutEvent::WindowSuspended(wid) => self
                 .assigned_space_for_window_id(*wid)
-                .or_else(|| self.layout_manager.layout_engine.space_with_window(*wid)),
+                .or_else(|| self.layout_manager.layout_engine.space_with_window(*wid))
+                .or_else(|| self.layout_manager.layout_engine.space_with_layout_member(*wid)),
             _ => None,
         };
         let membership_event = matches!(
