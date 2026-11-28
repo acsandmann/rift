@@ -4264,6 +4264,123 @@ fn stacking_dispatches_before_final_focus() {
 }
 
 #[test]
+fn move_and_follow_retiles_the_source_before_parking_it() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Bsp,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    let a = WindowId::new(1, 1);
+    let b = WindowId::new(1, 2);
+    // C already lives at the destination.
+    reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(1),
+        follow: false,
+        window_id: Some(3),
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    let before = apps.windows[&a].frame;
+    reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(1),
+        follow: true,
+        window_id: Some(2),
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    let spaces = reactor.query_workspaces(Some(space));
+    assert!(spaces[1].is_active);
+    let parked = apps.windows[&a].frame;
+    assert!(parked.intersection(&screen).size.width <= 1.);
+    assert!(apps.windows[&b].frame.intersection(&screen).size.width > 1.);
+    assert!(
+        parked.size != before.size,
+        "source window kept its old tile: {parked:?}"
+    );
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    let requests = apps.requests();
+    assert!(requests.iter().any(|request| {
+        matches!(request, Request::SetWindowFrames(frames, _, crate::actor::app::FrameMode::Position, ..)
+            if frames.iter().any(|(window, _)| *window == a))
+    }));
+    apps.simulate_events_for_requests(requests);
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(parked.size, apps.windows[&a].frame.size);
+}
+
+#[test]
+fn inactive_workspaces_keep_floating_and_unchanged_tile_sizes() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.make_app_and_settle(&mut reactor, 2, make_windows(2));
+    let floating = WindowId::new(2, 1);
+    let tiled = WindowId::new(2, 2);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+    let floating_size = apps.windows[&floating].frame.size;
+
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    // Model an app reporting a different size after an AX write.
+    let mut observed = apps.windows[&tiled].frame;
+    observed.size.width -= 40.;
+    apps.windows.get_mut(&tiled).unwrap().frame = observed;
+    reactor.state.windows.window_mut(tiled).unwrap().frame_monotonic = observed;
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&floating].frame.size, floating_size);
+    assert_eq!(apps.windows[&tiled].frame.size, observed.size);
+
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: Some(1),
+        mode: LayoutMode::Floating,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&floating].frame.size, floating_size);
+    assert_eq!(apps.windows[&tiled].frame.size, observed.size);
+}
+
+#[test]
+fn closing_a_parked_scrolling_row_retiles_the_remaining_row() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    let a = WindowId::new(1, 1);
+    let b = WindowId::new(1, 2);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, a));
+    reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Right));
+    apps.simulate_until_quiet(&mut reactor);
+
+    let before = apps.windows[&a].frame;
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::WindowDestroyed(b));
+    apps.simulate_until_quiet(&mut reactor);
+    let parked = apps.windows[&a].frame;
+    assert!(parked.intersection(&screen).size.width <= 1.);
+    assert!(parked.size.height > before.size.height);
+    assert_eq!(parked.size.width, before.size.width);
+
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&a].frame.size, parked.size);
+}
+
+#[test]
 fn workspace_switch_batches_all_window_positions_with_eui_enabled() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
