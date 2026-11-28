@@ -748,35 +748,29 @@ impl LayoutSystemKind {
         groups: &mut Vec<crate::layout_engine::engine::GroupContainerInfo>,
         selection_path_only: bool,
     ) -> Option<Vec<(WindowId, CGRect)>> {
-        let groups = tiles::GroupOutput { groups, selection_path_only };
-        match self {
-            Self::Traditional(system) => {
-                let root = system.tiles.root(layout);
-                Some(tiles::project(
-                    &system.tiles,
-                    root,
-                    |_| root,
-                    screen,
-                    stack_offset,
-                    constraints,
-                    gaps,
-                    stack_line,
-                    emit_frames,
-                    Some(groups),
-                ))
+        let shown;
+        let (forest, root, regions) = match self {
+            Self::Traditional(system) => (&system.tiles, system.tiles.root(layout), None),
+            Self::MasterStack(system) => {
+                shown = system.shown(layout);
+                let system = shown.system();
+                let (root, master, stack) = system.region_roots(layout);
+                (&system.tiles, root, Some((master, stack)))
             }
-            Self::MasterStack(system) => Some(system.project_groups(
-                layout,
-                screen,
-                stack_offset,
-                constraints,
-                gaps,
-                stack_line,
-                emit_frames,
-                groups,
-            )),
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(tiles::project(
+            forest,
+            root,
+            |active| tiles::project_root(root, regions, active),
+            screen,
+            stack_offset,
+            constraints,
+            gaps,
+            stack_line,
+            emit_frames,
+            Some(tiles::GroupOutput { groups, selection_path_only }),
+        ))
     }
 
     pub(crate) fn collect_group_containers(
