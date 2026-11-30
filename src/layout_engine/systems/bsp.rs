@@ -691,71 +691,6 @@ impl BspLayoutSystem {
         }
     }
 
-    /// Move the nearest matching split around the selection by `amount`.
-    pub(in crate::layout_engine) fn resize(
-        &mut self,
-        layout: LayoutId,
-        amount: f64,
-        orientation: ResizeOrientation,
-        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
-    ) -> EditResult {
-        let Some(mut node) = self.selection_of_layout(layout) else {
-            return EditResult::Unchanged;
-        };
-        while let Some(parent) = self.parent(node) {
-            if let NodeKind::Split {
-                orientation: split_orientation,
-                ratio,
-                children,
-                ..
-            } = *self.kind(parent)
-                && match orientation {
-                    ResizeOrientation::Horizontal => split_orientation == Orientation::Horizontal,
-                    ResizeOrientation::Vertical => split_orientation == Orientation::Vertical,
-                    ResizeOrientation::Smart => true,
-                }
-            {
-                // Step from the arranged share, so presses made past a window's
-                // size limit do not have to be undone one by one.
-                let from = self
-                    .arranged_ratio(layout, children, split_orientation, constraints)
-                    .unwrap_or(ratio);
-                let delta = (amount as f32) * if node == children[0] { 0.5 } else { -0.5 };
-                let next = (from + delta).clamp(0.05, 0.95);
-                let NodeKind::Split { ratio, .. } = self.kind_mut(parent) else {
-                    unreachable!("matched a split above");
-                };
-                return EditResult::from(std::mem::replace(ratio, next) != next);
-            }
-            node = parent;
-        }
-        EditResult::Unchanged
-    }
-
-    /// The first child's share of a split once size limits are applied.
-    fn arranged_ratio(
-        &self,
-        layout: LayoutId,
-        children: [NodeId; 2],
-        orientation: Orientation,
-        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
-    ) -> Option<f32> {
-        let state = *self.layouts.get(layout)?;
-        let (area, gaps) = state.split_area?;
-        let prepared = self.prepare_geometry(state.root, constraints, gaps);
-        if !children.iter().all(|child| prepared.contains_key(child)) {
-            return None;
-        }
-        let [first, second] = children.map(|child| {
-            let size = self.tile_slot(child, area, &prepared, gaps).size;
-            match orientation {
-                Orientation::Horizontal => size.width,
-                Orientation::Vertical => size.height,
-            }
-        });
-        (first + second > 0.0).then(|| (first / (first + second)) as f32)
-    }
-
     pub(in crate::layout_engine) fn insert_with_constraints(
         &mut self,
         layout: LayoutId,
@@ -994,6 +929,32 @@ impl BspLayoutSystem {
         self.select(leaf);
     }
 
+    fn resize_bounds(
+        &self,
+        layout: LayoutId,
+        split: NodeId,
+        children: [NodeId; 2],
+        orientation: Orientation,
+        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
+    ) -> Option<[f32; 2]> {
+        let state = self.layouts[layout];
+        let (area, gaps) = state.split_area.filter(|_| !constraints.is_empty())?;
+        let prepared = self.prepare_geometry(state.root, constraints, gaps);
+        prepared.get(&children[0])?;
+        prepared.get(&children[1])?;
+        let slot = self.tile_slot(split, area, &prepared, gaps);
+        let horizontal = orientation == Orientation::Horizontal;
+        let length = |size: CGSize| [size.height, size.width][usize::from(horizontal)];
+        let usable = length(slot.size) - gaps[usize::from(horizontal)];
+        // With two children, the endpoint allocations give the divider's reachable range.
+        (usable > 0.0).then(|| {
+            [0.05, 0.95].map(|ratio| {
+                let [first, _] = split_slots(slot, children, orientation, ratio, &prepared, gaps);
+                (length(first.size) / usable).clamp(0.05, 0.95) as f32
+            })
+        })
+    }
+
     fn tile_slot(
         &self,
         node: NodeId,
@@ -1202,44 +1163,29 @@ mod tests {
 
     #[test]
     fn resize_back_from_a_size_limit_takes_effect_at_once() {
-        let (mut system, layout) = tiled(&[101, 102]);
-        let constraints: HashMap<_, _> = [(w(101), WindowLayoutConstraints {
+        let (mut system, layout) = tiled(&[1, 2]);
+        let limits = [(w(1), WindowLayoutConstraints {
             is_resizable: true,
             min_width: 700.0,
             ..Default::default()
         })]
         .into_iter()
         .collect();
-        let screen = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1600.0, 900.0));
-        let gaps = Default::default();
-        system.prepare_split_area(layout, screen, &gaps);
-        let width = |system: &BspLayoutSystem| {
-            system
-                .calculate_layout(layout, screen, 0.0, &constraints, &gaps, Default::default())
-                .into_iter()
-                .find(|(window, _)| *window == w(102))
-                .unwrap()
-                .1
-                .size
-                .width
+        let size = CGSize::new(1600.0, 900.0);
+        system.prepare_split_area(layout, CGRect::new(CGPoint::ZERO, size), &Default::default());
+        assert!(system.focus(layout, Focus::Select(w(2))).handled);
+        let width = |system: &BspLayoutSystem, constraints: &_| {
+            calculate_frames(system, layout, size, constraints)[&w(2)].size.width.round()
         };
-        system.focus(layout, Focus::Select(w(102))).handled;
-        let resize = |system: &mut BspLayoutSystem, amount| {
-            system
-                .resize(layout, amount, ResizeOrientation::Horizontal, &constraints)
-                .discard();
-        };
-        // Keep growing long after 101 has stopped at its minimum.
-        for _ in 0..30 {
-            resize(&mut system, 0.05);
+        for (amount, expected) in [(1.0, 900.0), (1.0, 900.0), (-0.05, 860.0), (1.0, 900.0)] {
+            let edit = LayoutEdit::Resize {
+                amount,
+                orientation: ResizeOrientation::Horizontal,
+            };
+            system.edit_with_constraints(layout, edit, &limits).discard();
+            assert_eq!(width(&system, &limits), expected);
         }
-        assert!((width(&system) - 900.0).abs() < 1.0);
-        resize(&mut system, -0.05);
-        assert!(
-            width(&system) < 890.0,
-            "first step back did nothing: {}",
-            width(&system)
-        );
+        assert_eq!(width(&system, &Default::default()), 900.0);
     }
 
     #[test]
@@ -1700,6 +1646,17 @@ impl LayoutSystem for BspLayoutSystem {
     }
 
     fn edit_layout(&mut self, layout: LayoutId, edit: LayoutEdit) -> EditResult {
+        self.edit_with_constraints(layout, edit, &HashMap::default())
+    }
+}
+
+impl BspLayoutSystem {
+    pub(in crate::layout_engine) fn edit_with_constraints(
+        &mut self,
+        layout: LayoutId,
+        edit: LayoutEdit,
+        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
+    ) -> EditResult {
         match edit {
             LayoutEdit::Move {
                 direction,
@@ -1752,7 +1709,49 @@ impl LayoutSystem for BspLayoutSystem {
             }
             LayoutEdit::Group(GroupEdit::Unjoin) => EditResult::from(self.unjoin_selection(layout)),
             LayoutEdit::Resize { amount, orientation } => {
-                self.resize(layout, amount, orientation, &HashMap::default())
+                let Some(mut node) = self.selection_of_layout(layout) else {
+                    return EditResult::Unchanged;
+                };
+
+                while let Some(parent) = self.parent(node) {
+                    if let NodeKind::Split {
+                        orientation: split_orientation,
+                        ratio,
+                        children,
+                        ..
+                    } = *self.kind(parent)
+                        && match orientation {
+                            ResizeOrientation::Horizontal => {
+                                split_orientation == Orientation::Horizontal
+                            }
+                            ResizeOrientation::Vertical => {
+                                split_orientation == Orientation::Vertical
+                            }
+                            ResizeOrientation::Smart => true,
+                        }
+                    {
+                        let delta = (amount as f32) * if node == children[0] { 0.5 } else { -0.5 };
+                        let next = match self.resize_bounds(
+                            layout,
+                            parent,
+                            children,
+                            split_orientation,
+                            constraints,
+                        ) {
+                            Some([min, max]) if min < max => {
+                                (ratio.clamp(min, max) + delta).clamp(min, max)
+                            }
+                            Some(_) => return EditResult::Unchanged,
+                            None => (ratio + delta).clamp(0.05, 0.95),
+                        };
+                        let NodeKind::Split { ratio, .. } = self.kind_mut(parent) else {
+                            unreachable!();
+                        };
+                        return EditResult::from(std::mem::replace(ratio, next) != next);
+                    }
+                    node = parent;
+                }
+                EditResult::Unchanged
             }
             LayoutEdit::Rebalance => {
                 if let Some(state) = self.layouts.get(layout).copied() {
