@@ -117,15 +117,17 @@ impl Input {
         ) {
             return None;
         }
-        if (123..=126).contains(&keycode) && flags.contains(CGEventFlags::MaskShift) {
+        if ([123, 124, 125, 126, 4, 37, 38, 40].contains(&keycode))
+            && flags.contains(CGEventFlags::MaskShift)
+        {
             return None;
         }
         Some(match keycode {
             53 => Self::Dismiss,
-            123 => Self::Left,
-            124 => Self::Right,
-            125 => Self::Down,
-            126 => Self::Up,
+            123 | 4 => Self::Left,
+            124 | 37 => Self::Right,
+            125 | 38 => Self::Down,
+            126 | 40 => Self::Up,
             36 | 76 => Self::Activate,
             48 => Self::Cycle(!flags.contains(CGEventFlags::MaskShift)),
             _ => return None,
@@ -584,11 +586,27 @@ mod tests {
             Input::from_keycode(48, CGEventFlags::MaskShift),
             Some(Input::Cycle(false))
         ));
-        for code in [123, 124, 125, 126] {
+        for code in [123, 124, 125, 126, 4, 37, 38, 40] {
             assert!(Input::from_keycode(code, CGEventFlags::empty()).is_some());
             assert!(Input::from_keycode(code, CGEventFlags::MaskControl).is_none());
             assert!(Input::from_keycode(code, CGEventFlags::MaskShift).is_none());
         }
+        assert!(matches!(
+            Input::from_keycode(4, CGEventFlags::empty()),
+            Some(Input::Left)
+        ));
+        assert!(matches!(
+            Input::from_keycode(37, CGEventFlags::empty()),
+            Some(Input::Right)
+        ));
+        assert!(matches!(
+            Input::from_keycode(38, CGEventFlags::empty()),
+            Some(Input::Down)
+        ));
+        assert!(matches!(
+            Input::from_keycode(40, CGEventFlags::empty()),
+            Some(Input::Up)
+        ));
         assert!(Input::from_keycode(0, CGEventFlags::empty()).is_none());
     }
 }

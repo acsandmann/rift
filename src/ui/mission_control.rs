@@ -2728,7 +2728,7 @@ impl OverviewSession {
                                     "Zoom in",
                                     "Fit current workspace",
                                     "Fit all workspaces",
-                                    "Open selected window · Return · ←→ select",
+                                    "Open selected window · Return · ←→/HJKL select",
                                     "Return to desktop · Escape",
                                 ][i],
                             );
