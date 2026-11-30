@@ -683,9 +683,7 @@ impl BspLayoutSystem {
         screen: CGRect,
         gaps: &crate::common::config::GapSettings,
     ) {
-        if self.split_by_aspect_ratio
-            && let Some(state) = self.layouts.get_mut(layout)
-        {
+        if let Some(state) = self.layouts.get_mut(layout) {
             state.split_area = Some((compute_tiling_area(screen, gaps), [
                 gaps.inner.vertical,
                 gaps.inner.horizontal,
@@ -931,6 +929,32 @@ impl BspLayoutSystem {
         self.select(leaf);
     }
 
+    fn resize_bounds(
+        &self,
+        layout: LayoutId,
+        split: NodeId,
+        children: [NodeId; 2],
+        orientation: Orientation,
+        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
+    ) -> Option<[f32; 2]> {
+        let state = self.layouts[layout];
+        let (area, gaps) = state.split_area.filter(|_| !constraints.is_empty())?;
+        let prepared = self.prepare_geometry(state.root, constraints, gaps);
+        prepared.get(&children[0])?;
+        prepared.get(&children[1])?;
+        let slot = self.tile_slot(split, area, &prepared, gaps);
+        let horizontal = orientation == Orientation::Horizontal;
+        let length = |size: CGSize| [size.height, size.width][usize::from(horizontal)];
+        let usable = length(slot.size) - gaps[usize::from(horizontal)];
+        // With two children, the endpoint allocations give the divider's reachable range.
+        (usable > 0.0).then(|| {
+            [0.05, 0.95].map(|ratio| {
+                let [first, _] = split_slots(slot, children, orientation, ratio, &prepared, gaps);
+                (length(first.size) / usable).clamp(0.05, 0.95) as f32
+            })
+        })
+    }
+
     fn tile_slot(
         &self,
         node: NodeId,
@@ -1135,6 +1159,33 @@ mod tests {
             )
             .into_iter()
             .collect()
+    }
+
+    #[test]
+    fn resize_back_from_a_size_limit_takes_effect_at_once() {
+        let (mut system, layout) = tiled(&[1, 2]);
+        let limits = [(w(1), WindowLayoutConstraints {
+            is_resizable: true,
+            min_width: 700.0,
+            ..Default::default()
+        })]
+        .into_iter()
+        .collect();
+        let size = CGSize::new(1600.0, 900.0);
+        system.prepare_split_area(layout, CGRect::new(CGPoint::ZERO, size), &Default::default());
+        assert!(system.focus(layout, Focus::Select(w(2))).handled);
+        let width = |system: &BspLayoutSystem, constraints: &_| {
+            calculate_frames(system, layout, size, constraints)[&w(2)].size.width.round()
+        };
+        for (amount, expected) in [(1.0, 900.0), (1.0, 900.0), (-0.05, 860.0), (1.0, 900.0)] {
+            let edit = LayoutEdit::Resize {
+                amount,
+                orientation: ResizeOrientation::Horizontal,
+            };
+            system.edit_with_constraints(layout, edit, &limits).discard();
+            assert_eq!(width(&system, &limits), expected);
+        }
+        assert_eq!(width(&system, &Default::default()), 900.0);
     }
 
     #[test]
@@ -1595,6 +1646,17 @@ impl LayoutSystem for BspLayoutSystem {
     }
 
     fn edit_layout(&mut self, layout: LayoutId, edit: LayoutEdit) -> EditResult {
+        self.edit_with_constraints(layout, edit, &HashMap::default())
+    }
+}
+
+impl BspLayoutSystem {
+    pub(in crate::layout_engine) fn edit_with_constraints(
+        &mut self,
+        layout: LayoutId,
+        edit: LayoutEdit,
+        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
+    ) -> EditResult {
         match edit {
             LayoutEdit::Move {
                 direction,
@@ -1647,8 +1709,7 @@ impl LayoutSystem for BspLayoutSystem {
             }
             LayoutEdit::Group(GroupEdit::Unjoin) => EditResult::from(self.unjoin_selection(layout)),
             LayoutEdit::Resize { amount, orientation } => {
-                let sel_snapshot = self.selection_of_layout(layout);
-                let Some(mut node) = sel_snapshot else {
+                let Some(mut node) = self.selection_of_layout(layout) else {
                     return EditResult::Unchanged;
                 };
 
@@ -1658,19 +1719,34 @@ impl LayoutSystem for BspLayoutSystem {
                         ratio,
                         children,
                         ..
-                    } = self.kind_mut(parent)
+                    } = *self.kind(parent)
                         && match orientation {
                             ResizeOrientation::Horizontal => {
-                                *split_orientation == Orientation::Horizontal
+                                split_orientation == Orientation::Horizontal
                             }
                             ResizeOrientation::Vertical => {
-                                *split_orientation == Orientation::Vertical
+                                split_orientation == Orientation::Vertical
                             }
                             ResizeOrientation::Smart => true,
                         }
                     {
                         let delta = (amount as f32) * if node == children[0] { 0.5 } else { -0.5 };
-                        let next = (*ratio + delta).clamp(0.05, 0.95);
+                        let next = match self.resize_bounds(
+                            layout,
+                            parent,
+                            children,
+                            split_orientation,
+                            constraints,
+                        ) {
+                            Some([min, max]) if min < max => {
+                                (ratio.clamp(min, max) + delta).clamp(min, max)
+                            }
+                            Some(_) => return EditResult::Unchanged,
+                            None => (ratio + delta).clamp(0.05, 0.95),
+                        };
+                        let NodeKind::Split { ratio, .. } = self.kind_mut(parent) else {
+                            unreachable!();
+                        };
                         return EditResult::from(std::mem::replace(ratio, next) != next);
                     }
                     node = parent;

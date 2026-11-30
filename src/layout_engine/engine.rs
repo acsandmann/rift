@@ -2794,10 +2794,16 @@ impl LayoutEngine {
                     }
                     _ => unreachable!(),
                 };
-                self.workspaces[workspace_id]
-                    .layout_system
-                    .edit(layout, LayoutEdit::Resize { amount, orientation })
-                    .discard();
+                let edit = LayoutEdit::Resize { amount, orientation };
+                match &mut self.workspaces[workspace_id].layout_system {
+                    LayoutSystemKind::Bsp(bsp) => bsp.edit_with_constraints(
+                        layout,
+                        edit,
+                        &self.window_layout_constraints.windows,
+                    ),
+                    system => system.edit(layout, edit),
+                }
+                .discard();
                 EventResponse::default()
             }
             LayoutCommand::AdjustMasterRatio(_)
