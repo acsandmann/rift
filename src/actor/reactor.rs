@@ -1661,9 +1661,14 @@ impl Reactor {
                     }
                     // Same-app focus changes have no activation edge. Cross-app
                     // changes still wait for the app thread's resolved activation.
-                    if previous_native_focus
-                        .is_some_and(|previous| previous.pid == window.pid && previous != window)
-                    {
+                    // Leaving a window that is gone (closed, minimized) is macOS
+                    // picking a successor, not the user asking to go there.
+                    if previous_native_focus.is_some_and(|previous| {
+                        previous.pid == window.pid
+                            && previous != window
+                            && self.state.windows.contains_window(previous)
+                            && !self.state.windows.is_temporarily_unavailable(previous)
+                    }) {
                         if self.auto_switch_to_window_workspace(changes, Some(window)) {
                             return Ok(());
                         }
@@ -5673,6 +5678,8 @@ impl Reactor {
             return false;
         }
         self.focus_input();
+        // This activates Finder, which may own a window on another workspace.
+        self.suppress_auto_workspace_switch_until_input = true;
 
         self.layout_manager.layout_engine.commit_workspace_focus(
             &mut self.state.windows,

@@ -5242,6 +5242,36 @@ fn same_app_native_focus_respects_auto_switch_guards() {
 }
 
 #[test]
+fn successor_of_a_gone_window_does_not_switch_workspace() {
+    for invalidated in [true, false] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let closed = WindowId::new(2, 1);
+        let elsewhere = WindowId::new(2, 2);
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 2, make_windows(2));
+        reactor.handle_event(Event::ApplicationGloballyActivated(2));
+        reactor.handle_event(Event::WindowServerFocusChanged(closed, space, None));
+        apps.simulate_until_quiet(&mut reactor);
+        let workspace = reactor.test_workspace(space, 1);
+        assert!(reactor.assign_test_window_to_workspace(space, elsewhere, workspace));
+
+        reactor.handle_event(if invalidated {
+            Event::WindowInvalidated(closed, WindowInvalidationSource::StaleAxElement)
+        } else {
+            Event::WindowDestroyed(closed)
+        });
+        reactor.handle_event(Event::WindowServerFocusChanged(elsewhere, space, None));
+
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(0),
+            "invalidated: {invalidated}"
+        );
+    }
+}
+
+#[test]
 fn native_focus_race_waits_for_new_window_activation() {
     let (mut apps, mut reactor) = test_context();
     let (raise_tx, mut raise_rx) = actor::channel();
