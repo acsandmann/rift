@@ -363,6 +363,8 @@ impl Reactor {
         let show_layout =
             settings.enabled && settings.display_style == WorkspaceDisplayStyle::Layout;
         let active_only = settings.mode == MenuBarDisplayMode::Active;
+        let show_text = settings.display_style == WorkspaceDisplayStyle::Text;
+        let show_fullscreen = settings.show_fullscreen_indicator;
         let workspaces = self.visible_workspace_view(space, Some(space));
         workspaces
             .into_iter()
@@ -372,15 +374,18 @@ impl Reactor {
                 let is_active =
                     self.layout_manager.layout_engine.workspaces().active_workspace(space)
                         == Some(id);
-                let mut windows = self.state.windows.workspace_windows(id);
-                windows.retain(|wid| {
-                    self.app_manager.apps.contains_key(&wid.pid)
-                        && self
-                            .state
-                            .windows
-                            .window(*wid)
-                            .is_some_and(|window| window.is_admitted())
-                });
+                let mut windows = Vec::new();
+                if !show_text || (show_fullscreen && is_active) {
+                    windows = self.state.windows.workspace_windows(id);
+                    windows.retain(|wid| {
+                        self.app_manager.apps.contains_key(&wid.pid)
+                            && self
+                                .state
+                                .windows
+                                .window(*wid)
+                                .is_some_and(|window| window.is_admitted())
+                    });
+                }
                 let window_count = windows.len();
                 let has_fullscreen =
                     self.layout_manager.layout_engine.workspace_has_fullscreen(space, id, &windows);

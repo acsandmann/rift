@@ -837,6 +837,9 @@ pub enum WorkspaceDisplayStyle {
     #[default]
     Layout,
     Label,
+    /// Plain text naming only the current workspace on the active display.
+    /// Unnamed workspaces use their index.
+    Text,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
@@ -856,7 +859,7 @@ pub struct MenuBarSettings {
     pub show_binding_mode: bool,
     #[serde(default)]
     /// Only show workspaces from the display currently hosting the active menu bar.
-    #[setting(label = "Only show current display", enabled_by = "enabled")]
+    #[setting(label = "Only show current display")]
     pub current_display_only: bool,
     #[serde(default)]
     /// Choose whether to show all workspaces or only the active one.
@@ -867,11 +870,11 @@ pub struct MenuBarSettings {
     #[setting(label = "Workspace labels", choices, enabled_by = "enabled")]
     pub active_label: ActiveWorkspaceLabel,
     #[serde(default)]
-    /// Show workspace labels or layout indicators.
+    /// Show workspace layouts, labels, or just the current workspace as text.
     #[setting(label = "Display style", choices, enabled_by = "enabled")]
     pub display_style: WorkspaceDisplayStyle,
     #[serde(default)]
-    /// Wrap workspace labels or layout indicators in brackets when a window is fullscreen.
+    /// Wrap a fullscreen workspace indicator in brackets.
     #[setting(label = "Show fullscreen indicator", enabled_by = "enabled")]
     pub show_fullscreen_indicator: bool,
     #[serde(default = "default_layout_folder")]

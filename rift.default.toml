@@ -234,10 +234,10 @@ show_binding_mode = true
 mode = "all"
 # when showing workspaces as labels ("index" or "name"), choose which label to render
 active_label = "index"
-# when displaying workspaces, choose whether to draw the layout preview or a set of labels
-# options are "layout" or "label" (i3-style)
+# options are "layout" (layout previews), "label" (i3-style), or "text" (current workspace only)
+# "text" follows the active menu bar and ignores mode, show_empty, and current_display_only
 display_style = "layout"
-# when display_style = "label", add brackets (e.g. "[2]") when a window is in fullscreen
+# add brackets (e.g. "[2]") around fullscreen workspace indicators
 show_fullscreen_indicator = false
 # .ron files in this folder appear under Layout Files in the menu bar
 layout_folder = "~/.config/rift/layouts"
