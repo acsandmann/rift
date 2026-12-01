@@ -74,6 +74,13 @@ pub struct VirtualWorkspaceSettings {
     #[setting(label = "Preserve workspace focus", aliases = "remember active focus")]
     pub preserve_focus_per_workspace: bool,
     #[serde(default)]
+    /// Bring windows to the active workspace when restoring them or showing a hidden app.
+    #[setting(
+        label = "Restore windows to active workspace",
+        aliases = "unminimize deminiaturize dock"
+    )]
+    pub restore_windows_to_active_workspace: bool,
+    #[serde(default)]
     /// Return to the previous workspace when the active workspace is selected again.
     #[setting(
         label = "Switch back when selecting active workspace",
@@ -213,6 +220,7 @@ impl Default for VirtualWorkspaceSettings {
             default_workspace_count: default_workspace_count(),
             auto_assign_windows: true,
             preserve_focus_per_workspace: true,
+            restore_windows_to_active_workspace: false,
             workspace_auto_back_and_forth: false,
             prevent_wrapping: false,
             workspace_names: default_workspace_names(),
@@ -839,6 +847,9 @@ pub enum WorkspaceDisplayStyle {
     #[default]
     Layout,
     Label,
+    /// Plain text naming only the current workspace on the active display.
+    /// Unnamed workspaces use their index.
+    Text,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
@@ -858,7 +869,7 @@ pub struct MenuBarSettings {
     pub show_binding_mode: bool,
     #[serde(default)]
     /// Only show workspaces from the display currently hosting the active menu bar.
-    #[setting(label = "Only show current display", enabled_by = "enabled")]
+    #[setting(label = "Only show current display")]
     pub current_display_only: bool,
     #[serde(default)]
     /// Choose whether to show all workspaces or only the active one.
@@ -869,11 +880,11 @@ pub struct MenuBarSettings {
     #[setting(label = "Workspace labels", choices, enabled_by = "enabled")]
     pub active_label: ActiveWorkspaceLabel,
     #[serde(default)]
-    /// Show workspace labels or layout indicators.
+    /// Show workspace layouts, labels, or just the current workspace as text.
     #[setting(label = "Display style", choices, enabled_by = "enabled")]
     pub display_style: WorkspaceDisplayStyle,
     #[serde(default)]
-    /// Wrap workspace labels or layout indicators in brackets when a window is fullscreen.
+    /// Wrap a fullscreen workspace indicator in brackets.
     #[setting(label = "Show fullscreen indicator", enabled_by = "enabled")]
     pub show_fullscreen_indicator: bool,
     #[serde(default = "default_layout_folder")]
@@ -1098,6 +1109,10 @@ pub struct MissionControlSettings {
         enabled_by = "enabled"
     )]
     pub activate_on_hotkey_release: bool,
+    /// Stop directional window selection at the first and last windows in Overview.
+    #[serde(default)]
+    #[setting(label = "Stop at first and last window", enabled_by = "enabled")]
+    pub prevent_wrapping: bool,
     /// Include workspaces without windows in Overview.
     #[serde(default = "yes")]
     #[setting(label = "Show empty workspaces", enabled_by = "enabled")]

@@ -1,4 +1,6 @@
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+use crate::sys::geometry::{CGRectExt, Round};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HideCorner {
@@ -147,6 +149,37 @@ impl HiddenWindowPlacement {
             .expect("four parking candidates")
     }
 
+    pub(crate) fn calculate_resized(
+        screen: CGRect,
+        original: CGRect,
+        size: CGSize,
+        screens: &[CGRect],
+    ) -> Option<(CGRect, ParkingLocation)> {
+        let (target, location) = Self::calculate(
+            screen,
+            CGRect::new(original.origin, size),
+            HideCorner::BottomRight,
+            screens,
+        );
+        // AX may move before resizing, or retain the original size if a setter
+        // fails. Leave the resize for activation if either footprint could show.
+        let footprint = CGRect::new(
+            target.origin,
+            CGSize::new(
+                size.width.max(original.size.width),
+                size.height.max(original.size.height),
+            ),
+        )
+        .round();
+        let exposed = screen.intersection(&footprint);
+        (target.size == size
+            && (exposed.size.width <= Self::REVEAL_PX || exposed.size.height == 0.0)
+            && screens.iter().all(|display| {
+                *display == screen || Self::intersection_area(*display, footprint) == 0.0
+            }))
+        .then_some((target, location))
+    }
+
     pub fn is_hidden(screen: CGRect, window: CGRect, other_screens: &[CGRect]) -> bool {
         // Most parked windows expose at most a pixel. Check that inexpensive
         // case before evaluating parking candidates against every other display.
@@ -216,6 +249,21 @@ mod tests {
             &[rect(1000.0, 0.0, 1000.0, 800.0)],
         );
         assert_eq!(hidden.origin.x, -199.0);
+    }
+
+    #[test]
+    fn parking_resize_requires_room_for_both_sizes() {
+        let screen = rect(0., 0., 1000., 800.);
+        let right = rect(1000., 0., 900., 800.);
+        let window = rect(10., 20., 600., 300.);
+        let bigger = CGSize::new(700., 400.);
+        let (parked, _) =
+            HiddenWindowPlacement::calculate_resized(screen, window, bigger, &[right]).unwrap();
+        assert_eq!(parked, rect(-699., 799., 700., 400.));
+        let smaller = CGSize::new(500., 200.);
+        assert!(
+            HiddenWindowPlacement::calculate_resized(screen, window, smaller, &[right]).is_none()
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub enum Event {
     RefreshCurrentWorkspace,
     DropFinished(super::app::WindowId, bool),
     ActivationTarget(reactor::OverviewTarget),
+    FocusOutcome(std::time::Instant, bool),
     Configure(MissionControlSettings, bool),
     Input(Input),
 }
@@ -273,6 +274,14 @@ impl MissionControlActor {
                     {
                         for _ in 0..32 {
                             let Ok((next_span, next)) = self.rx.try_recv() else { break };
+                            // Tab still wraps when directional movement stops at the edges.
+                            if self.settings.prevent_wrapping
+                                && (matches!(event, Event::Input(Input::Cycle(_)))
+                                    || matches!(next, Event::Input(Input::Cycle(_))))
+                            {
+                                pending_event = Some((next_span, next));
+                                break;
+                            }
                             if let Err(next) = merge_motion(&mut event, next) {
                                 pending_event = Some((next_span, next));
                                 break;
@@ -360,6 +369,14 @@ impl MissionControlActor {
             Event::ActivationTarget(target) => {
                 if let Some(session) = &mut self.session {
                     session.activation_target(target);
+                }
+            }
+            Event::FocusOutcome(stamp, focused) => {
+                if let Some(session) = &mut self.session
+                    && session.focus_outcome(stamp, focused)
+                    && session.handoff_ready()
+                {
+                    self.close();
                 }
             }
             Event::DropFinished(window, changed) => {
