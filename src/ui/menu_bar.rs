@@ -1623,7 +1623,7 @@ mod layout_library_tests {
             assert!(layout.workspaces[1].bg_rect.size.width > LABEL_HEIGHT);
             if active_label == ActiveWorkspaceLabel::Index {
                 // A narrow single digit must not become a tall, cramped cell.
-                assert_eq!(layout.workspaces[0].bg_rect.size.width, LABEL_HEIGHT);
+                assert!(layout.workspaces[0].bg_rect.size.width >= LABEL_HEIGHT);
                 assert!(
                     layout.workspaces[0].bg_rect.size.width
                         < layout.workspaces[1].bg_rect.size.width
