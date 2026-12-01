@@ -125,9 +125,36 @@ impl StackLine {
             tracing::debug!("stack line disabled at start; will listen for config changes");
         }
 
-        while let Some((span, event)) = self.rx.recv().await {
+        let mut pending = None;
+        loop {
+            let next = if pending.is_some() {
+                pending.take()
+            } else {
+                self.rx.recv().await
+            };
+            let Some((mut span, mut event)) = next else { break };
+            if let Event::GroupsUpdated { space_id, reorder, .. } = &event {
+                let (space, mut must_reorder) = (*space_id, *reorder);
+                // A full snapshot replaces older geometry for the same space. Preserve
+                // lifecycle, click and config events as ordering barriers.
+                for _ in 0..32 {
+                    let Ok((next_span, mut next_event)) = self.rx.try_recv() else {
+                        break;
+                    };
+                    if let Event::GroupsUpdated { space_id, reorder, .. } = &mut next_event
+                        && *space_id == space
+                    {
+                        must_reorder |= *reorder;
+                        *reorder = must_reorder;
+                        (span, event) = (next_span, next_event);
+                    } else {
+                        pending = Some((next_span, next_event));
+                        break;
+                    }
+                }
+            }
             let _guard = span.enter();
-            self.handle_event(event);
+            objc2::rc::autoreleasepool(|_| self.handle_event(event));
         }
     }
 
@@ -399,14 +426,16 @@ impl StackLine {
                 let icon = app.and_then(|a| a.icon()).or_else(|| tab.bundle_id.as_deref().and_then(cgs::app::Application::icon_for_bundle));
                 (name, icon)
             });
-            cgs::tabs::TabBarItem { title: if tab.title.is_empty() { name.clone() } else { tab.title.clone() }, icon: icon.clone() }
+            let id = (u64::from(tab.window_id.pid as u32) << 32) | u64::from(tab.window_id.idx.get());
+            let title = if tab.title.is_empty() { name.clone() } else { tab.title.clone() };
+            (id, cgs::tabs::TabBarItem { title, icon: icon.clone() })
         }).collect();
         {
             let mut shown = group.shown.borrow_mut();
             shown.clear();
             shown.extend(group.info.tabs.iter().map(|tab| tab.window_id));
         }
-        group.bar.set_tabs(tabs, group.info.selected_index);
+        group.bar.set_keyed_tabs(tabs, group.info.selected_index);
     }
 
     fn update_native_group(&mut self, info: GroupInfo) {

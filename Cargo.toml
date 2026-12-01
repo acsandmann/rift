@@ -1,6 +1,6 @@
 [package]
 name = "rift-wm"
-version = "0.7.2"
+version = "0.8.7"
 edition = "2024"
 build = "build.rs"
 
@@ -65,7 +65,7 @@ disable-axuielement-destroyed = []
 
 [dependencies]
 rift-config-derive = { path = "crates/rift-config-derive" }
-cgs = { version = "0.5.2" }#, path = "cgs" }
+cgs = { version = "0.5.5" }#, path = "cgs" }
 anyhow = { version = "1.0.83", default-features = false }
 ascii_tree = "0.1.1"
 thiserror = { version = "2.0.17", default-features = false }
@@ -112,7 +112,9 @@ objc2-application-services = { version = "0.3.2", default-features = false, feat
 	"libc"
 ]}
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+	"block2",
 	"CFArray",
+	"CFDate",
 	"CFAttributedString",
 	"CFMachPort",
 	"CFNumber",
@@ -156,6 +158,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ]}
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 	"CAAnimation",
+	"CAMediaTiming",
+	"CATransform3D",
 	"CADisplayLink",
 	"CAFrameRateRange",
 	"CABase",
@@ -195,7 +199,7 @@ embed_plist = "1.2.2"
 rustc-hash = "2.1.1"
 rift-client = { path = "crates/rift-client" }
 rift-protocol = { path = "crates/rift-protocol" }
-multitouch = "0.3.2"
+multitouch = "0.3.3"
 
 [dev-dependencies]
 pretty_assertions = "1.4.0"

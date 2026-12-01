@@ -2,6 +2,7 @@ use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 
 use super::*;
+use crate::layout_engine::systems::{WindowChange, WindowQuery};
 
 pub(super) const CURRENT_SCHEMA_VERSION: u32 = 5;
 
@@ -203,27 +204,34 @@ impl PersistedLayout {
         }
         for workspace in self.workspaces.catalog().collect::<Vec<_>>() {
             let entry = &mut self.workspaces[workspace];
-            let members: Vec<_> = (entry.layout_state.all_layouts())
-                .flat_map(|layout| entry.layout_system.all_windows_in_layout(layout))
+            let mut members: Vec<_> = (entry.layout_state.all_layouts())
+                .flat_map(|layout| entry.layout_system.windows(layout, WindowQuery::All))
                 .collect();
-            for window in members {
-                let keep = match pending.entry(window) {
-                    Entry::Occupied(saved) => {
-                        saved.get().workspace == workspace && saved.get().frame.is_none()
+            members.retain(|&window| {
+                match pending.entry(window) {
+                    // A window already retained in this workspace shares participation across
+                    // all its saved layout configurations.
+                    Entry::Occupied(saved)
+                        if saved.get().workspace == workspace && saved.get().frame.is_none() =>
+                    {
+                        return false;
                     }
-                    Entry::Vacant(slot) => windows.remove(&window).is_some_and(|fingerprint| {
-                        slot.insert(SavedWindow {
-                            fingerprint,
-                            workspace,
-                            frame: None,
-                        });
-                        true
-                    }),
-                };
-                if !keep {
-                    entry.layout_system.remove_window(window);
+                    Entry::Vacant(slot) => {
+                        if let Some(fingerprint) = windows.remove(&window) {
+                            slot.insert(SavedWindow {
+                                fingerprint,
+                                workspace,
+                                frame: None,
+                            });
+                            return true;
+                        }
+                    }
+                    Entry::Occupied(_) => {}
                 }
-            }
+                entry.layout_system.update(WindowChange::Remove(window));
+                false
+            });
+            entry.layout_system.initialize_dormant_windows(members);
             if entry
                 .last_focused()
                 .is_some_and(|window| pending.get(&window).is_none_or(|s| s.workspace != workspace))
@@ -245,15 +253,16 @@ impl PersistedLayout {
             scroll_boundary: None,
             native_layouts: HashMap::default(),
             native_reconcile_batch: None,
+            retile_workspaces: Default::default(),
             evicted: HashMap::default(),
             floating: self.floating,
             floating_positions: FloatingPositionStore::default(),
             app_rules: AppRuleEngine::default(),
             focused_window: None,
-            window_layout_constraints: HashMap::default(),
+            insertion_cursor: None,
+            window_layout_constraints: Default::default(),
             workspaces: self.workspaces,
             layout_settings: LayoutSettings::default(),
-            broadcast_tx: None,
             space_display_map: self.space_display_map,
             display_last_space: self.display_last_space,
             persistence: PersistenceState {

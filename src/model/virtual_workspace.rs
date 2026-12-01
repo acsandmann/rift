@@ -12,7 +12,7 @@ use crate::common::config::{
     WorkspaceMode, WorkspaceSelector,
 };
 use crate::common::log::trace_misc;
-use crate::layout_engine::systems::LayoutSystemKind;
+use crate::layout_engine::systems::{self, LayoutSystemKind};
 use crate::layout_engine::workspaces::WorkspaceLayoutState;
 use crate::layout_engine::{Direction, LayoutId, LayoutSystem};
 use crate::model::WindowStore;
@@ -40,20 +40,21 @@ pub(crate) struct WorkspaceTarget {
     pub space: SpaceId,
 }
 
-/// Allocate only a fresh catalog. Pins are hard constraints. Minimize owner runs
-/// first, then squared run loads (including pins outside each run), then physical
-/// owner order. Unpinned displays need only one run, in physical order: splitting
-/// or permuting those unconstrained runs cannot improve the transition count.
-fn distribute(displays: usize, mut pins: Vec<Option<usize>>) -> Vec<usize> {
+/// Start with contiguous blocks, then balance any uneven loads the pins forced
+/// into separate blocks. Pins are hard constraints throughout.
+fn distribute(displays: usize, pins: Vec<Option<usize>>) -> Vec<usize> {
+    if pins.iter().all(Option::is_none) {
+        let (share, extra) = (pins.len() / displays, pins.len() % displays);
+        return (0..displays)
+            .flat_map(|owner| std::iter::repeat_n(owner, share + usize::from(owner < extra)))
+            .collect();
+    }
     let mut pinned = vec![0; displays];
     pins.iter().flatten().for_each(|&d| pinned[d] += 1);
-    let mut bare: Vec<_> = (0..displays).filter(|&d| pinned[d] == 0).collect();
-    let free = pins.iter().filter(|pin| pin.is_none()).count();
-    pins.resize(
-        (pins.len() + bare.len().saturating_sub(free)).min(MAX_WORKSPACES),
-        None,
-    );
-    bare.truncate(pins.iter().filter(|pin| pin.is_none()).count());
+    let bare: Vec<_> = (0..displays)
+        .filter(|&d| pinned[d] == 0)
+        .take(pins.iter().filter(|pin| pin.is_none()).count())
+        .collect();
 
     // (number of runs, balance penalty, owners); tuple ordering supplies a stable
     // physical left-to-right tie break without reordering workspace identities.
@@ -111,20 +112,59 @@ fn distribute(displays: usize, mut pins: Vec<Option<usize>>) -> Vec<usize> {
             best
         }
     }
-    Allocator {
+    let owners = Allocator {
         pins: &pins,
         pinned: &pinned,
         bare: &bare,
         memo: HashMap::default(),
     }
     .solve(0, 0, displays)
-    .expect("pins and appended empty slots admit a distribution")
-    .2
+    .expect("pins and available unassigned workspaces admit a distribution")
+    .2;
+
+    balance_owners(displays, &pins, owners)
+}
+
+/// Each move strictly reduces squared load and moves only an unpinned workspace.
+fn balance_owners(displays: usize, pins: &[Option<usize>], mut owners: Vec<usize>) -> Vec<usize> {
+    let mut counts = vec![0; displays];
+    for &owner in &owners {
+        counts[owner] += 1;
+    }
+    let mut movable = vec![0; displays];
+    for (&owner, pin) in owners.iter().zip(pins) {
+        movable[owner] += usize::from(pin.is_none());
+    }
+    loop {
+        let Some(target) = (0..displays).min_by_key(|&display| counts[display]) else {
+            break;
+        };
+        let Some(source) = (0..displays)
+            .filter(|&display| movable[display] > 0 && counts[display] > counts[target] + 1)
+            .max_by_key(|&display| counts[display])
+        else {
+            break;
+        };
+        let mut eligible =
+            (0..owners.len()).filter(|&index| owners[index] == source && pins[index].is_none());
+        let index = if source < target {
+            eligible.next_back()
+        } else {
+            eligible.next()
+        };
+        owners[index.expect("source has a movable workspace")] = target;
+        counts[source] -= 1;
+        counts[target] += 1;
+        movable[source] -= 1;
+        movable[target] += 1;
+    }
+    owners
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceTransferReason {
     Explicit,
+    DisplayArrival,
     DisplayDeparture,
     Restoration,
 }
@@ -164,6 +204,9 @@ pub struct VirtualWorkspace {
     pub preferred_display: Option<String>,
     #[serde(default)]
     pub home_space: Option<SpaceId>,
+    /// Explicit display moves keep their destination during automatic balancing.
+    #[serde(default)]
+    pub(crate) display_manually_selected: bool,
     /// An explicit move away from a display rule suspends that rule until the
     /// workspace returns to the rule's display or the rule is (re)activated.
     #[serde(default)]
@@ -189,6 +232,7 @@ impl VirtualWorkspace {
             space,
             preferred_display: None,
             home_space: None,
+            display_manually_selected: false,
             rule_overridden: false,
             last_focused: None,
             layout_system,
@@ -218,44 +262,58 @@ impl VirtualWorkspace {
     pub fn layout_mode(&self) -> LayoutMode { self.layout_mode }
 
     pub fn create_layout_system(mode: LayoutMode, settings: &LayoutSettings) -> LayoutSystemKind {
-        match mode {
-            LayoutMode::Traditional => LayoutSystemKind::Traditional(
-                crate::layout_engine::systems::TraditionalLayoutSystem::new(
-                    settings.window_insertion_point_for(mode),
-                    settings.traditional.equalize_nodes,
-                ),
-            ),
-            LayoutMode::Floating => LayoutSystemKind::Floating(
-                crate::layout_engine::systems::FloatingLayoutSystem::new(
-                    settings.window_insertion_point_for(mode),
-                ),
-            ),
-            LayoutMode::Bsp => {
-                let mut system = crate::layout_engine::systems::BspLayoutSystem::new(
-                    settings.window_insertion_point_for(mode),
-                );
-                system.set_single_window_aspect_ratio(settings.bsp.single_window_aspect_ratio);
-                LayoutSystemKind::Bsp(system)
+        let mut system = match mode {
+            LayoutMode::Traditional => systems::TraditionalLayoutSystem::default().into(),
+            LayoutMode::Floating => systems::FloatingLayoutSystem::default().into(),
+            LayoutMode::Bsp => systems::BspLayoutSystem::default().into(),
+            LayoutMode::Stack => systems::StackLayoutSystem::default().into(),
+            LayoutMode::MasterStack => systems::MasterStackLayoutSystem::default().into(),
+            LayoutMode::Scrolling => systems::ScrollingLayoutSystem::default().into(),
+        };
+        Self::configure_layout_system(&mut system, mode, settings, None);
+        system
+    }
+
+    pub(crate) fn apply_layout_settings(
+        &mut self,
+        settings: &LayoutSettings,
+        display: Option<&str>,
+    ) {
+        Self::configure_layout_system(&mut self.layout_system, self.layout_mode, settings, display);
+    }
+
+    fn configure_layout_system(
+        system: &mut LayoutSystemKind,
+        mode: LayoutMode,
+        settings: &LayoutSettings,
+        display: Option<&str>,
+    ) {
+        let insertion_point = settings.window_insertion_point_for(mode);
+        match system {
+            LayoutSystemKind::Traditional(system) => {
+                system.set_window_insertion_point(insertion_point);
+                system.set_equalize_nodes(settings.traditional.equalize_nodes);
             }
-            LayoutMode::Stack => LayoutSystemKind::Stack(
-                crate::layout_engine::systems::StackLayoutSystem::new_with_insertion_point(
-                    settings.stack.default_orientation,
-                    settings.window_insertion_point_for(mode),
-                ),
-            ),
-            LayoutMode::MasterStack => {
+            LayoutSystemKind::Floating(system) => {
+                system.set_window_insertion_point(insertion_point);
+            }
+            LayoutSystemKind::Bsp(system) => {
+                system.set_window_insertion_point(insertion_point);
+                system.set_single_window_aspect_ratio(settings.bsp.single_window_aspect_ratio);
+                system.set_split_by_aspect_ratio(settings.bsp.split_by_aspect_ratio);
+            }
+            LayoutSystemKind::Stack(system) => {
+                system.update_settings(settings.stack.default_orientation, insertion_point);
+            }
+            LayoutSystemKind::MasterStack(system) => {
                 let mut mode_settings = settings.master_stack.clone();
                 mode_settings.base = settings.resolved_base_for(mode);
-                LayoutSystemKind::MasterStack(
-                    crate::layout_engine::systems::MasterStackLayoutSystem::new(mode_settings),
-                )
+                system.update_settings(mode_settings);
             }
-            LayoutMode::Scrolling => {
-                let mut mode_settings = settings.scrolling.clone();
+            LayoutSystemKind::Scrolling(system) => {
+                let mut mode_settings = settings.scrolling.effective_for_display(display);
                 mode_settings.base = settings.resolved_base_for(mode);
-                LayoutSystemKind::Scrolling(
-                    crate::layout_engine::systems::ScrollingLayoutSystem::new(&mode_settings),
-                )
+                system.update_settings(&mode_settings);
             }
         }
     }
@@ -520,6 +578,46 @@ impl WorkspaceStore {
         self.order.iter().copied()
     }
 
+    /// Balance visible workspaces around explicit placements and display rules.
+    pub(crate) fn plan_display_balance(
+        &self,
+        displays: &[SpaceId],
+        restored: &HashSet<VirtualWorkspaceId>,
+    ) -> Vec<(VirtualWorkspaceId, SpaceId)> {
+        if displays.len() < 2 {
+            return Vec::new();
+        }
+        let mut visible = Vec::new();
+        let pins: Vec<_> = self
+            .catalog()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                let workspace = &self[id];
+                let owner = displays.iter().position(|&space| space == workspace.space)?;
+                visible.push((id, owner));
+                let fixed = restored.contains(&id)
+                    || workspace.display_manually_selected
+                    || workspace.rule_overridden
+                    || workspace.home_space.is_some_and(|home| home != workspace.space)
+                    || self
+                        .matching_rules(index, &workspace.name)
+                        .any(|rule| rule.display.is_some());
+                Some(fixed.then_some(owner))
+            })
+            .collect();
+        // Start from current ownership so an improved load does not reshuffle
+        // workspaces just to recreate the initial contiguous distribution.
+        let owners = visible.iter().map(|&(_, owner)| owner).collect();
+        let allocation = balance_owners(displays.len(), &pins, owners);
+        visible
+            .into_iter()
+            .zip(allocation)
+            .filter_map(|((id, source), target)| {
+                (source != target).then_some((id, displays[target]))
+            })
+            .collect()
+    }
+
     /// Ownership changes leave the workspace object, layout and focus history intact.
     pub(crate) fn transfer_workspace(
         &mut self,
@@ -544,8 +642,10 @@ impl WorkspaceStore {
                 return false;
             }
             let workspace = &mut self[id];
-            let changed = workspace.home_space != Some(target)
+            let changed = !workspace.display_manually_selected
+                || workspace.home_space != Some(target)
                 || workspace.preferred_display.as_deref() != display;
+            workspace.display_manually_selected = true;
             workspace.home_space = Some(target);
             workspace.preferred_display = display.map(str::to_owned);
             return changed;
@@ -557,13 +657,17 @@ impl WorkspaceStore {
             }
         }
         let workspace = &mut self[id];
-        if reason == WorkspaceTransferReason::Explicit {
+        if matches!(
+            reason,
+            WorkspaceTransferReason::Explicit | WorkspaceTransferReason::DisplayArrival
+        ) {
             workspace.preferred_display = display.map(str::to_owned);
             workspace.home_space = Some(target);
         }
         workspace.space = target;
         // Remembered presentation becomes active again only when ownership returns.
         if reason == WorkspaceTransferReason::Explicit {
+            self[id].display_manually_selected = true;
             self.set_active_workspace(target, id);
         } else if self.active_workspace(target).is_none()
             || self
@@ -709,7 +813,11 @@ impl WorkspaceStore {
         let scope_ids =
             |space| self.catalog().filter(move |id| namespace(self[*id].space) == namespace(space));
         for space in self.initialized_spaces() {
-            if scope_ids(space).count() > MAX_WORKSPACES {
+            // Legacy catalogs may exceed the limit because earlier versions appended
+            // workspaces for empty displays. Keep those catalogs valid on reload.
+            if scope_ids(space).count() > MAX_WORKSPACES
+                && (mode_changed || config.mode != WorkspaceMode::Global)
+            {
                 return Err(format!("workspace scope exceeds {MAX_WORKSPACES} workspaces"));
             }
         }
@@ -874,8 +982,8 @@ impl WorkspaceStore {
         }
     }
 
-    /// Allocate the initial global target once, distributed over visible managed
-    /// desktops. Subsequent native desktop arrivals may remain empty.
+    /// Allocate the configured global catalog in contiguous blocks across visible managed
+    /// desktops. Existing catalogs retain their placement as desktops are exposed.
     /// `rule_space` resolves a workspace rule's display to one of `spaces`.
     pub(crate) fn ensure_visible_spaces(
         &mut self,
@@ -890,7 +998,7 @@ impl WorkspaceStore {
         if self.effective_mode() == WorkspaceMode::Global
             && self.scope_ids(spaces[0]).next().is_none()
         {
-            let count = self.settings.default_workspace_count.max(spaces.len()).min(MAX_WORKSPACES);
+            let count = self.settings.default_workspace_count.clamp(1, MAX_WORKSPACES);
             let pins: Vec<_> = (0..count)
                 .map(|index| {
                     let name = self.settings.workspace_name(index);
@@ -1052,17 +1160,13 @@ impl WorkspaceStore {
             return Vec::new();
         }
 
-        let deleted_target_workspace_ids = if self.settings.mode == WorkspaceMode::PerDisplay {
-            self.workspace_ids(new_space)
+        let deleted_target_workspace_ids = if self.effective_mode() == WorkspaceMode::PerDisplay
+            && self.workspaces_on(old_space).next().is_some()
+        {
+            self.remove_space(new_space)
         } else {
             Vec::new()
         };
-        for &id in &deleted_target_workspace_ids {
-            self.workspaces.remove(id);
-        }
-        if !deleted_target_workspace_ids.is_empty() {
-            self.order.retain(|id| !deleted_target_workspace_ids.contains(id));
-        }
         for workspace in
             self.workspaces.values_mut().filter(|workspace| workspace.space == old_space)
         {
@@ -1110,13 +1214,6 @@ impl WorkspaceStore {
         space: SpaceId,
         name: Option<String>,
     ) -> Result<VirtualWorkspaceId, WorkspaceError> {
-        if self.effective_mode() == WorkspaceMode::Global
-            && self.scope_ids(space).count() >= MAX_WORKSPACES
-        {
-            return Err(WorkspaceError::InconsistentState(
-                "Maximum global workspace limit reached".into(),
-            ));
-        }
         if self.effective_mode() == WorkspaceMode::PerDisplay {
             self.ensure_space_initialized(space);
         }
@@ -1142,8 +1239,7 @@ impl WorkspaceStore {
                 .expect("a bounded catalog always has an available generated name")
         };
 
-        let idx = self.scope_ids(space).count();
-        let mode = self.resolve_layout_mode_for_workspace(idx, &name);
+        let mode = self.resolve_layout_mode_for_workspace(count, &name);
 
         let id = self.insert_workspace(space, name, mode);
         self.repair_activation(space);
@@ -1225,7 +1321,7 @@ impl WorkspaceStore {
             return None;
         }
         let non_empty =
-            |id| skip_empty != Some(true) || window_store.workspace_window_count(id) != 0;
+            |id| skip_empty != Some(true) || window_store.workspace_has_active_window(id);
         let mut crossed = false;
         let mut wrapped = None;
         let mut remaining = self.order.iter();
@@ -1347,17 +1443,39 @@ impl WorkspaceStore {
             .collect()
     }
 
-    pub fn find_window_by_idx(
+    /// Resolve an index in the command Space, then other visible Spaces,
+    /// then retained workspaces. A tie in the best matching scope is ambiguous.
+    pub(crate) fn resolve_window_index(
         &self,
-        window_store: &WindowStore,
-        space: SpaceId,
-        idx: u32,
+        windows: &WindowStore,
+        command_space: Option<SpaceId>,
+        is_visible: impl Fn(SpaceId) -> bool,
+        index: u32,
     ) -> Option<WindowId> {
-        window_store.iter_workspace_assignments().find_map(|(wid, info)| {
-            (self.workspaces.get(info).is_some_and(|workspace| workspace.space == space)
-                && wid.idx.get() == idx)
-                .then_some(wid)
-        })
+        let mut best_rank = 0;
+        let mut resolved = None;
+        for (window, workspace) in windows.iter_workspace_assignments() {
+            if window.idx.get() != index {
+                continue;
+            }
+            let Some(space) = self.workspace_space(workspace) else {
+                continue;
+            };
+            let rank = if Some(space) == command_space {
+                3
+            } else if is_visible(space) {
+                2
+            } else {
+                1
+            };
+            if rank > best_rank {
+                best_rank = rank;
+                resolved = Some(window);
+            } else if rank == best_rank {
+                resolved = None;
+            }
+        }
+        resolved
     }
 
     pub fn find_window_in_workspace_by_idx(
@@ -1483,26 +1601,6 @@ impl WorkspaceStore {
         })
     }
 
-    pub fn auto_assign_window(
-        &mut self,
-        window_store: &mut WindowStore,
-        window_id: WindowId,
-        space: SpaceId,
-    ) -> Result<VirtualWorkspaceId, WorkspaceError> {
-        let default_workspace_id = self.get_default_workspace(space)?;
-        if self.assign_window_to_workspace(
-            window_store,
-            self[default_workspace_id].space,
-            window_id,
-            default_workspace_id,
-        ) {
-            window_store.clear_rule_floating(window_id);
-            Ok(default_workspace_id)
-        } else {
-            Err(WorkspaceError::AssignmentFailed)
-        }
-    }
-
     pub(crate) fn apply_app_rule_decision<'a>(
         &mut self,
         window_store: &mut WindowStore,
@@ -1589,6 +1687,7 @@ impl WorkspaceStore {
         let focus = focus && (workspace_changed || was_rule_floating != floating);
         Ok(AppRuleResult::Managed(AppRuleEffects {
             source_workspace: prior_assignment,
+            names_workspace: workspace.is_some(),
             workspace_id,
             floating,
             position,
@@ -1617,6 +1716,7 @@ impl WorkspaceStore {
                 window_title,
                 ax_role,
                 ax_subrole,
+                window_tags: None,
             },
         );
         self.apply_app_rule_decision(window_store, window_id, space, decision, false)
@@ -1770,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn global_empty_display_lifecycle_preserves_catalog() {
+    fn moving_the_last_global_workspace_preserves_the_catalog() {
         let (a, b) = (SpaceId::new(901), SpaceId::new(902));
         let settings = VirtualWorkspaceSettings {
             mode: WorkspaceMode::Global,
@@ -1781,25 +1881,25 @@ mod tests {
         let mut store = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
         let original = store.create_workspace(a, None).unwrap();
         store.ensure_visible_spaces(&[a, b], 2, |_| None);
-        assert_eq!(store.catalog().count(), 1);
         assert_eq!(store.active_workspace(b), None);
+        while store.catalog().count() < MAX_WORKSPACES {
+            store.create_workspace(b, None).unwrap();
+        }
+        let catalog: Vec<_> = store.catalog().collect();
         assert!(store.transfer_workspace(original, b, None, WorkspaceTransferReason::Explicit));
         assert_eq!(store.active_workspace(a), None);
-        assert_eq!(store.catalog().collect::<Vec<_>>(), [original]);
-        assert!(store.transfer_workspace(original, a, None, WorkspaceTransferReason::Explicit));
-        let created = store.create_workspace(b, None).unwrap();
-        assert_eq!(store.catalog().collect::<Vec<_>>(), [original, created]);
-        assert_eq!(store.active_workspace(b), Some(created));
-        // Rediscovery on the empty display must retain a non-default assignment.
-        store.transfer_workspace(created, a, None, WorkspaceTransferReason::Explicit);
+        assert_eq!(store.active_workspace(b), Some(original));
+        // Rediscovery must retain a non-default assignment even on another display.
+        let assigned = catalog[1];
         let mut windows = WindowStore::default();
         let window = WindowId::new(90, 1);
-        store.assign_window_to_workspace(&mut windows, a, window, created);
+        store.assign_window_to_workspace(&mut windows, b, window, assigned);
         assert_eq!(
-            expect_managed(store.apply_app_rule_decision(&mut windows, window, b, None, true))
+            expect_managed(store.apply_app_rule_decision(&mut windows, window, a, None, true))
                 .workspace_id,
-            created
+            assigned
         );
+        assert_eq!(store.catalog().collect::<Vec<_>>(), catalog);
         store.validate_persisted_topology().unwrap();
     }
 
@@ -1842,6 +1942,14 @@ mod tests {
             }
             let ids: Vec<_> = store.catalog().collect();
             let mut windows = WindowStore::default();
+            let hidden = WindowId::new(90, 3);
+            let hidden_server_id = crate::sys::window_server::WindowServerId::new(3);
+            windows.assign_window_to_workspace(hidden, ids[1]);
+            windows.track_window_server_id(hidden_server_id, hidden);
+            windows.mark_window_hidden(hidden_server_id);
+            let minimized = WindowId::new(90, 4);
+            windows.assign_window_to_workspace(minimized, ids[2]);
+            windows.set_minimized_visibility(minimized, true);
             windows.assign_window_to_workspace(WindowId::new(90, 1), ids[3]);
             windows.assign_window_to_workspace(WindowId::new(90, 2), ids[4]);
             let context = WorkspaceContext {
@@ -1857,27 +1965,68 @@ mod tests {
     }
 
     #[test]
-    fn shared_initial_count_is_global_and_later_desktops_stay_empty() {
+    fn shared_initial_count_stays_fixed_across_topology_changes() {
         let (a, b, c) = (SpaceId::new(51), SpaceId::new(52), SpaceId::new(53));
-        for count in [1, 6] {
+        for (count, pin_all) in [
+            (1, false),
+            (6, false),
+            (MAX_WORKSPACES, false),
+            (MAX_WORKSPACES, true),
+        ] {
             let settings = VirtualWorkspaceSettings {
                 mode: WorkspaceMode::Global,
                 default_workspace_count: count,
+                workspace_names: vec![],
+                workspace_rules: if pin_all {
+                    (0..count)
+                        .map(|index| WorkspaceLayoutRule {
+                            workspace: WorkspaceSelector::Index(index),
+                            layout: None,
+                            display: Some(vec!["a".into()]),
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                },
                 ..Default::default()
             };
             let mut store = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
-            store.ensure_visible_spaces(&[a, b], 2, |_| None);
+            store.ensure_visible_spaces(&[a, b], 2, |_| pin_all.then_some(a));
             let catalog: Vec<_> = store.catalog().collect();
-            assert_eq!(catalog.len(), count.max(2));
+            assert_eq!(catalog.len(), count);
             for (index, &id) in catalog.iter().enumerate() {
-                assert_eq!(store[id].space, if index < count.max(2) / 2 { a } else { b });
+                let boundary = if pin_all || count == 1 {
+                    count
+                } else {
+                    count / 2
+                };
+                assert_eq!(store[id].space, if index < boundary { a } else { b });
             }
             store.ensure_visible_spaces(&[a, b, c], 3, |_| None);
-            assert_eq!(store.workspace_ids(c).len(), 0);
-            assert_eq!(store.catalog().take(catalog.len()).collect::<Vec<_>>(), catalog);
-            store.ensure_visible_spaces(&[a, b, c], 3, |_| None);
-            assert_eq!(store.catalog().count(), catalog.len());
+            assert_eq!(store.active_workspace(c), None);
+            assert_eq!(store.catalog().collect::<Vec<_>>(), catalog);
+            let placement: Vec<_> = store.catalog().map(|id| (id, store[id].space)).collect();
+            let active = [a, b, c].map(|space| store.active_workspace(space));
+            // Display loss, return, and physical reordering must not run the initial
+            // allocator again. Departure fallback/restoration is owned by the Reactor.
+            for (visible, display_count) in [
+                (vec![a], 1),
+                (vec![a, b, c], 3),
+                (vec![c, b, a], 3),
+                (vec![a, b, c], 3),
+            ] {
+                store.ensure_visible_spaces(&visible, display_count, |_| pin_all.then_some(a));
+                assert_eq!(
+                    store.catalog().map(|id| (id, store[id].space)).collect::<Vec<_>>(),
+                    placement,
+                    "exposure must preserve catalog order and ownership"
+                );
+                assert_eq!([a, b, c].map(|space| store.active_workspace(space)), active);
+            }
             store.validate_persisted_topology().unwrap();
+            store
+                .plan_settings(&settings)
+                .expect("the existing catalog must allow configuration reload");
         }
     }
 
@@ -1886,13 +2035,13 @@ mod tests {
         // (displays, workspaces, 1-based pins (workspace, display)) -> owner per workspace.
         let cases: &[(usize, usize, &[(usize, usize)], &[usize])] = &[
             (2, 6, &[], &[0, 0, 0, 1, 1, 1]),
+            (2, 10, &[(3, 0), (8, 1)], &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1]),
             (3, 9, &[], &[0, 0, 0, 1, 1, 1, 2, 2, 2]),
             (2, 6, &[(2, 1)], &[1, 1, 1, 0, 0, 0]),
             (3, 6, &[(1, 2)], &[2, 2, 0, 0, 1, 1]),
             (2, 6, &[(1, 0), (2, 0), (3, 0), (4, 0)], &[0, 0, 0, 0, 1, 1]),
             (2, 4, &[(1, 0), (2, 1), (3, 0), (4, 1)], &[0, 1, 0, 1]),
-            // Everything pinned to one display: append rather than steal.
-            (3, 2, &[(1, 0), (2, 0)], &[0, 0, 1, 2]),
+            (3, 2, &[(1, 0), (2, 0)], &[0, 0]),
         ];
         for &(displays, count, pinned, expected) in cases {
             let mut pins = vec![None; count];
@@ -2360,6 +2509,7 @@ mod tests {
             title_substring: None,
             ax_role: None,
             ax_subrole: None,
+            window_tags: None,
         }];
         let mut manager = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
         let old_space = SpaceId::new(1);
@@ -2747,7 +2897,8 @@ mod tests {
         let screen = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
         let frame = CGRect::new(CGPoint::new(20.0, 37.0), CGSize::new(30.0, 20.0));
 
-        let hidden = HiddenWindowPlacement::calculate(screen, frame, HideCorner::BottomRight, &[]);
+        let (hidden, _) =
+            HiddenWindowPlacement::calculate(screen, frame, HideCorner::BottomRight, &[]);
 
         assert_eq!(hidden.origin.y, screen.max().y - 1.0);
         assert_eq!(hidden.origin.x, screen.max().x - 1.0);
@@ -2759,9 +2910,10 @@ mod tests {
         let right_neighbor = CGRect::new(CGPoint::new(100.0, 0.0), CGSize::new(100.0, 100.0));
         let frame = CGRect::new(CGPoint::new(20.0, 25.0), CGSize::new(30.0, 20.0));
 
-        let hidden = HiddenWindowPlacement::calculate(primary, frame, HideCorner::BottomRight, &[
-            right_neighbor,
-        ]);
+        let (hidden, _) =
+            HiddenWindowPlacement::calculate(primary, frame, HideCorner::BottomRight, &[
+                right_neighbor,
+            ]);
 
         assert_eq!(hidden.origin.y, primary.max().y - 1.0);
         assert_eq!(hidden.origin.x, primary.origin.x - frame.size.width + 1.0);

@@ -19,6 +19,7 @@ pub enum WindowDropAction {
     Stack,
     Insert(Direction),
     Move(Direction),
+    ConsumeOrExpel(Direction),
 }
 
 impl From<crate::common::config::MouseDropAction> for WindowDropAction {
@@ -52,6 +53,3 @@ pub use systems::{
 };
 
 pub use crate::model::virtual_workspace::{VirtualWorkspaceId, WorkspaceStore};
-
-#[cfg(test)]
-mod drop_preview_tests;

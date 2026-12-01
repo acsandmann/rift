@@ -59,6 +59,7 @@ pub enum WmEvent {
     KeyboardLayoutChanged,
     OverviewChanged,
     OverviewActivationTarget(reactor::OverviewTarget),
+    OverviewFocusOutcome(std::time::Instant, bool),
     ConfigUpdated(crate::common::config::Config),
     Command(WmCommand),
 }
@@ -307,6 +308,11 @@ impl WmController {
                     tx.send(mission_control::Event::ActivationTarget(target));
                 }
             }
+            OverviewFocusOutcome(stamp, focused) => {
+                if let Some(tx) = &self.mission_control_tx {
+                    tx.send(mission_control::Event::FocusOutcome(stamp, focused));
+                }
+            }
             OverviewChanged => {
                 if let Some(tx) = &self.mission_control_tx {
                     tx.send(mission_control::Event::RefreshCurrentWorkspace);
@@ -314,6 +320,13 @@ impl WmController {
             }
             SpaceStateUpdated(space_state, converter) => {
                 self.events_tx.send(Event::SpaceStateChanged(space_state.clone()));
+                if space_state.authoritative
+                    && let Some(tx) = &self.mission_control_tx
+                {
+                    tx.send(mission_control::Event::DesktopDisplays(
+                        space_state.screens.clone(),
+                    ));
+                }
                 _ = self
                     .input_tx
                     .send(input::Request::SpaceStateUpdated(space_state.clone(), converter));
@@ -391,7 +404,9 @@ impl WmController {
                 _ = self.input_tx.send(input::Request::SetLowPowerMode(is_low_power_mode));
             }
             KeyboardLayoutChanged => {
-                _ = self.input_tx.send(input::Request::KeyboardLayoutChanged);
+                _ = self.input_tx.send(input::Request::KeyboardLayoutChanged(
+                    self.config.config.settings.ui.mission_control.clone(),
+                ));
             }
             Command(Wm(ReloadConfig)) => self.reload_config(),
             Command(Wm(BindingMode(target))) => {
@@ -517,11 +532,16 @@ impl WmController {
         };
 
         let policy = running_app.activationPolicy();
-        if policy == NSApplicationActivationPolicy::Prohibited {
+        // A process started outside LaunchServices reads Prohibited until it
+        // sets its policy, and may show a window before rift reads Regular. A
+        // window shows it is an app, so wait for the policy as for Accessory.
+        let prohibited = policy == NSApplicationActivationPolicy::Prohibited;
+        if prohibited && source != AppDiscoverySource::WindowServer {
+            debug!(?pid, bundle = ?info.bundle_id, "App is prohibited; not spawning");
             return;
         }
         if !should_spawn_app(policy, source) {
-            if policy != NSApplicationActivationPolicy::Accessory {
+            if policy != NSApplicationActivationPolicy::Accessory && !prohibited {
                 return;
             }
             sys::app::ensure_activation_policy_observer(pid, running_app.clone(), info.clone());

@@ -22,7 +22,8 @@ use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::{self, WmCommand, WmEvent};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{
-    BindingModeSpecs, Config, DragDropSettings, HorizontalMouseWarp, MouseAction, MouseModifier,
+    BindingModeSpecs, Config, DragDropSettings, HorizontalMouseWarp, MissionControlSettings,
+    MouseAction, MouseModifier, OverviewCommand,
 };
 use crate::sys::event::{self, Hotkey, KeyCode};
 use crate::sys::hotkey::{
@@ -38,11 +39,12 @@ const MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER: u64 = 32_000_000; // 32ms ~= 31 Hz
 
 #[derive(Debug)]
 pub enum Request {
-    Warp(CGPoint),
+    Warp(CGPoint, Option<reactor::focus::FocusAuthority>),
     /// Carry the cursor's position within `from` to the same spot in `to`.
     WarpRelative {
         from: Option<CGRect>,
         to: CGRect,
+        authority: Option<reactor::focus::FocusAuthority>,
     },
     HideOnFocus,
     EnforceHidden,
@@ -51,7 +53,7 @@ pub enum Request {
     SetFocusFollowsMouseEnabled(bool),
     EnableHotkeys,
     SetBindingMode(String),
-    KeyboardLayoutChanged,
+    KeyboardLayoutChanged(MissionControlSettings),
     ConfigUpdated(Config),
     /// Complete gesture routes for visible spaces with Rift management enabled.
     LayoutModesChanged(Vec<(SpaceId, crate::common::config::LayoutMode)>),
@@ -95,6 +97,7 @@ pub struct Input {
     mission_control_active: Cell<bool>,
     activate_on_hotkey_release: Cell<bool>,
     overview_hotkey: Cell<Option<OverviewHotkey>>,
+    overview_keys: RefCell<HashMap<Hotkey, OverviewCommand>>,
     mission_control_bounds: RefCell<Vec<CGRect>>,
     overview_buttons: Cell<u8>,
     mouse_move_last_timestamp: Cell<Option<u64>>,
@@ -199,7 +202,9 @@ impl Input {
             disable_hotkey.as_ref().is_some_and(|key| !is_modifier_key(key.key_code));
         let hotkeys_enabled = self.hotkeys.borrow().iter().any(|map| !map.is_empty());
         let mut mask = build_event_mask(
-            hotkeys_enabled || keyed_disable || self.mission_control_active.get(),
+            // Keyboard launchers must end wake/unlock activation suppression
+            // even when no Rift keyboard bindings are configured.
+            true,
             hotkeys_enabled || disable_hotkey.is_some(),
             (state.event_processing_enabled
                 && (state.mouse_hides_on_focus
@@ -208,12 +213,13 @@ impl Input {
                         && state.focus_follows_mouse_enabled)))
                 || self.mission_control_active.get(),
             state.event_processing_enabled && state.mouse_hides_on_focus,
-            // Mouse-up delivery is part of the stable configured mask. Drag
-            // start/stop is frequent enough that rebuilding the WindowServer
-            // tap costs more than filtering these releases in the callback.
-            state.event_processing_enabled,
             keyed_disable || (self.activate_on_hotkey_release.get() && hotkeys_enabled),
         );
+        mask |= 1u64 << CGEventType::LeftMouseDown.0;
+        // AX can acquire a drag before optional input processing is enabled.
+        if state.mouse_features_enabled {
+            mask |= 1u64 << CGEventType::LeftMouseDragged.0;
+        }
         if self.mission_control_active.get() {
             mask |= (1u64 << CGEventType::LeftMouseDown.0)
                 | (1u64 << CGEventType::LeftMouseUp.0)
@@ -225,8 +231,7 @@ impl Input {
         }
         if state.event_processing_enabled && state.mouse_features_enabled {
             if state.mouse_settings.action1 != MouseAction::None {
-                mask |= (1u64 << CGEventType::LeftMouseDown.0)
-                    | (1u64 << CGEventType::LeftMouseDragged.0);
+                mask |= 1u64 << CGEventType::LeftMouseDown.0;
             }
             if state.mouse_settings.action2 != MouseAction::None {
                 mask |= (1u64 << CGEventType::RightMouseDown.0)
@@ -353,6 +358,7 @@ impl Input {
                 config.settings.ui.mission_control.activate_on_hotkey_release,
             ),
             overview_hotkey: Cell::new(None),
+            overview_keys: RefCell::default(),
             mission_control_bounds: RefCell::new(Vec::new()),
             overview_buttons: Cell::new(0),
             mouse_move_last_timestamp: Cell::new(None),
@@ -377,6 +383,7 @@ impl Input {
             mission_control_tx: RefCell::new(mission_control_tx),
         };
         input.install_binding_specs(config.binding_mode_specs);
+        input.rebuild_overview_keys(&config.settings.ui.mission_control);
         input
     }
 
@@ -506,14 +513,19 @@ impl Input {
                 }
                 should_rebuild_mask = true;
             }
-            Request::Warp(_) | Request::WarpRelative { .. } => {
-                let point = match request {
-                    Request::WarpRelative { from, to } => {
-                        relative_point(event::current_cursor_location().ok(), from, to)
-                    }
-                    Request::Warp(point) => point,
+            Request::Warp(..) | Request::WarpRelative { .. } => {
+                let (point, authority) = match request {
+                    Request::WarpRelative { from, to, authority } => (
+                        relative_point(event::current_cursor_location().ok(), from, to),
+                        authority,
+                    ),
+                    Request::Warp(point, authority) => (point, authority),
                     _ => unreachable!(),
                 };
+                if authority.is_some_and(|authority| !authority.allows_warp()) {
+                    return;
+                }
+                self.mouse_focus_publisher.take_latest();
                 if let Err(e) = event::warp_mouse(point) {
                     warn!("Failed to warp mouse: {e:?}");
                 }
@@ -578,13 +590,15 @@ impl Input {
                 }
             }
             Request::SetBindingMode(target) => self.transition_binding_mode(&target),
-            Request::KeyboardLayoutChanged => {
+            Request::KeyboardLayoutChanged(overview) => {
+                self.rebuild_overview_keys(&overview);
                 if self.hotkeys_active.get() {
                     self.rebuild_binding_maps();
                     should_rebuild_mask = true;
                 }
             }
             Request::ConfigUpdated(new_config) => {
+                self.rebuild_overview_keys(&new_config.settings.ui.mission_control);
                 self.activate_on_hotkey_release
                     .set(new_config.settings.ui.mission_control.activate_on_hotkey_release);
                 self.overview_hotkey.set(None);
@@ -708,9 +722,8 @@ impl Input {
         self.overview_hotkey.set(None);
         let mut state = self.state.borrow_mut();
         self.reset_gestures();
-        if state.captured_button.take().is_some() {
-            self.events_tx.send(Event::DragCancel);
-        }
+        state.captured_button = None;
+        self.events_tx.send(Event::DragCancel);
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         debug!(?flags, "Event tap was re-enabled; reconciling pressed keys");
         state.reconcile_after_event_tap_reenabled(flags);
@@ -810,51 +823,28 @@ impl Input {
                 if event::is_rift_synthetic_event(event) {
                     return true;
                 }
+                if event_type == CGEventType::KeyDown {
+                    self.events_tx.send(Event::KeyboardInput);
+                }
                 if shortcut_recorder_is_frontmost() {
                     self.state
                         .borrow_mut()
                         .reconcile_after_event_tap_reenabled(CGEvent::flags(Some(event)));
                     return true;
                 }
-                if event_type == CGEventType::KeyDown && self.mission_control_active.get() {
-                    let keycode = CGEvent::integer_value_field(
-                        Some(event),
-                        CGEventField::KeyboardEventKeycode,
-                    ) as u16;
-                    if let Some(input) = super::mission_control::Input::from_keycode(
-                        keycode,
-                        CGEvent::flags(Some(event)),
-                    ) {
-                        let configured_zoom =
-                            matches!(input, super::mission_control::Input::ZoomStep(_))
-                                && key_code_from_event(event).is_some_and(|key_code| {
-                                    let state = self.state.borrow();
-                                    let hotkey = Hotkey::new(
-                                        modifiers_from_flags_with_keys(
-                                            CGEvent::flags(Some(event)),
-                                            &state.pressed_keys,
-                                        ),
-                                        key_code,
-                                    );
-                                    self.hotkeys
-                                        .borrow()
-                                        .get(self.active_mode.get())
-                                        .is_some_and(|bindings| bindings.contains_key(&hotkey))
-                                });
-                        if !configured_zoom {
-                            if matches!(
-                                input,
-                                super::mission_control::Input::Dismiss
-                                    | super::mission_control::Input::Activate
-                            ) {
-                                self.overview_hotkey.set(None);
-                            }
-                            self.send_overview(super::mission_control::Event::Input(input));
-                            return false;
-                        }
-                    }
+                let forward =
+                    self.handle_keyboard_event(event_type, event, &mut self.state.borrow_mut());
+                if forward
+                    && event_type == CGEventType::KeyDown
+                    && CGEvent::flags(Some(event)).contains(CGEventFlags::MaskCommand)
+                    && matches!(
+                        key_code_from_event(event),
+                        Some(KeyCode::Tab | KeyCode::Space | KeyCode::Backquote)
+                    )
+                {
+                    self.events_tx.send(Event::FocusInput);
                 }
-                self.handle_keyboard_event(event_type, event, &mut self.state.borrow_mut())
+                forward
             }
             CGEventType::ScrollWheel if self.mission_control_active.get() => {
                 let continuous = CGEvent::integer_value_field(
@@ -920,7 +910,10 @@ impl Input {
                     .maybe_horizontal_mouse_warp(event)
                     .unwrap_or_else(|| CGEvent::location(Some(event)));
                 let captured = self.state.borrow().captured_button == Some(button);
-                if captured || self.native_motion_active.load(Ordering::Acquire) {
+                if captured
+                    || (button == crate::actor::drag::MouseButton::Left
+                        && self.native_motion_active.load(Ordering::Acquire))
+                {
                     let publisher = &self.drag_motion_publisher;
                     if publisher.publish(crate::actor::drag::DragMotion { point }) {
                         self.events_tx.send(Event::DragMotionPending(publisher.clone()));
@@ -955,7 +948,8 @@ impl Input {
                 } else {
                     state.mouse_settings.action2
                 };
-                if state.mouse_features_enabled
+                if state.event_processing_enabled
+                    && state.mouse_features_enabled
                     && action != MouseAction::None
                     && mouse_modifier_held(
                         state.mouse_settings.modifier,
@@ -969,6 +963,11 @@ impl Input {
                         action,
                     });
                     return false;
+                }
+                if event_type == CGEventType::LeftMouseDown
+                    && !event::is_rift_synthetic_event(event)
+                {
+                    self.events_tx.send(Event::FocusInput);
                 }
                 true
             }
@@ -1157,11 +1156,23 @@ impl Input {
         self.refresh_disable_hotkey_state(state);
 
         if event_type == CGEventType::KeyDown {
+            use super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
+            let overview_active = self.mission_control_active.get();
             if let Some(key_code) = key_code_opt {
                 let hotkey = Hotkey::new(
                     modifiers_from_flags_with_keys(state.current_flags, &state.pressed_keys),
                     key_code,
                 );
+                if overview_active && let Some(command) = self.overview_keys.borrow().get(&hotkey) {
+                    self.send_overview(OverviewEvent::Input(match command {
+                        OverviewCommand::ZoomIn => OverviewInput::ZoomStep(1),
+                        OverviewCommand::ZoomOut => OverviewInput::ZoomStep(-1),
+                        OverviewCommand::ActualSize => OverviewInput::ZoomStep(0),
+                        OverviewCommand::FitWorkspace => OverviewInput::FitWorkspace,
+                        OverviewCommand::FitAllWorkspaces => OverviewInput::FitAllWorkspaces,
+                    }));
+                    return false;
+                }
                 let active_mode = self.active_mode.get();
                 let bindings = self.hotkeys.borrow();
                 if let Some(commands) = bindings.get(active_mode).and_then(|map| map.get(&hotkey)) {
@@ -1197,6 +1208,12 @@ impl Input {
                         self.overview_hotkey.set(None);
                     }
                     for cmd in commands {
+                        if self.mission_control_active.get()
+                            && let Some(input) = super::mission_control::Input::from_command(cmd)
+                        {
+                            self.send_overview(super::mission_control::Event::Input(input));
+                            continue;
+                        }
                         match cmd {
                             WmCommand::Wm(wm_controller::WmCmd::BindingMode(target)) => {
                                 self.transition_binding_mode(target);
@@ -1209,6 +1226,19 @@ impl Input {
                     }
                     return false;
                 }
+            }
+            if overview_active
+                && let Some(input) = OverviewInput::from_keycode(
+                    CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode)
+                        as u16,
+                    flags,
+                )
+            {
+                if matches!(input, OverviewInput::Dismiss | OverviewInput::Activate) {
+                    self.overview_hotkey.set(None);
+                }
+                self.send_overview(OverviewEvent::Input(input));
+                return false;
             }
         }
 
@@ -1251,6 +1281,30 @@ impl Input {
             let previous_mode = self.active_binding_mode();
             self.active_mode.set(index);
             self.notify_binding_mode_changed(previous_mode);
+        }
+    }
+
+    fn rebuild_overview_keys(&self, settings: &MissionControlSettings) {
+        let mut bindings = self.overview_keys.borrow_mut();
+        bindings.clear();
+        if !settings.enabled {
+            return;
+        }
+        for (spec, command) in settings.keymap() {
+            let Ok(hotkey) = Hotkey::from_str(spec) else {
+                warn!(%spec, "Skipping Overview shortcut that no longer resolves for current keyboard layout");
+                continue;
+            };
+            let modifiers = hotkey.modifiers.expand_to_specific();
+            if modifiers
+                .iter()
+                .any(|&m| bindings.contains_key(&Hotkey::new(m, hotkey.key_code)))
+            {
+                warn!(%spec, "Skipping overlapping Overview shortcut for current keyboard layout");
+                continue;
+            }
+            bindings
+                .extend(modifiers.into_iter().map(|m| (Hotkey::new(m, hotkey.key_code), *command)));
         }
     }
 
@@ -1317,6 +1371,9 @@ unsafe extern "C-unwind" fn input_callback(
     // movement cannot stall at the edge.
     let this = unsafe { &*ctx.this };
     let mouse_point = if event_type == CGEventType::MouseMoved {
+        if event::is_rift_synthetic_event(event) {
+            return event_ref.as_ptr();
+        }
         let warped = if this.mission_control_active.get() {
             None
         } else {
@@ -1566,24 +1623,18 @@ fn interval_in_ticks(nanoseconds: u64, numer: u32, denom: u32) -> u64 {
     (nanoseconds * u64::from(denom)).div_ceil(u64::from(numer)).max(1)
 }
 
-// AX drag acquisition reads live HID button state. Only an active drag needs release
-// events; dragged events add no information. KeyUp releases keyed disable shortcuts.
 fn build_event_mask(
     key_down_enabled: bool,
     flags_enabled: bool,
     mouse_move_enabled: bool,
     buttons_enabled: bool,
-    release_enabled: bool,
     key_up_enabled: bool,
 ) -> CGEventMask {
-    let mut mask = 0;
+    let mut mask = (1u64 << CGEventType::LeftMouseUp.0) | (1u64 << CGEventType::RightMouseUp.0);
     if buttons_enabled {
         for ty in [CGEventType::LeftMouseDown, CGEventType::RightMouseDown] {
             mask |= 1u64 << ty.0;
         }
-    }
-    if release_enabled {
-        mask |= (1u64 << CGEventType::LeftMouseUp.0) | (1u64 << CGEventType::RightMouseUp.0);
     }
     if key_up_enabled {
         mask |= 1u64 << CGEventType::KeyUp.0;
@@ -2064,16 +2115,22 @@ mod tests {
     fn mask_tracks_mouse_feature_enablement() {
         let (input, _, _) = input();
         assert!(input.hotkeys.borrow().is_empty());
-        assert_eq!(input.desired_event_mask(), 0);
+        let keyboard_mask = 1u64 << CGEventType::KeyDown.0;
+        let stable_release_mask = (1u64 << CGEventType::LeftMouseDown.0)
+            | (1u64 << CGEventType::LeftMouseUp.0)
+            | (1u64 << CGEventType::RightMouseUp.0);
+        let native_drag_mask = 1u64 << CGEventType::LeftMouseDragged.0;
+        assert_eq!(
+            input.desired_event_mask(),
+            keyboard_mask | stable_release_mask | native_drag_mask
+        );
         input.state.borrow_mut().mouse_features_enabled = false;
         input.state.borrow_mut().event_processing_enabled = true;
-        let stable_release_mask =
-            (1u64 << CGEventType::LeftMouseUp.0) | (1u64 << CGEventType::RightMouseUp.0);
-        assert_eq!(input.desired_event_mask(), stable_release_mask);
+        assert_eq!(input.desired_event_mask(), stable_release_mask | keyboard_mask);
         input.state.borrow_mut().focus_follows_mouse_config_enabled = true;
         assert_eq!(
             input.desired_event_mask(),
-            stable_release_mask | (1u64 << CGEventType::MouseMoved.0)
+            stable_release_mask | keyboard_mask | (1u64 << CGEventType::MouseMoved.0)
         );
         input.state.borrow_mut().mouse_settings.action2 = MouseAction::Move;
         input.state.borrow_mut().mouse_features_enabled = true;
@@ -2242,6 +2299,131 @@ mod tests {
     }
 
     #[test]
+    fn overview_shortcuts_override_global_bindings_only_while_open() {
+        use super::super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
+        let (input, mut wm_rx, _) = input();
+        let (overview, mut rx) = actor::channel();
+        *input.mission_control_tx.borrow_mut() = Some(overview);
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = |enabled, keymap: &str| {
+            Config::parse(&format!(
+                "[keys]\nF2 = \"show_mission_control_all\"\n[settings.ui.mission_control]\nenabled = {enabled}\n{keymap}"
+            )).unwrap()
+        };
+        let section = "[settings.ui.mission_control.keys]\n";
+        let initial = config(true, &format!("{section}F2 = \"fit_workspace\""));
+        let overview_settings = initial.settings.ui.mission_control.clone();
+        input.on_request(Request::ConfigUpdated(initial), &recovery);
+        input.on_request(Request::EnableHotkeys, &recovery);
+        let key = |code| {
+            let event = CGEvent::new_keyboard_event(None, code, true).unwrap();
+            input.on_event(CGEventType::KeyDown, &event, None)
+        };
+        let global = |event| {
+            assert!(matches!(
+                event,
+                WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
+            ))
+        };
+        assert!(!key(120));
+        global(wm_rx.try_recv().unwrap().1);
+        assert!(rx.try_recv().is_err());
+
+        input.on_request(Request::SetMissionControlActive(true, vec![]), &recovery);
+        input.on_request(Request::KeyboardLayoutChanged(overview_settings), &recovery);
+        assert!(!key(120));
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            OverviewEvent::Input(OverviewInput::FitWorkspace)
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        input.on_request(
+            Request::ConfigUpdated(config(true, &format!("{section}F3 = \"fit_all_workspaces\""))),
+            &recovery,
+        );
+        assert!(!key(99));
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            OverviewEvent::Input(OverviewInput::FitAllWorkspaces)
+        ));
+        assert!(!key(120));
+        global(wm_rx.try_recv().unwrap().1);
+        assert!(rx.try_recv().is_err());
+
+        input.on_request(Request::ConfigUpdated(config(true, section)), &recovery);
+        assert!(key(99));
+        assert!(key(24), "an empty map disables the former built-in zoom key");
+        assert!(rx.try_recv().is_err());
+
+        input.on_request(
+            Request::ConfigUpdated(config(false, &format!("{section}F3 = \"fit_all_workspaces\""))),
+            &recovery,
+        );
+        assert!(key(99));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn configured_overview_actions_use_selected_mode_without_desktop_dispatch() {
+        use super::super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
+        use crate::common::config::WorkspaceSelector;
+        use crate::layout_engine::{Direction, LayoutCommand};
+        let commands = [
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::MoveFocus(Direction::Left),
+            )),
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::MoveNode(Direction::Right),
+            )),
+            WmCommand::Wm(wm_controller::WmCmd::MoveWindowToWorkspace(
+                WorkspaceSelector::Index(1),
+            )),
+            WmCommand::Wm(wm_controller::WmCmd::SwitchToWorkspace(
+                WorkspaceSelector::Index(1),
+            )),
+        ];
+        for (index, command) in commands.into_iter().enumerate() {
+            let (input, mut wm_rx, mut events_rx) = input();
+            let (overview, mut rx) = actor::channel();
+            *input.mission_control_tx.borrow_mut() = Some(overview);
+            input.mission_control_active.set(true);
+            input.hotkeys_active.set(true);
+            input.active_mode.set(1);
+            *input.hotkeys.borrow_mut() = vec![
+                HashMap::default(),
+                HashMap::from_iter([(Hotkey::new(Modifiers::ALT_LEFT, KeyCode::KeyA), vec![
+                    command,
+                ])]),
+            ];
+            let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+            CGEvent::set_flags(Some(&key), CGEventFlags::MaskAlternate);
+            assert!(!input.on_event(CGEventType::KeyDown, &key, None));
+            match (index, rx.try_recv().unwrap().1) {
+                (0, OverviewEvent::Input(OverviewInput::Left))
+                | (1, OverviewEvent::Input(OverviewInput::MoveNode(Direction::Right)))
+                | (
+                    2,
+                    OverviewEvent::Input(OverviewInput::MoveToWorkspace(
+                        WorkspaceSelector::Index(1),
+                        false,
+                    )),
+                )
+                | (
+                    3,
+                    OverviewEvent::Input(OverviewInput::SwitchWorkspace(WorkspaceSelector::Index(
+                        1,
+                    ))),
+                ) => {}
+                unexpected => panic!("unexpected overview action: {unexpected:?}"),
+            }
+            assert!(wm_rx.try_recv().is_err());
+            assert!(matches!(events_rx.try_recv().unwrap().1, Event::KeyboardInput));
+            assert!(events_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn explicit_overview_actions_cancel_pending_hotkey_release_activation() {
         use super::super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
         for (code, activate) in [(53, false), (36, true)] {
@@ -2273,6 +2455,30 @@ mod tests {
                 "releasing a cancelled opener must not activate again"
             );
         }
+    }
+
+    #[test]
+    fn unbound_keyboard_input_releases_lifecycle_guard_without_consuming_keys() {
+        let (input, mut wm_rx, mut events_rx) = input();
+        assert!(input.hotkeys.borrow().is_empty());
+        assert_ne!(input.desired_event_mask() & (1u64 << CGEventType::KeyDown.0), 0);
+        let event = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+        assert!(input.on_event(CGEventType::KeyDown, &event, None));
+        assert!(matches!(events_rx.try_recv().unwrap().1, Event::KeyboardInput));
+        assert!(events_rx.try_recv().is_err());
+        assert!(wm_rx.try_recv().is_err());
+
+        // Releases and Rift's own posted keys cannot release the wake guard.
+        assert!(input.on_event(CGEventType::KeyUp, &event, None));
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            0x5249_4654,
+        );
+        assert!(input.on_event(CGEventType::KeyDown, &event, None));
+        assert!(events_rx.try_recv().is_err());
+        assert!(wm_rx.try_recv().is_err());
     }
 
     #[test]
@@ -2459,8 +2665,8 @@ mod tests {
             ] {
                 let (input, _, mut events_rx) = input();
                 input.state.borrow_mut().mouse_features_enabled = enabled;
-                input.state.borrow_mut().event_processing_enabled = true;
-                // Native AX moves/resizes can acquire a drag regardless of drag_drop.enabled.
+                // Native AX moves/resizes can acquire a drag during startup and
+                // regardless of drag_drop.enabled.
                 input.native_motion_active.store(true, Ordering::Release);
                 assert_ne!(input.desired_event_mask() & (1u64 << event_type.0), 0);
                 let event =

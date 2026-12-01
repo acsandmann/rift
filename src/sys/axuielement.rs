@@ -334,7 +334,11 @@ impl AXUIElement {
     pub fn raise(&self) -> Result<()> {
         let action = CFString::from_static_str("AXRaise");
         let status = unsafe { self.inner.perform_action(action.as_ref()) };
-        if status == AXError::Success {
+        // Some apps (Rex, intermittently) refuse AXRaise. Nothing can raise such a
+        // window, and a focus target is already brought front by its make-key
+        // request. Failing here would leave the focus unconfirmed until the raise
+        // manager's timeout, stalling focus-follows-mouse.
+        if status == AXError::Success || status == AXError::ActionUnsupported {
             Ok(())
         } else {
             Err(Error::Ax(status))
@@ -385,11 +389,11 @@ impl AXUIElement {
     }
 
     pub fn process_id(&self) -> Result<pid_t> {
-        let pid = unsafe { NonNull::new_unchecked(&mut 0i32) };
-        if unsafe { self.inner.pid(pid) } == AXError::Success {
-            Ok(unsafe { *pid.as_ref() })
-        } else {
-            Err(Error::Ax(unsafe { self.inner.pid(pid) }))
+        let mut pid = 0;
+        // SAFETY: AXUIElementGetPid writes to this local for the duration of the call.
+        match unsafe { self.inner.pid(NonNull::from(&mut pid)) } {
+            AXError::Success => Ok(pid),
+            error => Err(error.into()),
         }
     }
 }

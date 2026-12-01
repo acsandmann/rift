@@ -2,12 +2,13 @@
 use cgs::app::Application;
 use cgs::controls::{Button, NumberSlider, PathField};
 use cgs::drawing::VisualEffect;
+use cgs::input::KeyRecorder;
 use cgs::layout::{HStack, Spacer, VStack};
 use cgs::settings::{Section, SettingsPage, ValidationMessage};
 use cgs::style::Font;
 use cgs::tabs::TabSelector;
 use cgs::text::{Caption, Label};
-use cgs::view::NativeView;
+use cgs::view::{NativeControl, NativeView, WeakView};
 use cgs::{Insets, Ui};
 use objc2_app_kit::*;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
@@ -15,6 +16,7 @@ use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCapture
 use super::interface_preview::StackPreview;
 use super::*;
 use crate::common::config::*;
+use crate::sys::hotkey::Hotkey;
 use crate::ui::menu_bar::MenuBarPreview;
 
 pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
@@ -47,8 +49,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     f.sync_when(
         &indicator,
         |s| s.settings.ui.menu_bar.clone(),
-        move |view, s| {
-            let settings = &s.settings.ui.menu_bar;
+        move |view, settings| {
             view.update(settings);
             width.setConstant(if settings.enabled { view.width() } else { 0.0 });
             disabled_copy.set_hidden(settings.enabled);
@@ -62,12 +63,17 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     let preview_caption = Rc::new(Caption::new(&ui, ""));
     f.sync_when(
         &preview_caption,
-        |s| s.settings.ui.menu_bar.clone(),
-        |caption, s| {
-            let settings = &s.settings.ui.menu_bar;
-            caption.set_text(if !settings.enabled {
+        |s| {
+            (
+                s.settings.ui.menu_bar.enabled,
+                s.settings.ui.menu_bar.current_display_only,
+                s.settings.ui.menu_bar.display_style,
+            )
+        },
+        |caption, (enabled, current_display_only, style)| {
+            caption.set_text(if !enabled {
                 "Turn on the indicator to see workspace information in your menu bar."
-            } else if settings.current_display_only {
+            } else if *current_display_only || *style == WorkspaceDisplayStyle::Text {
                 "Live preview · current display · Development is active"
             } else {
                 "Live preview · two displays separated by a divider"
@@ -88,11 +94,11 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
             |s| &mut s.settings.ui.menu_bar,
         )
         .description("Follows the display with the active macOS menu bar.");
-    // Text always shows just the current workspace, so the workspace filters do not apply.
-    f.enabled(&display, |s| {
+    let workspace_filters_enabled = |s: &ConfigSource| {
         let settings = &s.settings.ui.menu_bar;
         settings.enabled && settings.display_style != WorkspaceDisplayStyle::Text
-    });
+    };
+    f.enabled(&display, workspace_filters_enabled);
     let mode = f.popup(
         "Workspaces to show",
         vec![
@@ -102,10 +108,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         |s| s.settings.ui.menu_bar.mode,
         |s, value| s.settings.ui.menu_bar.mode = value,
     );
-    f.enabled(&mode, |s| {
-        let settings = &s.settings.ui.menu_bar;
-        settings.enabled && settings.display_style != WorkspaceDisplayStyle::Text
-    });
+    f.enabled(&mode, workspace_filters_enabled);
     let empty = f.field(
         "show_empty",
         |s| &s.settings.ui.menu_bar,
@@ -115,8 +118,8 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     f.sync_when(
         &empty_hint,
         |s| s.settings.ui.menu_bar.mode,
-        |hint, s| {
-            hint.set_text(if s.settings.ui.menu_bar.mode == MenuBarDisplayMode::All {
+        |hint, mode| {
+            hint.set_text(if *mode == MenuBarDisplayMode::All {
                 "The active workspace is always included."
             } else {
                 "Choose All workspaces to include empty workspaces."
@@ -124,84 +127,72 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         },
     );
     let empty = empty.description_view(empty_hint);
-    f.enabled(&empty, |s| {
-        let settings = &s.settings.ui.menu_bar;
-        settings.enabled
-            && settings.mode == MenuBarDisplayMode::All
-            && settings.display_style != WorkspaceDisplayStyle::Text
+    f.enabled(&empty, move |s| {
+        workspace_filters_enabled(s) && s.settings.ui.menu_bar.mode == MenuBarDisplayMode::All
     });
     let workspaces = Section::new(&ui, "Workspaces").row(display).row(mode).row(empty);
     let message = Rc::new(ValidationMessage::new(&ui));
     let weak_model = f.model.clone();
     let error = Rc::downgrade(&message);
+    const STYLES: [(&str, WorkspaceDisplayStyle, ActiveWorkspaceLabel); 4] = [
+        (
+            "Layout",
+            WorkspaceDisplayStyle::Layout,
+            ActiveWorkspaceLabel::Index,
+        ),
+        (
+            "Index",
+            WorkspaceDisplayStyle::Label,
+            ActiveWorkspaceLabel::Index,
+        ),
+        ("Name", WorkspaceDisplayStyle::Label, ActiveWorkspaceLabel::Name),
+        ("Text", WorkspaceDisplayStyle::Text, ActiveWorkspaceLabel::Name),
+    ];
     let style = Rc::new(
-        TabSelector::choices(&ui, &[
-            ("Layout", None),
-            ("Index", None),
-            ("Name", None),
-            ("Text", None),
-        ])
-        .on_change(move |index| {
-            Model::submit(
-                &weak_model,
-                Box::new(move |s| {
-                    let settings = &mut s.settings.ui.menu_bar;
-                    match index {
-                        0 => settings.display_style = WorkspaceDisplayStyle::Layout,
-                        1 | 2 => {
-                            settings.display_style = WorkspaceDisplayStyle::Label;
-                            settings.active_label = if index == 1 {
-                                ActiveWorkspaceLabel::Index
-                            } else {
-                                ActiveWorkspaceLabel::Name
-                            };
+        TabSelector::choices(&ui, &STYLES.map(|(name, _, _)| (name, None))).on_change(
+            move |index| {
+                Model::submit(
+                    &weak_model,
+                    Box::new(move |s| {
+                        if let Some(&(_, style, label)) = STYLES.get(index) {
+                            let settings = &mut s.settings.ui.menu_bar;
+                            settings.display_style = style;
+                            if style == WorkspaceDisplayStyle::Label {
+                                settings.active_label = label;
+                            }
                         }
-                        3 => settings.display_style = WorkspaceDisplayStyle::Text,
-                        _ => {}
-                    }
-                    Ok(())
-                }),
-                error.clone(),
-            );
-        }),
+                        Ok(())
+                    }),
+                    error.clone(),
+                );
+            },
+        ),
     );
-    let examples = MenuBarPreview::new(&ui);
-    for (index, (display, label)) in [
-        (WorkspaceDisplayStyle::Layout, ActiveWorkspaceLabel::Index),
-        (WorkspaceDisplayStyle::Label, ActiveWorkspaceLabel::Index),
-        (WorkspaceDisplayStyle::Label, ActiveWorkspaceLabel::Name),
-        (WorkspaceDisplayStyle::Text, ActiveWorkspaceLabel::Name),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let image = examples.choice_image(display, label);
-        style.ns_segmented_control().setImage_forSegment(Some(&image), index as isize);
+    for (index, (name, display, label)) in STYLES.into_iter().enumerate() {
+        let image = indicator.choice_image(display, label);
+        let control = style.ns_segmented_control();
+        control.setImage_forSegment(Some(&image), index as isize);
+        control.setToolTip_forSegment(
+            Some(&objc2_foundation::NSString::from_str(name)),
+            index as isize,
+        );
     }
     style.accessibility_label(
         "Show workspaces as: layouts, indexes, names, or current workspace text",
     );
-    for (index, tip) in
-        ["Layouts", "Indexes", "Names", "Current workspace as text"].iter().enumerate()
-    {
-        style.ns_segmented_control().setToolTip_forSegment(
-            Some(&objc2_foundation::NSString::from_str(tip)),
-            index as isize,
-        );
-    }
     f.sync_when(
         &style,
-        |s| s.settings.ui.menu_bar.clone(),
-        |style, s| {
+        |s| {
             let settings = &s.settings.ui.menu_bar;
-            let index = match (settings.display_style, settings.active_label) {
-                (WorkspaceDisplayStyle::Layout, _) => 0,
-                (WorkspaceDisplayStyle::Label, ActiveWorkspaceLabel::Index) => 1,
-                (WorkspaceDisplayStyle::Label, ActiveWorkspaceLabel::Name) => 2,
-                (WorkspaceDisplayStyle::Text, _) => 3,
-            };
-            style.set_selected(index);
-            style.ns_segmented_control().setEnabled(settings.enabled);
+            (settings.display_style, settings.active_label, settings.enabled)
+        },
+        |style, (display_style, active_label, enabled)| {
+            let index = STYLES.iter().position(|&(_, display, label)| {
+                display == *display_style
+                    && (display != WorkspaceDisplayStyle::Label || label == *active_label)
+            });
+            style.set_selected(index.unwrap_or_default());
+            style.ns_segmented_control().setEnabled(*enabled);
         },
     );
     let style = f.row("Show workspaces as", style, message).description(
@@ -232,9 +223,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     f.sync_when(
         &path,
         |s| s.settings.ui.menu_bar.layout_folder.clone(),
-        |path, s| {
-            path.set_value(&s.settings.ui.menu_bar.layout_folder);
-        },
+        |path, value| path.set_value(value),
     );
     let row = f.row("Layout folder", path, message);
     let row = f
@@ -255,12 +244,25 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     )
 }
 
+pub(super) const OVERVIEW_SHORTCUTS: [(OverviewCommand, &str); 5] = [
+    (OverviewCommand::ZoomIn, "Zoom In"),
+    (OverviewCommand::ZoomOut, "Zoom Out"),
+    (OverviewCommand::ActualSize, "Actual Size"),
+    (OverviewCommand::FitWorkspace, "Fit Current Workspace"),
+    (OverviewCommand::FitAllWorkspaces, "Fit All Workspaces"),
+];
+
 pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
     let mut f = FormBuilder::new(ui, model);
     f.tooltips = true;
     let visibility = f.fields(
         Section::new(&ui, "Workspaces"),
-        &["enabled", "show_empty_workspaces", "window_previews"],
+        &[
+            "enabled",
+            "show_empty_workspaces",
+            "window_previews",
+            "hide_toolbar",
+        ],
         |s| &s.settings.ui.mission_control,
         |s| &mut s.settings.ui.mission_control,
     );
@@ -295,16 +297,185 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
     f.enabled(&duration, |s| {
         s.settings.ui.mission_control.enabled && s.settings.ui.mission_control.fade_enabled
     });
+    let mut shortcuts = Section::new(&ui, "Keyboard Shortcuts").row(f.field(
+        "prevent_wrapping",
+        |s| &s.settings.ui.mission_control,
+        |s| &mut s.settings.ui.mission_control,
+    ));
+    for (action, label) in OVERVIEW_SHORTCUTS {
+        let controls = Rc::new(VStack::new(&ui).spacing(4.));
+        let message = Rc::new(ValidationMessage::new(&ui));
+        let model = Rc::downgrade(model);
+        let error = Rc::downgrade(&message);
+        let last = RefCell::new(None);
+        f.sync(&controls, move |controls, source| {
+            let settings = &source.settings.ui.mission_control;
+            let mut bindings: Vec<_> = settings
+                .keymap()
+                .iter()
+                .filter(|(_, command)| **command == action)
+                .map(|(key, _)| (key.clone(), source.hotkey(key)))
+                .collect();
+            // Show the familiar Command shortcut first when legacy aliases are present.
+            bindings.sort_by_key(|(_, key)| {
+                key.as_ref()
+                    .is_none_or(|key| key.modifiers != crate::sys::hotkey::Modifiers::META)
+            });
+            let current = (settings.enabled, bindings);
+            if last.borrow().as_ref() == Some(&current) {
+                return;
+            }
+            let mut rows = Vec::new();
+            let mut line = HStack::new(&ui).spacing(5.).spacer(&ui);
+            for (i, (key, hotkey)) in current.1.iter().enumerate() {
+                if i != 0 && i % 4 == 0 {
+                    rows.push(Rc::new(line));
+                    line = HStack::new(&ui).spacing(5.).spacer(&ui);
+                }
+                let recorder = overview_recorder(
+                    &ui,
+                    action,
+                    label,
+                    Some((key, hotkey.as_ref())),
+                    &model,
+                    &error,
+                    None,
+                );
+                line.add(recorder.flat_field(&ui));
+            }
+            if current.1.is_empty() {
+                let add = overview_recorder(&ui, action, label, None, &model, &error, None);
+                rows.push(Rc::new(line.push(add.flat_field(&ui))));
+            } else {
+                let pending = Rc::new(HStack::new(&ui).spacer(&ui));
+                let add = overview_recorder(
+                    &ui,
+                    action,
+                    label,
+                    None,
+                    &model,
+                    &error,
+                    Some(WeakView::new(&pending)),
+                );
+                pending.add(add.flat_field(&ui));
+                pending.set_hidden(true);
+                let reveal = pending.clone();
+                let plus = Button::new(&ui, "").symbol("plus.circle.fill").borderless().on_click(
+                    move || {
+                        reveal.set_hidden(false);
+                        add.begin_recording();
+                    },
+                );
+                let name = format!("Add a shortcut for {label}");
+                plus.accessibility_label(&name);
+                plus.tooltip(&name);
+                plus.width(20.);
+                plus.ns_button().setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                rows.push(Rc::new(line.push(plus)));
+                rows.push(pending);
+            }
+            controls.set_children(rows);
+            WeakView::new(controls).set_enabled(settings.enabled);
+            last.replace(Some(current));
+        });
+        shortcuts = shortcuts.row(f.row(label, controls, message));
+    }
     f.finish(
         SettingsPage::new(&ui, "")
             .section(visibility)
             .section(recording)
             .section(transitions.row(duration))
-            .section(Caption::new(
-                &ui,
-                "Changes are saved now and take effect after restarting Rift.",
-            )),
+            .section(shortcuts)
+            .section(Caption::new(&ui, "Enabling Overview requires restarting Rift.")),
     )
+}
+
+fn overview_shortcut_edit(
+    model: &Weak<Model>,
+    error: &Weak<ValidationMessage>,
+    action: OverviewCommand,
+    old: Option<String>,
+) -> impl Fn(Option<String>) + 'static {
+    let (model, error) = (model.clone(), error.clone());
+    move |new| {
+        let old = old.clone();
+        Model::submit(
+            &model,
+            Box::new(move |source| source.edit_overview_shortcut(action, old.as_deref(), new)),
+            error.clone(),
+        );
+    }
+}
+
+fn overview_recorder(
+    ui: &Ui,
+    action: OverviewCommand,
+    label: &str,
+    binding: Option<(&String, Option<&Hotkey>)>,
+    model: &Weak<Model>,
+    error: &Weak<ValidationMessage>,
+    pending: Option<WeakView>,
+) -> Rc<KeyRecorder> {
+    use super::commands::{recorded_key, recording_guard, shortcut};
+    let old = binding.map(|(key, _)| key.clone());
+    let original = binding.and_then(|(_, hotkey)| hotkey.map(shortcut));
+    let recorder = Rc::new_cyclic(|weak: &Weak<KeyRecorder>| {
+        let (weak, model, error) = (weak.clone(), model.clone(), error.clone());
+        let (old, original) = (old.clone(), original.clone());
+        let submit = overview_shortcut_edit(&model, &error, action, old.clone());
+        let mut capture = recording_guard(model.clone(), error.clone());
+        let target = old.clone();
+        let validation = error.clone();
+        KeyRecorder::new(ui)
+            .placeholder("Add Shortcut")
+            .capture(move |recording| {
+                let result = capture(recording);
+                if !recording {
+                    report(&validation, &Ok(()));
+                }
+                if (!recording || result.is_err())
+                    && let Some(view) = pending.as_ref().and_then(WeakView::load)
+                {
+                    view.setHidden(true);
+                }
+                result
+            })
+            .conflict(move |value| {
+                let result = recorded_key(value)
+                    .ok_or_else(|| "This key cannot be assigned as a shortcut".to_owned())
+                    .and_then(|key| {
+                        model
+                            .upgrade()
+                            .ok_or_else(|| "Settings has closed".to_owned())?
+                            .source
+                            .borrow()
+                            .validate_overview_shortcut(action, target.as_deref(), Some(&key))
+                    });
+                report(&error, &result);
+                result.err()
+            })
+            .on_change(move |value| {
+                if let Some(recorder) = weak.upgrade() {
+                    recorder.set_value(original.clone());
+                    if let (None, Some(key)) = (&original, &old) {
+                        recorder.set_title(key);
+                    }
+                }
+                if old.is_some() || value.is_some() {
+                    submit(value.as_ref().and_then(recorded_key));
+                }
+            })
+    });
+    recorder.control_size(NSControlSize::Small);
+    recorder.accessibility_label(&format!(
+        "{} {label} shortcut",
+        if old.is_some() { "Change" } else { "Add" }
+    ));
+    recorder.set_value(original.clone());
+    if let (None, Some(key)) = (&original, &old) {
+        recorder.set_title(key);
+    }
+    recorder
 }
 
 fn screen_recording_status() -> &'static str {
@@ -324,14 +495,14 @@ pub(super) fn stack_tabs(ui: Ui, model: &Rc<Model>) -> Page {
     f.sync_when(
         &preview,
         |s| s.settings.ui.stack_line.clone(),
-        |view, s| view.update(&s.settings.ui.stack_line),
+        |view, settings| view.update(settings),
     );
     let caption = Rc::new(Caption::new(&ui, ""));
     f.sync_when(
         &caption,
         |s| s.settings.ui.stack_line.enabled,
-        |caption, s| {
-            caption.set_text(if s.settings.ui.stack_line.enabled {
+        |caption, enabled| {
+            caption.set_text(if *enabled {
                 "Example macOS apps. Select or close a tab."
             } else {
                 "Tabs are hidden. Example windows remain stacked."

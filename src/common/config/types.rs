@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use regex::RegexBuilder;
 pub use rift_protocol::{AnimationEasing, ConfigCommand, LayoutMode, WorkspaceSelector};
@@ -72,6 +73,13 @@ pub struct VirtualWorkspaceSettings {
     /// Remember the focused window in each workspace.
     #[setting(label = "Preserve workspace focus", aliases = "remember active focus")]
     pub preserve_focus_per_workspace: bool,
+    #[serde(default)]
+    /// Bring windows to the active workspace when restoring them or showing a hidden app.
+    #[setting(
+        label = "Restore windows to active workspace",
+        aliases = "unminimize deminiaturize dock"
+    )]
+    pub restore_windows_to_active_workspace: bool,
     #[serde(default)]
     /// Return to the previous workspace when the active workspace is selected again.
     #[setting(
@@ -184,6 +192,10 @@ pub struct AppWorkspaceRule {
     /// reported by the AX APIs for a window (exact string match).
     #[setting(custom)]
     pub ax_subrole: Option<String>,
+    /// Required SLS window tags; all bits must be present.
+    #[doc(hidden)]
+    #[setting(ignore)]
+    pub window_tags: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
@@ -208,6 +220,7 @@ impl Default for VirtualWorkspaceSettings {
             default_workspace_count: default_workspace_count(),
             auto_assign_windows: true,
             preserve_focus_per_workspace: true,
+            restore_windows_to_active_workspace: false,
             workspace_auto_back_and_forth: false,
             prevent_wrapping: false,
             workspace_names: default_workspace_names(),
@@ -298,15 +311,37 @@ impl VirtualWorkspaceSettings {
             }
         }
 
-        // Validate rules and check duplicates in a single pass
-        let mut seen_app_ids = crate::common::collections::HashSet::default();
-        let mut seen_app_names = crate::common::collections::HashSet::default();
-        let mut seen_title_regexes = crate::common::collections::HashSet::default();
-        let mut seen_title_substrings = crate::common::collections::HashSet::default();
-        let mut seen_ax_roles = crate::common::collections::HashSet::default();
-        let mut seen_ax_subroles = crate::common::collections::HashSet::default();
+        // Rules for different apps can share a title or AX role. A rule is only a duplicate
+        // when it matches exactly the same windows as an earlier one, and since the earlier
+        // rule wins a tie, the later one would never apply.
+        let mut seen_matchers: crate::common::collections::HashMap<_, usize> = Default::default();
 
         for (index, rule) in self.app_rules.iter().enumerate() {
+            fn field(value: &Option<String>) -> Option<&str> {
+                value.as_deref().filter(|v| !v.is_empty())
+            }
+            let matcher = (
+                field(&rule.app_id).map(str::to_ascii_lowercase),
+                field(&rule.app_name).map(str::to_lowercase),
+                field(&rule.title_regex).map(str::to_owned),
+                field(&rule.title_substring).map(str::to_lowercase),
+                field(&rule.ax_role).map(str::to_owned),
+                field(&rule.ax_subrole).map(str::to_owned),
+                rule.window_tags,
+            );
+            let first = *seen_matchers.entry(matcher).or_insert(index);
+            if first != index {
+                issues.push(format!(
+                    "App rule {index} matches the same windows as rule {first}, so it never applies"
+                ));
+            }
+
+            if rule.window_tags.is_some_and(|mask| mask == 0 || mask > i64::MAX as u64) {
+                issues.push(format!(
+                    "App rule {index} window_tags must be between 1 and 9223372036854775807"
+                ));
+            }
+
             let app_id_empty = rule.app_id.as_ref().map_or(true, |id| id.is_empty());
             if app_id_empty
                 && rule.app_name.is_none()
@@ -314,9 +349,10 @@ impl VirtualWorkspaceSettings {
                 && rule.title_substring.is_none()
                 && rule.ax_role.is_none()
                 && rule.ax_subrole.is_none()
+                && rule.window_tags.is_none()
             {
                 issues.push(format!(
-                    "App rule {} has no app_id, app_name, title_regex, or title_substring specified",
+                    "App rule {} needs at least one matching condition (application, title, Accessibility role, or raw window tags)",
                     index
                 ));
             }
@@ -375,26 +411,6 @@ impl VirtualWorkspaceSettings {
                         index, app_id
                     ));
                 }
-
-                let has_specific_match = rule.app_name.is_some()
-                    || rule.title_regex.is_some()
-                    || rule.title_substring.is_some()
-                    || rule.ax_role.is_some()
-                    || rule.ax_subrole.is_some();
-                if !app_id.is_empty() && !has_specific_match && !seen_app_ids.insert(app_id) {
-                    issues.push(format!("Duplicate app_id '{}' in rule {}", app_id, index));
-                }
-            }
-
-            if let Some(ref app_name) = rule.app_name {
-                let has_specific_match = rule.app_id.is_some()
-                    || rule.title_regex.is_some()
-                    || rule.title_substring.is_some()
-                    || rule.ax_role.is_some()
-                    || rule.ax_subrole.is_some();
-                if !has_specific_match && !seen_app_names.insert(app_name) {
-                    issues.push(format!("Duplicate app_name '{}' in rule {}", app_name, index));
-                }
             }
 
             if let Some(ref title_re) = rule.title_regex {
@@ -407,8 +423,6 @@ impl VirtualWorkspaceSettings {
                         "App rule {} has invalid title_regex '{}': {}",
                         index, title_re, error
                     ));
-                } else if !seen_title_regexes.insert(title_re) {
-                    issues.push(format!("Duplicate title_regex '{}' in rule {}", title_re, index));
                 }
             }
 
@@ -425,31 +439,14 @@ impl VirtualWorkspaceSettings {
                 ));
             }
 
-            if let Some(ref title_sub) = rule.title_substring {
-                if title_sub.is_empty() {
-                    issues.push(format!("App rule {} has empty title_substring", index));
-                } else if !seen_title_substrings.insert(title_sub) {
-                    issues.push(format!(
-                        "Duplicate title_substring '{}' in rule {}",
-                        title_sub, index
-                    ));
-                }
+            if rule.title_substring.as_deref() == Some("") {
+                issues.push(format!("App rule {} has empty title_substring", index));
             }
-
-            if let Some(ref ax_role) = rule.ax_role {
-                if ax_role.is_empty() {
-                    issues.push(format!("App rule {} has empty ax_role", index));
-                } else if !seen_ax_roles.insert(ax_role) {
-                    issues.push(format!("Duplicate ax_role '{}' in rule {}", ax_role, index));
-                }
+            if rule.ax_role.as_deref() == Some("") {
+                issues.push(format!("App rule {} has empty ax_role", index));
             }
-
-            if let Some(ref ax_sub) = rule.ax_subrole {
-                if ax_sub.is_empty() {
-                    issues.push(format!("App rule {} has empty ax_subrole", index));
-                } else if !seen_ax_subroles.insert(ax_sub) {
-                    issues.push(format!("Duplicate ax_subrole '{}' in rule {}", ax_sub, index));
-                }
+            if rule.ax_subrole.as_deref() == Some("") {
+                issues.push(format!("App rule {} has empty ax_subrole", index));
             }
         }
 
@@ -510,25 +507,23 @@ pub struct Settings {
     #[setting(ignore)]
     pub animation_duration: f64,
     #[serde(default = "default_animation_fps")]
-    /// Maximum number of frames per second during a window animation.
-    // #[setting(
-    //     label = "Frame rate",
-    //     group = "general",
-    //     enabled_by = "animate",
-    //     aliases = "animation fps performance"
-    // )]
-    #[setting(ignore)]
+    /// Maximum window animation frame rate. Zero follows the display.
+    #[setting(
+        label = "Frame rate limit (0 = automatic)",
+        group = "general",
+        enabled_by = "animate",
+        aliases = "animation fps performance"
+    )]
     pub animation_fps: f64,
     #[serde(default)]
     /// The timing curve used for window animations.
-    // #[setting(
-    //     label = "Animation easing",
-    //     group = "general",
-    //     choices,
-    //     enabled_by = "animate",
-    //     aliases = "transition curve"
-    // )]
-    #[setting(ignore)]
+    #[setting(
+        label = "Animation easing",
+        group = "general",
+        choices,
+        enabled_by = "animate",
+        aliases = "transition curve"
+    )]
     pub animation_easing: AnimationEasing,
     #[serde(default = "yes")]
     /// Start Rift with automatic tiling turned off.
@@ -856,7 +851,6 @@ pub struct MenuBarSettings {
     pub enabled: bool,
     #[serde(default)]
     /// Include workspaces without windows in the menu bar.
-    // The settings page enables this row; it also depends on mode and display style.
     #[setting(label = "Show empty workspaces")]
     pub show_empty: bool,
     #[serde(default = "yes")]
@@ -865,7 +859,6 @@ pub struct MenuBarSettings {
     pub show_binding_mode: bool,
     #[serde(default)]
     /// Only show workspaces from the display currently hosting the active menu bar.
-    // The settings page enables this row; it also depends on display style.
     #[setting(label = "Only show current display")]
     pub current_display_only: bool,
     #[serde(default)]
@@ -877,11 +870,11 @@ pub struct MenuBarSettings {
     #[setting(label = "Workspace labels", choices, enabled_by = "enabled")]
     pub active_label: ActiveWorkspaceLabel,
     #[serde(default)]
-    /// Show workspace labels or layout indicators.
+    /// Show workspace layouts, labels, or just the current workspace as text.
     #[setting(label = "Display style", choices, enabled_by = "enabled")]
     pub display_style: WorkspaceDisplayStyle,
     #[serde(default)]
-    /// Wrap workspace labels or layout indicators in brackets when a window is fullscreen.
+    /// Wrap a fullscreen workspace indicator in brackets.
     #[setting(label = "Show fullscreen indicator", enabled_by = "enabled")]
     pub show_fullscreen_indicator: bool,
     #[serde(default = "default_layout_folder")]
@@ -1094,6 +1087,10 @@ impl StackLineReserve {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MissionControlSettings {
+    /// Overview-only shortcuts. An omitted map uses the built-in bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(ignore)]
+    pub keys: Option<BTreeMap<String, OverviewCommand>>,
     #[serde(default)]
     /// Release the shortcut key and all modifier keys to switch to the selected window or workspace.
     /// When turned off, press Return or click to switch.
@@ -1102,6 +1099,10 @@ pub struct MissionControlSettings {
         enabled_by = "enabled"
     )]
     pub activate_on_hotkey_release: bool,
+    /// Stop directional window selection at the first and last windows in Overview.
+    #[serde(default)]
+    #[setting(label = "Stop at first and last window", enabled_by = "enabled")]
+    pub prevent_wrapping: bool,
     /// Include workspaces without windows in Overview.
     #[serde(default = "yes")]
     #[setting(label = "Show empty workspaces", enabled_by = "enabled")]
@@ -1110,6 +1111,10 @@ pub struct MissionControlSettings {
     /// Show a preview of each window in Overview. Requires Screen Recording permission.
     #[setting(label = "Window previews", enabled_by = "enabled")]
     pub window_previews: bool,
+    /// Hide the camera and navigation controls in the corner of Overview.
+    #[serde(default)]
+    #[setting(label = "Hide toolbar", enabled_by = "enabled")]
+    pub hide_toolbar: bool,
     #[serde(default)]
     /// Enable the workspace Overview. Requires restarting Rift.
     #[setting(label = "Enabled", order = 0)]
@@ -1122,6 +1127,37 @@ pub struct MissionControlSettings {
     /// Duration of Overview entry and camera navigation, in milliseconds.
     #[setting(label = "Animation duration", unit = "ms", enabled_by = "enabled")]
     pub fade_duration_ms: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewCommand {
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
+    FitWorkspace,
+    FitAllWorkspaces,
+}
+
+impl MissionControlSettings {
+    pub fn keymap(&self) -> &BTreeMap<String, OverviewCommand> {
+        use OverviewCommand::*;
+        static DEFAULTS: std::sync::LazyLock<BTreeMap<String, OverviewCommand>> =
+            std::sync::LazyLock::new(|| {
+                let mut keys = BTreeMap::from([
+                    ("F".into(), FitWorkspace),
+                    ("Shift + F".into(), FitAllWorkspaces),
+                ]);
+                for (key, command) in [("Equal", ZoomIn), ("Minus", ZoomOut), ("0", ActualSize)] {
+                    // Preserve the original zoom keys, which accepted Meta and Shift independently.
+                    for prefix in ["", "Meta + ", "Shift + ", "Meta + Shift + "] {
+                        keys.insert(format!("{prefix}{key}"), command);
+                    }
+                }
+                keys
+            });
+        self.keys.as_ref().unwrap_or(&DEFAULTS)
+    }
 }
 
 fn default_mission_control_fade_duration_ms() -> f64 { 180.0 }
@@ -1204,6 +1240,10 @@ impl Default for TraditionalLayoutSettings {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BspLayoutSettings {
+    /// Split along the longer side of the current tile.
+    #[serde(default)]
+    #[setting(label = "Split along the longer side")]
+    pub split_by_aspect_ratio: bool,
     #[serde(flatten)]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
@@ -1223,6 +1263,10 @@ pub struct LayoutSettings {
     #[serde(default)]
     #[setting(label = "Default layout", choices)]
     pub mode: LayoutMode,
+    /// Exit fullscreen on the selected window when moving focus directionally.
+    #[serde(default)]
+    #[setting(ignore)]
+    pub exit_fullscreen_on_move_focus: bool,
     /// Traditional layout configuration
     #[serde(default)]
     #[setting(ignore)]
@@ -1586,16 +1630,19 @@ impl Settings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
-        if self.animation_duration < 0.0 {
+        if !valid_presentation_duration(self.animation_duration) {
             issues.push(format!(
-                "animation_duration must be non-negative, got {}",
+                "animation_duration must be finite, non-negative and representable, got {}",
                 self.animation_duration
             ));
         }
 
-        if self.animation_fps <= 0.0 {
+        if self.animation_fps != 0.0
+            && (!self.animation_fps.is_finite()
+                || !valid_presentation_duration(self.animation_fps.recip()))
+        {
             issues.push(format!(
-                "animation_fps must be positive, got {}",
+                "animation_fps must be zero or a finite rate with a representable interval, got {}",
                 self.animation_fps
             ));
         }
@@ -1853,7 +1900,15 @@ fn default_master_stack_new_window_placement() -> MasterStackNewWindowPlacement 
 
 fn default_animation_duration() -> f64 { 0.3 }
 
-fn default_animation_fps() -> f64 { 100.0 }
+fn valid_presentation_duration(seconds: f64) -> bool {
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .and_then(|duration| duration.checked_mul(2))
+        .and_then(|duration| std::time::Instant::now().checked_add(duration))
+        .is_some()
+}
+
+fn default_animation_fps() -> f64 { 0.0 }
 
 fn default_layout_folder() -> PathBuf { PathBuf::from("~/.config/rift/layouts") }
 
@@ -1904,6 +1959,56 @@ impl ConfigSource {
     /// The hotkey a binding key triggers, with this source's modifier combinations.
     pub fn hotkey(&self, key: &str) -> Option<Hotkey> {
         Config::binding_hotkey(key, &self.modifier_combinations).map(|(_, hotkey)| hotkey)
+    }
+
+    pub fn validate_overview_shortcut(
+        &self,
+        action: OverviewCommand,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<(), String> {
+        let settings = &self.settings.ui.mission_control;
+        let keys = settings.keymap();
+        if !settings.enabled || old.is_some_and(|key| keys.get(key) != Some(&action)) {
+            return Err("Overview shortcuts changed elsewhere; try again".into());
+        }
+        if let Some(key) = new {
+            let hotkey =
+                self.hotkey(key).ok_or_else(|| format!("“{key}” is not a valid shortcut"))?;
+            if let Some(other) = keys.keys().find(|other| {
+                Some(other.as_str()) != old
+                    && self.hotkey(other).is_some_and(|other| other.overlaps(&hotkey))
+            }) {
+                return Err(format!("“{other}” already uses this shortcut in Overview"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn edit_overview_shortcut(
+        &mut self,
+        action: OverviewCommand,
+        old: Option<&str>,
+        new: Option<String>,
+    ) -> Result<(), String> {
+        self.validate_overview_shortcut(action, old, new.as_deref())?;
+        if let (Some(old), Some(new)) = (old, &new)
+            && self.hotkey(old) == self.hotkey(new)
+        {
+            return Ok(());
+        }
+        let settings = &mut self.settings.ui.mission_control;
+        if settings.keys.is_none() {
+            settings.keys = Some(settings.keymap().clone());
+        }
+        let keys = settings.keys.as_mut().unwrap();
+        if let Some(old) = old {
+            keys.remove(old);
+        }
+        if let Some(key) = new {
+            keys.insert(key, action);
+        }
+        Ok(())
     }
 
     /// The binding in `mode`, other than `except`, that the keys of `key` would also trigger.

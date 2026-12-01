@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use nix::unistd::getuid;
@@ -54,13 +55,36 @@ fn plist_path() -> io::Result<PathBuf> {
     Ok(home.join("Library").join("LaunchAgents").join(format!("{RIFT_PLIST}.plist")))
 }
 
+// Preserve Homebrew's opt symlink rather than canonicalizing into the Cellar.
+fn bundle_executable(path: PathBuf) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        for ancestor in real.ancestors() {
+            if ancestor.file_name().is_some_and(|name| name == "Cellar") {
+                if let Ok(relative) = real.strip_prefix(ancestor) {
+                    let mut parts = relative.components();
+                    if parts.next().is_some_and(|part| part.as_os_str() == "rift") {
+                        let stable = ancestor
+                            .parent()
+                            .unwrap()
+                            .join("opt/rift/Rift.app/Contents/MacOS/rift");
+                        if stable.is_file() {
+                            return stable;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    path
+}
+
 fn find_rift_executable_in_path(path_env: &std::ffi::OsStr) -> io::Result<Option<PathBuf>> {
     let mut current_dir: Option<PathBuf> = None;
     for dir in env::split_paths(path_env) {
         let candidate = dir.join("rift");
         if candidate.is_file() {
             if candidate.is_absolute() {
-                return Ok(Some(candidate));
+                return Ok(Some(bundle_executable(candidate)));
             }
 
             let base = match current_dir.as_ref() {
@@ -70,7 +94,7 @@ fn find_rift_executable_in_path(path_env: &std::ffi::OsStr) -> io::Result<Option
                     current_dir.as_ref().expect("just set")
                 }
             };
-            return Ok(Some(base.join(candidate)));
+            return Ok(Some(bundle_executable(base.join(candidate))));
         }
     }
     Ok(None)
@@ -91,7 +115,7 @@ fn find_rift_executable() -> io::Result<PathBuf> {
     })?;
     let sibling = exe_path.with_file_name("rift");
     if sibling.is_file() {
-        return Ok(sibling);
+        return Ok(bundle_executable(sibling));
     }
 
     Err(io::Error::new(
@@ -114,10 +138,18 @@ fn plist_contents() -> io::Result<String> {
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "non-UTF8 executable path"))?;
 
+    let escape = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
     let plist = format!(
-        r#"<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
-<plist version=\"1.0\">
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
 <dict>
     <key>Label</key>
     <string>{name}</string>
@@ -155,9 +187,9 @@ fn plist_contents() -> io::Result<String> {
 </plist>
 "#,
         name = RIFT_PLIST,
-        exe = exe_str,
-        path_env = path_env,
-        user = user
+        exe = escape(exe_str),
+        path_env = escape(&path_env),
+        user = escape(&user)
     );
 
     Ok(plist)
@@ -201,21 +233,39 @@ fn run_launchctl(args: &[&str], suppress_output: bool) -> io::Result<i32> {
     }
 }
 
-fn spawn_launchctl(args: &[&str]) -> io::Result<()> {
-    let mut cmd = Command::new(LAUNCHCTL_PATH);
-    cmd.args(args);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let _child = cmd.spawn()?;
-    Ok(())
+fn service_is_loaded(target: &str) -> io::Result<bool> {
+    match run_launchctl(&["print", target], true)? {
+        0 => Ok(true),    // Includes a loaded job whose process is stopped.
+        113 => Ok(false), // launchctl: could not find service.
+        code => Err(io::Error::other(format!(
+            "launchctl print {target} failed (exit {code})"
+        ))),
+    }
 }
 
-fn service_is_running() -> io::Result<bool> {
-    let uid = getuid();
-    let service_target = format!("gui/{}/{}", uid, RIFT_PLIST);
-    match run_launchctl(&["print", &service_target], true) {
-        Ok(code) => Ok(code == 0),
-        Err(_) => Ok(false),
+fn launchctl(args: &[&str]) -> io::Result<()> {
+    match run_launchctl(args, false)? {
+        0 => Ok(()),
+        code => Err(io::Error::other(format!(
+            "launchctl {} failed (exit {code})",
+            args.join(" ")
+        ))),
     }
+}
+
+fn bootout(target: &str) -> io::Result<()> {
+    launchctl(&["bootout", target])?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while service_is_loaded(target)? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{target} is still loaded"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 pub fn service_install_internal(plist_path: &Path) -> io::Result<()> {
@@ -224,18 +274,16 @@ pub fn service_install_internal(plist_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_plist_up_to_date(plist_path: &Path) -> io::Result<bool> {
+fn pending_plist_update(plist_path: &Path) -> io::Result<Option<String>> {
+    // Nix/Home Manager own these symlinks and their service arguments.
+    if fs::symlink_metadata(plist_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(None);
+    }
     let desired = plist_contents()?;
     match fs::read_to_string(plist_path) {
-        Ok(existing) if existing == desired => Ok(false),
-        Ok(_) => {
-            write_file_atomic(plist_path, &desired)?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            write_file_atomic(plist_path, &desired)?;
-            Ok(true)
-        }
+        Ok(existing) if existing == desired => Ok(None),
+        Ok(_) => Ok(Some(desired)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(desired)),
         Err(err) => Err(err),
     }
 }
@@ -259,7 +307,7 @@ pub fn service_uninstall() -> io::Result<()> {
             format!("service file '{}' is not installed", plist_path.display()),
         ));
     }
-    if service_is_running()? {
+    if service_is_loaded(&format!("gui/{}/{}", getuid(), RIFT_PLIST))? {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             "service is still running; stop it first with `rift service stop` before uninstalling",
@@ -269,138 +317,56 @@ pub fn service_uninstall() -> io::Result<()> {
     Ok(())
 }
 
-pub fn service_start() -> io::Result<()> {
-    let plist_path = plist_path()?;
-    if !plist_path.is_file() {
-        service_install_internal(&plist_path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "service file '{}' could not be installed: {}",
-                    plist_path.display(),
-                    e
-                ),
-            )
-        })?;
-    }
+pub fn service_start() -> io::Result<()> { start_or_restart(false) }
 
-    let uid = getuid();
-    let service_target = format!("gui/{}/{}", uid, RIFT_PLIST);
-    let domain_target = format!("gui/{}", uid);
+pub fn service_restart() -> io::Result<()> { start_or_restart(true) }
 
-    let plist_changed = if env::var_os("USER").is_some() && env::var_os("PATH").is_some() {
-        ensure_plist_up_to_date(&plist_path)?
-    } else {
-        false
-    };
-
-    let is_bootstrapped = run_launchctl(&["print", &service_target], true).unwrap_or(1);
-    if is_bootstrapped != 0 {
-        let _ = run_launchctl(&["enable", &service_target], true);
-
-        let _ = spawn_launchctl(&["bootstrap", &domain_target, plist_path.to_str().unwrap()]);
-        let _ = std::thread::sleep(std::time::Duration::from_millis(150));
-        let code = run_launchctl(&["kickstart", &service_target], false)?;
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("kickstart after bootstrap failed (exit {})", code),
-            ))
-        }
-    } else {
-        let code = run_launchctl(&["kickstart", &service_target], false)?;
-        if code == 0 {
-            return Ok(());
-        }
-
-        if plist_changed {
-            let _ = run_launchctl(&["bootout", &domain_target, plist_path.to_str().unwrap()], true);
-            let _ = spawn_launchctl(&["bootstrap", &domain_target, plist_path.to_str().unwrap()]);
-            let _ = std::thread::sleep(std::time::Duration::from_millis(150));
-            let code2 = run_launchctl(&["kickstart", &service_target], false)?;
-            if code2 == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "kickstart failed (exit {}), reload+kickstart failed (exit {})",
-                        code, code2
-                    ),
-                ))
-            }
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("kickstart failed (exit {})", code),
-            ))
-        }
-    }
-}
-
-pub fn service_restart() -> io::Result<()> {
-    let plist_path = plist_path()?;
-    if !plist_path.is_file() {
+fn start_or_restart(restart: bool) -> io::Result<()> {
+    let path = plist_path()?;
+    if restart && !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("service file '{}' is not installed", plist_path.display()),
+            format!("service file '{}' is not installed", path.display()),
         ));
     }
-
-    let uid = getuid();
-    let service_target = format!("gui/{}/{}", uid, RIFT_PLIST);
-    let code = run_launchctl(&["kickstart", "-k", &service_target], false)?;
-    if code == 0 {
-        Ok(())
+    let domain = format!("gui/{}", getuid());
+    let target = format!("{domain}/{RIFT_PLIST}");
+    let path_str = path.to_str().ok_or_else(|| io::Error::other("non-UTF8 LaunchAgent path"))?;
+    let mut loaded = service_is_loaded(&target)?;
+    if (!path.is_file() || env::var_os("USER").is_some() && env::var_os("PATH").is_some())
+        && let Some(desired) = pending_plist_update(&path)?
+    {
+        // Keep the old plist if removal fails so a retry still detects the update.
+        if loaded {
+            bootout(&target)?;
+            loaded = false;
+        }
+        write_file_atomic(&path, &desired)?;
+    }
+    if !loaded {
+        launchctl(&["enable", &target])?;
+        launchctl(&["bootstrap", &domain, path_str])?;
+    }
+    if restart && loaded {
+        launchctl(&["kickstart", "-k", &target])
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("kickstart -k failed (exit {})", code),
-        ))
+        launchctl(&["kickstart", &target])
     }
 }
 
 pub fn service_stop() -> io::Result<()> {
-    let plist_path = plist_path()?;
-    if !plist_path.is_file() {
+    let path = plist_path()?;
+    if !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("service file '{}' is not installed", plist_path.display()),
+            format!("service file '{}' is not installed", path.display()),
         ));
     }
-
-    let uid = getuid();
-    let service_target = format!("gui/{}/{}", uid, RIFT_PLIST);
-    let domain_target = format!("gui/{}", uid);
-
-    let is_bootstrapped = run_launchctl(&["print", &service_target], true).unwrap_or(1);
-
-    if is_bootstrapped != 0 {
-        let code = run_launchctl(&["kill", "SIGTERM", &service_target], false)?;
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("kill SIGTERM failed (exit {})", code),
-            ))
-        }
-    } else {
-        let code1 =
-            run_launchctl(&["bootout", &domain_target, plist_path.to_str().unwrap()], false)?;
-        let code2 = run_launchctl(&["disable", &service_target], false)?;
-
-        if code1 == 0 && code2 == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("bootout exit {}, disable exit {}", code1, code2),
-            ))
-        }
+    let target = format!("gui/{}/{}", getuid(), RIFT_PLIST);
+    if service_is_loaded(&target)? {
+        bootout(&target)?;
     }
+    launchctl(&["disable", &target])
 }
 
 #[cfg(test)]
@@ -408,6 +374,20 @@ mod tests {
     use std::os::unix::fs as unix_fs;
 
     use super::*;
+
+    #[test]
+    fn service_refresh_preserves_externally_managed_plist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let managed = tmp.path().join("managed.plist");
+        let agent = tmp.path().join("agent.plist");
+        let contents = "externally managed service configuration";
+        fs::write(&managed, contents).unwrap();
+        unix_fs::symlink(&managed, &agent).unwrap();
+
+        assert!(pending_plist_update(&agent).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&managed).unwrap(), contents);
+        assert!(fs::symlink_metadata(&agent).unwrap().file_type().is_symlink());
+    }
 
     #[test]
     fn find_rift_executable_prefers_stable_symlink_path() {

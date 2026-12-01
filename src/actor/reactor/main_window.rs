@@ -1,6 +1,9 @@
+use std::time::Instant;
+
 use super::Event;
 use crate::actor::app::{Quiet, WindowId, pid_t};
 use crate::common::collections::HashMap;
+use crate::sys::screen::SpaceId;
 
 #[derive(Default)]
 pub(crate) struct MainWindowTracker {
@@ -8,6 +11,8 @@ pub(crate) struct MainWindowTracker {
     global_frontmost: Option<pid_t>,
     window_server_focus: Option<WindowId>,
     window_server_focus_authoritative: bool,
+    native_space: Option<SpaceId>,
+    sampled_at: Option<Instant>,
 }
 
 struct AppState {
@@ -33,12 +38,6 @@ impl MainWindowTracker {
             &Event::ApplicationThreadTerminated(pid) => {
                 self.apps.remove(&pid);
                 if self.window_server_focus.is_some_and(|wid| wid.pid == pid) {
-                    self.window_server_focus = None;
-                }
-                return None;
-            }
-            &Event::WindowDestroyed(wid) => {
-                if self.window_server_focus == Some(wid) {
                     self.window_server_focus = None;
                 }
                 return None;
@@ -76,7 +75,12 @@ impl MainWindowTracker {
                 app.main_window = wid;
                 (pid, quiet)
             }
-            &Event::WindowServerFocusChanged(wid, _) => {
+            &Event::WindowServerFocusChanged(wid, space, at) => {
+                if at.is_some_and(|at| self.native_sample_is_stale(at)) {
+                    return None;
+                }
+                self.native_space = Some(space);
+                self.sampled_at = at;
                 self.window_server_focus_authoritative = true;
                 self.window_server_focus = Some(wid);
                 return None;
@@ -98,6 +102,17 @@ impl MainWindowTracker {
         None
     }
 
+    pub(super) fn replace_window(&mut self, wid: WindowId, replacement: Option<WindowId>) {
+        if self.window_server_focus == Some(wid) {
+            self.window_server_focus = None;
+        }
+        if let Some(app) = self.apps.get_mut(&wid.pid)
+            && app.main_window == Some(wid)
+        {
+            app.main_window = replacement;
+        }
+    }
+
     pub fn main_window(&self) -> Option<WindowId> {
         let Some(pid) = self.global_frontmost else {
             return None;
@@ -113,6 +128,14 @@ impl MainWindowTracker {
             }) => Some(window),
             _ => None,
         }
+    }
+
+    pub fn native_sample_is_stale(&self, at: Instant) -> bool {
+        self.sampled_at.is_some_and(|last| at < last)
+    }
+
+    pub fn native_focus_at(&self, window: WindowId, space: Option<SpaceId>) -> bool {
+        self.window_server_focus == Some(window) && self.native_space == space
     }
 
     pub fn window_server_focus(&self) -> Option<WindowId> { self.window_server_focus }
@@ -149,7 +172,11 @@ mod tests {
 
         assert_eq!(tracker.main_window(), Some(ax_window));
         assert_eq!(
-            tracker.handle_event(&Event::WindowServerFocusChanged(server_window, SpaceId::new(1),)),
+            tracker.handle_event(&Event::WindowServerFocusChanged(
+                server_window,
+                SpaceId::new(1),
+                None
+            )),
             None
         );
         assert_eq!(tracker.main_window(), Some(server_window));
@@ -171,7 +198,7 @@ mod tests {
             Quiet::No,
         ));
 
-        let _ = tracker.handle_event(&Event::WindowDestroyed(server_window));
+        tracker.replace_window(server_window, None);
         assert_eq!(tracker.main_window(), Some(ax_window));
     }
 
@@ -182,7 +209,6 @@ mod tests {
         let mut reactor = Reactor::new_for_test(LayoutEngine::new(
             &crate::common::config::VirtualWorkspaceSettings::default(),
             &crate::common::config::LayoutSettings::default(),
-            None,
         ));
         let space = SpaceId::new(1);
         let screen_frame = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1920., 1080.));
@@ -254,7 +280,6 @@ mod tests {
         let mut reactor = Reactor::new_for_test(LayoutEngine::new(
             &crate::common::config::VirtualWorkspaceSettings::default(),
             &crate::common::config::LayoutSettings::default(),
-            None,
         ));
         let space = SpaceId::new(1);
         let screen_frame = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1920., 1080.));
@@ -335,7 +360,6 @@ mod tests {
         let mut reactor = Reactor::new_for_test(LayoutEngine::new(
             &crate::common::config::VirtualWorkspaceSettings::default(),
             &crate::common::config::LayoutSettings::default(),
-            None,
         ));
         let pid = 3;
         let windows = make_windows(2);

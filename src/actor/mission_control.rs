@@ -6,7 +6,9 @@ use objc2_foundation::MainThreadMarker;
 
 use crate::actor::{self, reactor};
 use crate::common::config::MissionControlSettings;
-use crate::ui::mission_control::{OverviewAction, OverviewSession, PreviewCache};
+use crate::ui::mission_control::{
+    DesktopBackgrounds, OverviewAction, OverviewSession, PreviewCache,
+};
 
 #[derive(Debug)]
 pub enum Event {
@@ -17,11 +19,14 @@ pub enum Event {
         workspaces: Vec<crate::model::server::RuntimeWorkspaceData>,
     },
     PumpPreviews,
+    DesktopBackgroundReady(u32, u64),
+    DesktopDisplays(Vec<crate::sys::screen::ScreenInfo>),
     ShowAll,
     Dismiss,
     RefreshCurrentWorkspace,
     DropFinished(super::app::WindowId, bool),
     ActivationTarget(reactor::OverviewTarget),
+    FocusOutcome(std::time::Instant, bool),
     Configure(MissionControlSettings, bool),
     Input(Input),
 }
@@ -30,12 +35,18 @@ pub enum Event {
 #[derive(Debug)]
 pub enum Input {
     Dismiss,
+    MoveNode(crate::layout_engine::Direction),
+    ConsumeOrExpel(crate::layout_engine::Direction),
+    SwitchWorkspace(crate::common::config::WorkspaceSelector),
+    MoveToWorkspace(crate::common::config::WorkspaceSelector, bool),
     Left,
     Right,
     Up,
     Down,
     Activate,
     ZoomStep(i8),
+    FitWorkspace,
+    FitAllWorkspaces,
     Cycle(bool),
     WindowSteps(i64),
     WorkspaceSteps(i64),
@@ -53,6 +64,41 @@ pub enum Input {
 }
 
 impl Input {
+    pub(crate) fn from_command(command: &super::wm_controller::WmCommand) -> Option<Self> {
+        use super::wm_controller::{WmCmd, WmCommand};
+        use crate::layout_engine::{Direction, LayoutCommand};
+        match command {
+            WmCommand::ReactorCommand(reactor::Command::Layout(command)) => match command {
+                LayoutCommand::MoveFocus(direction) => Some(match direction {
+                    Direction::Left => Self::Left,
+                    Direction::Right => Self::Right,
+                    Direction::Up => Self::Up,
+                    Direction::Down => Self::Down,
+                }),
+                LayoutCommand::MoveNode(direction) => Some(Self::MoveNode(*direction)),
+                LayoutCommand::ConsumeOrExpelWindow(direction) => {
+                    Some(Self::ConsumeOrExpel(*direction))
+                }
+                LayoutCommand::SwitchToWorkspace(index) => Some(Self::SwitchWorkspace(
+                    crate::common::config::WorkspaceSelector::Index(*index),
+                )),
+                LayoutCommand::MoveWindowToWorkspace {
+                    workspace,
+                    follow,
+                    window_id: None,
+                } => Some(Self::MoveToWorkspace(workspace.clone(), *follow)),
+                _ => None,
+            },
+            WmCommand::Wm(WmCmd::SwitchToWorkspace(workspace)) => {
+                Some(Self::SwitchWorkspace(workspace.clone()))
+            }
+            WmCommand::Wm(WmCmd::MoveWindowToWorkspace(workspace)) => {
+                Some(Self::MoveToWorkspace(workspace.clone(), false))
+            }
+            _ => None,
+        }
+    }
+
     fn navigation(&self) -> Option<(bool, i64)> {
         match *self {
             Self::Left | Self::Cycle(false) => Some((true, -1)),
@@ -66,14 +112,6 @@ impl Input {
     }
 
     pub(crate) fn from_keycode(keycode: u16, flags: CGEventFlags) -> Option<Self> {
-        if !flags.intersects(CGEventFlags::MaskControl | CGEventFlags::MaskAlternate) {
-            match keycode {
-                24 => return Some(Self::ZoomStep(1)),
-                27 => return Some(Self::ZoomStep(-1)),
-                29 => return Some(Self::ZoomStep(0)),
-                _ => {}
-            }
-        }
         if flags.intersects(
             CGEventFlags::MaskCommand | CGEventFlags::MaskControl | CGEventFlags::MaskAlternate,
         ) {
@@ -179,6 +217,7 @@ pub struct MissionControlActor {
     rx: Receiver,
     tx: Sender,
     cache: Option<PreviewCache>,
+    backgrounds: DesktopBackgrounds,
     reactor: reactor::ReactorHandle,
     session: Option<OverviewSession>,
     generation: u64,
@@ -190,7 +229,7 @@ pub struct MissionControlActor {
 
 impl MissionControlActor {
     pub fn new(
-        settings: MissionControlSettings,
+        mut settings: MissionControlSettings,
         shared: bool,
         rx: Receiver,
         tx: Sender,
@@ -202,12 +241,16 @@ impl MissionControlActor {
         if settings.enabled && settings.window_previews && CGPreflightScreenCaptureAccess() {
             let _ = cgs::compositor::preview::PreviewCompositor::prepare();
         }
+        settings.keys = None;
+        let mut backgrounds = DesktopBackgrounds::default();
+        backgrounds.sync(mtm, &tx);
         Self {
             settings,
             shared,
             rx,
             tx,
             cache: None,
+            backgrounds,
             reactor,
             session: None,
             generation: 0,
@@ -231,6 +274,14 @@ impl MissionControlActor {
                     {
                         for _ in 0..32 {
                             let Ok((next_span, next)) = self.rx.try_recv() else { break };
+                            // Tab still wraps when directional movement stops at the edges.
+                            if self.settings.prevent_wrapping
+                                && (matches!(event, Event::Input(Input::Cycle(_)))
+                                    || matches!(next, Event::Input(Input::Cycle(_))))
+                            {
+                                pending_event = Some((next_span, next));
+                                break;
+                            }
                             if let Err(next) = merge_motion(&mut event, next) {
                                 pending_event = Some((next_span, next));
                                 break;
@@ -238,7 +289,7 @@ impl MissionControlActor {
                         }
                     }
                     let _guard = span.enter();
-                    self.handle(event);
+                    objc2::rc::autoreleasepool(|_| self.handle(event));
                     if !self.settings.enabled { break; }
                 }
             }
@@ -277,7 +328,8 @@ impl MissionControlActor {
                 }
                 self.refresh_pending = false;
                 if let Some(session) = &mut self.session {
-                    session.refresh(&displays, &workspaces, moved);
+                    self.backgrounds.sync(self.mtm, &self.tx);
+                    session.refresh(&displays, &workspaces, moved, &mut self.backgrounds);
                     self.stack_line_tx
                         .send(super::stack_line::Event::OverviewBounds(session.input_bounds()));
                     self.input_tx.send(super::input::Request::SetMissionControlActive(
@@ -293,13 +345,38 @@ impl MissionControlActor {
                 if let Some(session) = self.session.as_mut() {
                     session.pump_previews();
                     if session.handoff_ready() {
+                        // Native layout, stacking and focus have already been
+                        // prepared and verified underneath the cover.
                         self.close();
                     }
+                }
+            }
+            Event::DesktopDisplays(screens) => {
+                if self.backgrounds.displays_changed(&screens) {
+                    if let Some(cache) = &mut self.cache {
+                        cache.retain_displays(&screens);
+                    }
+                    self.backgrounds.sync(self.mtm, &self.tx);
+                }
+            }
+            Event::DesktopBackgroundReady(display, generation) => {
+                if let Some(image) = self.backgrounds.ready(display, generation)
+                    && let Some(session) = &self.session
+                {
+                    session.set_desktop_background(display, image);
                 }
             }
             Event::ActivationTarget(target) => {
                 if let Some(session) = &mut self.session {
                     session.activation_target(target);
+                }
+            }
+            Event::FocusOutcome(stamp, focused) => {
+                if let Some(session) = &mut self.session
+                    && session.focus_outcome(stamp, focused)
+                    && session.handoff_ready()
+                {
+                    self.close();
                 }
             }
             Event::DropFinished(window, changed) => {
@@ -333,12 +410,13 @@ impl MissionControlActor {
                     if self.settings.window_previews {
                         let _ = cgs::compositor::preview::PreviewCompositor::prepare();
                     }
+                    self.backgrounds.sync(self.mtm, &self.tx);
                     self.session = OverviewSession::new(
                         &self.reactor,
                         self.mtm,
                         &self.settings,
                         self.shared,
-                        &mut self.cache,
+                        &mut self.backgrounds,
                     );
                     if let Some(session) = &mut self.session {
                         session.start_previews(
@@ -360,11 +438,12 @@ impl MissionControlActor {
             Event::RefreshCurrentWorkspace => {
                 self.request_refresh(None);
             }
-            Event::Configure(settings, shared) => {
+            Event::Configure(mut settings, shared) => {
                 self.close();
                 if !settings.enabled || !settings.window_previews {
                     self.cache = None;
                 }
+                settings.keys = None;
                 self.settings = settings;
                 self.shared = shared;
             }

@@ -5,11 +5,12 @@
 # Animations
 # - animate: master switch for all window animations
 # - animation_duration: seconds per animation (>= 0.0, typical 0.15–0.35)
-# - animation_fps: frames per second (0.0 = display refresh rate). 60–120 recommended.
-#   ease_in_circ, ease_out_circ, ease_in_out_circ
+# - animation_fps: maximum frames per second. 0.0 follows each display’s refresh opportunities.
+# - animation_easing: ease_in_out (Rift’s original circular curve), linear, or a curve such as ease_out_cubic.
 animate = false
 animation_duration = 0.3
-animation_fps = 100.0
+animation_fps = 0.0
+animation_easing = "ease_in_out"
 
 # Space activation behavior
 # - If true, spaces start inactive (rift does not manage windows there)
@@ -92,6 +93,9 @@ mode = "traditional"
 # This can be overridden per-layout in each layouts respective section.
 window_insertion_point = "next_to_selection"
 
+# Exit fullscreen when directional focus moves to another window.
+exit_fullscreen_on_move_focus = false
+
 # these settings only apply when layout mode == "traditional"
 [settings.layout.traditional]
 # Use Sway-style node normalization when adding windows. This gives a new node the
@@ -99,6 +103,10 @@ window_insertion_point = "next_to_selection"
 equalize_nodes = true
 
 # these settings only apply when layout mode == "master_stack"
+[settings.layout.bsp]
+# Split along the longer side of the selected tile. False alternates by tree depth.
+split_by_aspect_ratio = false
+
 [settings.layout.master_stack]
 # Fraction of space reserved for the master area (0.05..0.95)
 master_ratio = 0.6
@@ -205,10 +213,14 @@ vertical = 0
 # Activate the selected window/workspace after releasing the opening hotkey and all modifiers.
 # Leave false to keep Overview open until a click or Enter.
 activate_on_hotkey_release = false
+# Stop directional window selection at the first and last windows.
+prevent_wrapping = false
 # enable a niri style overview
 enabled = false
 # Include empty workspaces as navigation and drag destinations.
 show_empty_workspaces = true
+# Hide the camera and navigation controls in the corner of Overview.
+# hide_toolbar = true
 
 [settings.ui.menu_bar]
 # enable menu bar workspace indicators
@@ -222,11 +234,10 @@ show_binding_mode = true
 mode = "all"
 # when showing workspaces as labels ("index" or "name"), choose which label to render
 active_label = "index"
-# when displaying workspaces, choose whether to draw the layout preview or a set of labels
-# options are "layout", "label" (i3-style), or "text" (just the current workspace's name as
-# plain text; mode, show_empty, and current_display_only do not apply)
+# options are "layout" (layout previews), "label" (i3-style), or "text" (current workspace only)
+# "text" follows the active menu bar and ignores mode, show_empty, and current_display_only
 display_style = "layout"
-# when display_style = "label", add brackets (e.g. "[2]") when a window is in fullscreen
+# add brackets (e.g. "[2]") around fullscreen workspace indicators
 show_fullscreen_indicator = false
 # .ron files in this folder appear under Layout Files in the menu bar
 layout_folder = "~/.config/rift/layouts"
@@ -310,6 +321,9 @@ enabled = true
 default_workspace_count = 4
 auto_assign_windows = true
 preserve_focus_per_workspace = true
+# Bring windows to the active workspace on the current display when restoring
+# them from the Dock or showing a hidden app instead of where they were minimized/hidden from.
+restore_windows_to_active_workspace = false
 workspace_auto_back_and_forth = false
 prevent_wrapping = false
 reapply_app_rules_on_title_change = false
@@ -491,6 +505,8 @@ comb1 = "Alt + Shift"
 # the following commands *only* work when the master stack layout is active
 # - adjust_master_ratio = 0.05 / adjust_master_count = { delta = 1 }
 # - promote_to_master / swap_master_stack
+# - rotate_master_stack_next shifts windows one slot toward the first master slot
+# - rotate_master_stack_prev shifts windows one slot in the opposite direction
 
 # the following commands *only* work when the scrolling layout is active
 # - scroll_strip = { delta = 0.5 }

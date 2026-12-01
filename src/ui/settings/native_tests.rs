@@ -95,6 +95,144 @@ fn change_text(field: &objc2_app_kit::NSTextField, text: &str) {
     }
 }
 
+fn hover_shortcut_action(button: &NSButton, hovered: bool) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    let kind = if hovered {
+        NSEventType::MouseEntered
+    } else {
+        NSEventType::MouseExited
+    };
+    let event = unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            kind, CGPoint::ZERO, NSEventModifierFlags::empty(), 0., 0, None, 0, 0, std::ptr::null_mut(),
+        )
+    }.unwrap();
+    if hovered {
+        button.mouseEntered(&event);
+    } else {
+        button.mouseExited(&event);
+    }
+}
+
+pub fn run_overview(ui: Ui) {
+    use objc2::runtime::NSObjectProtocol;
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::NSString;
+
+    use crate::common::config::OverviewCommand;
+
+    let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    let mut source = source();
+    source.settings.ui.mission_control.enabled = true;
+    source.settings.ui.mission_control.fade_enabled = true;
+    let settings = Settings::new(
+        ui,
+        source.clone(),
+        "/tmp/native-settings-test.toml".into(),
+        vec![],
+        vec![],
+        requests,
+        || {},
+    );
+    let capturing = Rc::new(Cell::new(false));
+    let lease = capturing.clone();
+    settings.set_shortcut_capture(move |recording| {
+        assert_ne!(lease.replace(recording), recording);
+        Ok(())
+    });
+    settings.router.navigate(Category::Overview);
+    let root = root_window(&settings);
+    let button = |label| named::<NSButton>(&root, label).expect(label);
+    let click = |control: &NSControl| {
+        assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+    };
+    let press = |recorder: &NSButton, code, text| {
+        let text = NSString::from_str(text);
+        recorder.keyDown(&NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, CGPoint::ZERO, NSEventModifierFlags::empty(), 0., 0, None, &text, &text, false, code
+        ).unwrap());
+    };
+    let apply = |source: &mut ConfigSource,
+                 pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
+        let Request {
+            action: Action::Edit(edit),
+            finish,
+            ..
+        } = pending.try_recv().unwrap()
+        else {
+            panic!("expected a native Settings edit");
+        };
+        edit(source).unwrap();
+        settings.synchronize(source.clone());
+        finish(Ok(()));
+    };
+
+    let recorder = button("Change Zoom In shortcut");
+    click(&recorder);
+    press(&recorder, 3, "f");
+    assert!(capturing.get(), "a conflict keeps recording active");
+    assert!(pending.try_recv().is_err());
+    press(&recorder, 53, "");
+    assert!(!capturing.get());
+    assert_eq!(recorder.title().to_string(), "⌘=");
+
+    click(&button("Add a shortcut for Fit Current Workspace"));
+    let add = button("Add Fit Current Workspace shortcut");
+    assert!(capturing.get());
+    press(&add, 118, "");
+    assert!(!capturing.get());
+    assert!(
+        add.isHiddenOrHasHiddenAncestor(),
+        "the add field closes after recording"
+    );
+    apply(&mut source, &mut pending);
+    assert_eq!(
+        source.settings.ui.mission_control.keymap().get("F4"),
+        Some(&OverviewCommand::FitWorkspace)
+    );
+
+    assert!(named::<NSButton>(&root, "Clear shortcut").is_none());
+    click(&button("Change Fit Current Workspace shortcut"));
+    let restore = button("Cancel recording and restore previous shortcut");
+    let remove = button("Clear shortcut");
+    let neutral = restore.contentTintColor().unwrap();
+    hover_shortcut_action(&restore, true);
+    let restore_hover = restore.contentTintColor().unwrap();
+    assert!(!restore_hover.isEqual(Some(&neutral)));
+    assert!(remove.contentTintColor().unwrap().isEqual(Some(&neutral)));
+    hover_shortcut_action(&restore, false);
+    assert!(restore.contentTintColor().unwrap().isEqual(Some(&neutral)));
+    hover_shortcut_action(&remove, true);
+    let remove_hover = remove.contentTintColor().unwrap();
+    assert!(!remove_hover.isEqual(Some(&neutral)) && !remove_hover.isEqual(Some(&restore_hover)));
+    click(&remove);
+    assert!(!capturing.get());
+    assert!(named::<NSButton>(&root, "Clear shortcut").is_none());
+    apply(&mut source, &mut pending);
+    assert_eq!(source.settings.ui.mission_control.keymap().get("F"), None);
+    assert_eq!(
+        source.settings.ui.mission_control.keymap().get("F4"),
+        Some(&OverviewCommand::FitWorkspace)
+    );
+
+    let toolbar = named::<NSSwitch>(&root, "Hide toolbar").unwrap();
+    toolbar.setState(1);
+    click(&toolbar);
+    apply(&mut source, &mut pending);
+    assert!(source.settings.ui.mission_control.hide_toolbar);
+
+    let duration = source.settings.ui.mission_control.fade_duration_ms;
+    let stepper = named::<objc2_app_kit::NSStepper>(&root, "Animation duration").unwrap();
+    assert!(named::<NSSlider>(&root, "Animation duration").is_none());
+    stepper.setDoubleValue(1.0);
+    click(&stepper);
+    apply(&mut source, &mut pending);
+    assert_eq!(
+        source.settings.ui.mission_control.fade_duration_ms,
+        duration + 1.0
+    );
+}
+
 pub fn run(ui: Ui) {
     let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
     let (model, host) = autoreleasepool(|_| {
@@ -151,7 +289,18 @@ pub fn run(ui: Ui) {
             "startup does not construct the Layouts workspace"
         );
         late_runtime_populates_picker(&settings, &mut pending);
-        let search = find::<objc2_app_kit::NSSearchField>(&root).unwrap();
+        fn sidebar_search(view: &NSView) -> Option<Retained<objc2_app_kit::NSSearchField>> {
+            if view.isHidden() {
+                return None;
+            }
+            if let Some(field) = view.downcast_ref::<objc2_app_kit::NSSearchField>()
+                && field.placeholderString().is_some_and(|text| text.to_string() == "Search")
+            {
+                return Some(field.retain());
+            }
+            view.subviews().iter().find_map(|child| sidebar_search(&child))
+        }
+        let search = sidebar_search(&root).expect("visible sidebar search");
         change_text(&search, "focus follows pointer");
         assert!(
             named::<NSTableView>(&root, "Settings categories").is_none(),
@@ -1461,7 +1610,9 @@ fn keyboard_controls(
     );
     let field = options::<objc2_app_kit::NSTextField>(ui, "System window ID");
     assert_eq!(field.stringValue().to_string(), "123");
-    choose(&options::<NSPopUpButton>(ui, "Display"), 1);
+    // The Settings window also has a Display selector; use this command's popover.
+    let content = field.window().unwrap().contentView().unwrap();
+    choose(&named::<NSPopUpButton>(&content, "Display").unwrap(), 1);
     let edited = apply(pending);
     assert_eq!(
         edited.keys["Alt + D"],
@@ -1805,7 +1956,7 @@ fn interface_controls(
     assert!(!source.settings.ui.mission_control.window_previews);
     toggle("Fade transitions", true);
     commit(&mut source, pending);
-    let duration = named::<NSSlider>(&root, "Fade duration").unwrap();
+    let duration = named::<objc2_app_kit::NSStepper>(&root, "Animation duration").unwrap();
     assert!(duration.isEnabled());
     toggle("Fade transitions", false);
     commit(&mut source, pending);
@@ -1820,15 +1971,17 @@ fn interface_controls(
     );
     toggle("Enabled", true);
     commit(&mut source, pending);
-    let placement = named::<NSPopUpButton>(&root, "Horizontal placement").unwrap();
-    choose(&placement, 1);
+    let placement = named::<NSSegmentedControl>(&root, "Horizontal placement").unwrap();
+    placement.setSelectedSegment(1);
+    assert!(unsafe { placement.sendAction_to(placement.action(), placement.target().as_deref()) });
     commit(&mut source, pending);
     assert_eq!(
         source.settings.ui.stack_line.horiz_placement,
         HorizontalPlacement::Bottom
     );
-    let vertical = named::<NSPopUpButton>(&root, "Vertical placement").unwrap();
-    choose(&vertical, 1);
+    let vertical = named::<NSSegmentedControl>(&root, "Vertical placement").unwrap();
+    vertical.setSelectedSegment(1);
+    assert!(unsafe { vertical.sendAction_to(vertical.action(), vertical.target().as_deref()) });
     commit(&mut source, pending);
     assert_eq!(
         source.settings.ui.stack_line.vert_placement,
@@ -2140,12 +2293,31 @@ fn late_runtime_populates_picker(
         view.subviews().iter().find_map(|child| add_button(&child))
     }
     settings.router.navigate(Category::Rules);
-    let pages = settings.router.pages.borrow();
-    let add = add_button(pages[Category::Rules.index()].as_ref().unwrap().view.ns_view()).unwrap();
-    drop(pages);
+    let add = settings
+        .window
+        .toolbar()
+        .ns_toolbar()
+        .items()
+        .iter()
+        .filter_map(|item| item.view())
+        .find_map(|view| add_button(&view))
+        .expect("Add App Rule toolbar button");
     assert!(unsafe { add.sendAction_to(add.action(), add.target().as_deref()) });
     let window = settings.model().sheet.borrow().as_ref().unwrap().ns_window().retain();
-    let list = find::<NSTableView>(&window.contentView().unwrap()).unwrap();
+    let change =
+        named::<objc2_app_kit::NSButton>(&window.contentView().unwrap(), "Change…").unwrap();
+    assert!(unsafe { change.sendAction_to(change.action(), change.target().as_deref()) });
+    let picker = NSApplication::sharedApplication(settings.router.ui.mtm())
+        .windows()
+        .iter()
+        .filter(|candidate| {
+            candidate.windowNumber() != window.windowNumber()
+                && candidate.windowNumber() != settings.window.ns_window().windowNumber()
+        })
+        .filter_map(|candidate| candidate.contentView())
+        .find(|content| find::<NSTableView>(content).is_some())
+        .expect("application picker popover");
+    let list = find::<NSTableView>(&picker).unwrap();
     assert_eq!(list.numberOfRows(), 0);
     settings.refresh_applications(vec![rift_protocol::ApplicationData {
         pid: 1,
@@ -2159,23 +2331,32 @@ fn late_runtime_populates_picker(
         &objc2_foundation::NSIndexSet::indexSetWithIndex(0),
         false,
     );
-    fn bundle_input(view: &NSView) -> Option<Retained<objc2_app_kit::NSTextField>> {
-        if let Some(field) = view.downcast_ref::<objc2_app_kit::NSTextField>()
-            && field
-                .placeholderString()
-                .is_some_and(|value| value.to_string() == "com.apple.Safari")
-        {
-            return Some(field.retain());
-        }
-        view.subviews().iter().find_map(|child| bundle_input(&child))
-    }
-    let input = bundle_input(&window.contentView().unwrap()).unwrap();
-    assert_eq!(input.stringValue().to_string(), "dev.test.Late");
+    let draft = settings.model().sheet_model.borrow().as_ref().unwrap().clone();
+    assert_eq!(
+        draft
+            .source
+            .borrow()
+            .virtual_workspaces
+            .app_rules
+            .last()
+            .unwrap()
+            .app_id
+            .as_deref(),
+        Some("dev.test.Late")
+    );
     settings.refresh_applications(vec![]);
     assert_eq!(list.numberOfRows(), 0, "removed apps leave the picker");
     assert_eq!(
-        input.stringValue().to_string(),
-        "dev.test.Late",
+        draft
+            .source
+            .borrow()
+            .virtual_workspaces
+            .app_rules
+            .last()
+            .unwrap()
+            .app_id
+            .as_deref(),
+        Some("dev.test.Late"),
         "inventory refresh preserves the chosen matcher"
     );
     settings.model().close_sheet();
@@ -2239,7 +2420,7 @@ pub fn render(
         snapshot.keys = defaults().keys.clone();
         snapshot.modifier_combinations = defaults().modifier_combinations.clone();
     }
-    if page == Some(Category::Overview.index()) && scope == Some(13) {
+    if page == Some(Category::Overview.index()) && matches!(scope, Some(13..=16)) {
         snapshot.settings.ui.mission_control.enabled = true;
         snapshot.settings.ui.mission_control.fade_enabled = true;
     }
@@ -2410,6 +2591,20 @@ pub fn render(
         CGSize::new(880.0, 660.0)
     }));
     let content = window.contentView().unwrap();
+    if page == Some(Category::Overview.index()) && matches!(scope, Some(14..=16)) {
+        let recorder = named::<NSButton>(&content, "Change Zoom In shortcut").unwrap();
+        assert!(unsafe { recorder.sendAction_to(recorder.action(), recorder.target().as_deref()) });
+        objc2_foundation::NSRunLoop::currentRunLoop()
+            .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.18));
+        let hover = match scope {
+            Some(15) => Some("Cancel recording and restore previous shortcut"),
+            Some(16) => Some("Clear shortcut"),
+            _ => None,
+        };
+        if let Some(hover) = hover {
+            hover_shortcut_action(&named::<NSButton>(&content, hover).unwrap(), true);
+        }
+    }
     fn invalidate_layout(view: &NSView) {
         view.setNeedsUpdateConstraints(true);
         view.setNeedsLayout(true);
