@@ -3725,6 +3725,29 @@ impl LayoutEngine {
         self.sync_scrolling_widths_for_space(space);
     }
 
+    pub(crate) fn relocate_window_to_active_workspace(
+        &mut self,
+        windows: &mut WindowStore,
+        window: WindowId,
+        space: SpaceId,
+    ) -> Option<SpaceId> {
+        if !windows.can_move_assigned_window(window) {
+            return None;
+        }
+        let source = windows.workspace_for_window(window)?;
+        let source_space = self.workspaces.workspace_space(source)?;
+        let destination = self.workspaces.active_workspace(space)?;
+        (source != destination
+            && self.relocate_window_to_workspace(
+                windows,
+                source,
+                (space, destination),
+                window,
+                WindowRelocation::Workspace,
+            ))
+        .then_some(source_space)
+    }
+
     fn relocate_window_to_workspace(
         &mut self,
         windows: &mut WindowStore,

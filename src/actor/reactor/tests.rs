@@ -2540,6 +2540,60 @@ fn restoring_minimized_window_retiles_survivor_without_focus_change() {
 }
 
 #[test]
+fn opt_in_moves_restored_windows_to_the_active_workspace() {
+    let settings = toml::from_str("restore_windows_to_active_workspace = true").unwrap();
+    for (from_inventory, across_displays) in [(false, false), (true, false), (false, true)] {
+        let mut reactor = test_reactor_with_workspace_settings(&settings);
+        let mut apps = Apps::new();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let (target, target_frame) = if across_displays {
+            let other = SpaceId::new(2);
+            let right = CGRect::new(CGPoint::new(screen.size.width, 0.), screen.size);
+            reactor.handle_event(space_state_event(vec![screen, right], vec![
+                Some(space),
+                Some(other),
+            ]));
+            (other, right)
+        } else {
+            reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+            (space, screen)
+        };
+        apps.make_app_and_settle(&mut reactor, 1, make_windows(1));
+        let wid = WindowId::new(1, 1);
+        let original = reactor.state.windows.workspace_for_window(wid);
+        let restored = reactor.state.windows.window(wid).unwrap().info.clone();
+        reactor.handle_event(Event::WindowMinimized(wid));
+        if across_displays {
+            reactor.handle_event(Event::ActiveDisplayChanged {
+                menu_bar_space: Some(target),
+                command_space: Some(target),
+            });
+        } else {
+            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        }
+        let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(target);
+        assert_ne!(original, active);
+
+        if from_inventory {
+            reactor.discover_test_windows(wid.pid, vec![(wid, restored)], vec![wid]);
+        } else {
+            reactor.handle_event(Event::WindowDeminiaturized(wid));
+        }
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.state.windows.workspace_for_window(wid), active);
+        assert!(has_window_in_layout(&mut reactor, target, target_frame, wid));
+        assert!(target_frame.contains(apps.windows[&wid].frame.mid()));
+
+        if from_inventory {
+            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(2));
+            reactor.handle_event(Event::WindowDeminiaturized(wid));
+            assert_eq!(reactor.state.windows.workspace_for_window(wid), active);
+        }
+    }
+}
+
+#[test]
 fn deminiaturize_refreshes_stale_snapshot_without_activation() {
     let (mut reactor, wid, _wsid, space, _other, frame) = reactor_with_window_on_space1();
     reactor.handle_test_layout_event(LayoutEvent::WindowAdded(space, wid));

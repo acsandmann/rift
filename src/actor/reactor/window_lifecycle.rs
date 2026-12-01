@@ -185,7 +185,7 @@ impl Reactor {
         &mut self,
         changes: &mut Changes,
         wid: WindowId,
-        mut info: WindowInfo,
+        info: WindowInfo,
     ) -> (bool, bool) {
         if let Some(old) = self.state.windows.record(wid).and_then(|r| r.window_server_id())
             && Some(old) != info.sys_id
@@ -206,16 +206,7 @@ impl Reactor {
         let (new, restored, geometry_changed) =
             if let Some(window) = self.state.windows.window_mut(wid) {
                 let restored = window.info.is_minimized && !minimized;
-                let old_frame = window.frame_monotonic;
-                if !had_target && (info.frame.size.width != 0.0 || info.frame.size.height != 0.0) {
-                    window.frame_monotonic = info.frame;
-                }
-                let geometry_changed = !old_frame.same_as(window.frame_monotonic)
-                    || window.info.is_resizable != info.is_resizable
-                    || window.info.min_size != info.min_size
-                    || window.info.max_size != info.max_size;
-                info.frame = window.info.frame;
-                window.info = info;
+                let geometry_changed = update_ax_snapshot(window, info, had_target);
                 (false, restored, geometry_changed)
             } else {
                 self.state.windows.insert_window(wid, info.into());
@@ -225,6 +216,9 @@ impl Reactor {
             self.state.windows.set_minimized_visibility(wid, minimized);
         }
         self.refresh_admission_facts(wid, true);
+        if restored {
+            self.restore_window_to_active_workspace(changes, wid);
+        }
         let admitted = self.state.windows.is_admitted(wid);
         if minimized || (was_admitted && !admitted) {
             self.reconcile_window_membership(changes, wid, None);
@@ -237,14 +231,9 @@ impl Reactor {
         {
             changes.arrange(Some(space), Presentation::Animated);
         }
-        (
-            new,
-            !minimized
-                && (restored
-                    || ax_returned
-                    || previous.is_some()
-                    || (!new && admitted && !was_admitted)),
-        )
+        let readmitted = !new && admitted && !was_admitted;
+        let resumed = !minimized && (restored || ax_returned || previous.is_some() || readmitted);
+        (new, resumed)
     }
 
     pub(super) fn observe_window_minimization(
@@ -259,7 +248,8 @@ impl Reactor {
         let Some(window) = self.state.windows.window_mut(wid) else {
             return;
         };
-        if !minimized && !window.info.is_minimized && !ax_returned {
+        let restored = !minimized && window.info.is_minimized;
+        if !minimized && !restored && !ax_returned {
             return;
         }
         window.info.is_minimized = minimized;
@@ -268,11 +258,41 @@ impl Reactor {
         if minimized {
             self.reconcile_window_membership(changes, wid, None);
         } else {
+            if restored {
+                self.restore_window_to_active_workspace(changes, wid);
+            }
             changes.inventory(wid.pid);
             self.admit_ax_window(changes, wid);
         }
         changes.overview_changed |=
             was_unavailable != self.state.windows.is_temporarily_unavailable(wid);
+    }
+
+    fn restore_window_to_active_workspace(&mut self, changes: &mut Changes, wid: WindowId) {
+        let settings = &self.layout_manager.layout_engine.workspaces().settings;
+        if !settings.enabled
+            || !settings.restore_windows_to_active_workspace
+            || self.state.windows.native_fullscreen_record_for_window(wid).is_some()
+            || self.is_dragging_window(wid)
+        {
+            return;
+        }
+        let Some(target) = self.workspace_command_space() else {
+            return;
+        };
+        let Some(source) = self.layout_manager.layout_engine.relocate_window_to_active_workspace(
+            &mut self.state.windows,
+            wid,
+            target,
+        ) else {
+            return;
+        };
+        changes.move_between(source, target, Presentation::Animated);
+        changes.refresh_menu = true;
+        if source != target {
+            let frame = self.space_state.screen_by_space(source).map(|screen| screen.frame);
+            self.request_window_transfer(changes, wid, target, frame);
+        }
     }
 
     fn refresh_admission_facts(&mut self, wid: WindowId, refresh_heuristic: bool) {
@@ -324,8 +344,7 @@ impl Reactor {
             self.restore_native_fullscreen(changes, None, window, None);
             return;
         }
-        // Restored windows retain their logical owner even when macOS restores
-        // them on the current display or their last frame is parked offscreen.
+        // Prefer the logical owner to the display reported by the restored frame.
         let assigned_space = self.assigned_space_for_window_id(window);
         let active_space = assigned_space.or_else(|| {
             let state = self.state.windows.window(window)?;
@@ -562,4 +581,22 @@ impl Reactor {
             self.reconcile_window_membership(changes, wid, Some(space));
         }
     }
+}
+
+fn update_ax_snapshot(
+    window: &mut crate::model::reactor::WindowState,
+    mut info: WindowInfo,
+    had_target: bool,
+) -> bool {
+    let old_frame = window.frame_monotonic;
+    if !had_target && (info.frame.size.width != 0.0 || info.frame.size.height != 0.0) {
+        window.frame_monotonic = info.frame;
+    }
+    let geometry_changed = !old_frame.same_as(window.frame_monotonic)
+        || window.info.is_resizable != info.is_resizable
+        || window.info.min_size != info.min_size
+        || window.info.max_size != info.max_size;
+    info.frame = window.info.frame;
+    window.info = info;
+    geometry_changed
 }

@@ -74,6 +74,13 @@ pub struct VirtualWorkspaceSettings {
     #[setting(label = "Preserve workspace focus", aliases = "remember active focus")]
     pub preserve_focus_per_workspace: bool,
     #[serde(default)]
+    /// Bring windows to the active workspace when restoring them or showing a hidden app.
+    #[setting(
+        label = "Restore windows to active workspace",
+        aliases = "unminimize deminiaturize dock"
+    )]
+    pub restore_windows_to_active_workspace: bool,
+    #[serde(default)]
     /// Return to the previous workspace when the active workspace is selected again.
     #[setting(
         label = "Switch back when selecting active workspace",
@@ -213,6 +220,7 @@ impl Default for VirtualWorkspaceSettings {
             default_workspace_count: default_workspace_count(),
             auto_assign_windows: true,
             preserve_focus_per_workspace: true,
+            restore_windows_to_active_workspace: false,
             workspace_auto_back_and_forth: false,
             prevent_wrapping: false,
             workspace_names: default_workspace_names(),
