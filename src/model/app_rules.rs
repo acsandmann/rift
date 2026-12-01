@@ -1,10 +1,12 @@
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use regex::{Regex, RegexBuilder};
 use tracing::warn;
 
 use crate::actor::app::WindowId;
 use crate::common::collections::HashMap;
-use crate::common::config::{AppRulePosition, AppRuleSize, AppWorkspaceRule, WorkspaceSelector};
+use crate::common::config::{
+    AppRulePosition, AppRuleSize, AppWorkspaceRule, DimensionComparison, WorkspaceSelector,
+};
 use crate::model::VirtualWorkspaceId;
 use crate::sys::screen::SpaceId;
 
@@ -16,6 +18,7 @@ pub struct WindowRuleContext<'a> {
     pub ax_role: Option<&'a str>,
     pub ax_subrole: Option<&'a str>,
     pub window_tags: Option<u64>,
+    pub initial_size: Option<CGSize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -170,6 +173,7 @@ struct CompiledRule {
     ax_role: Option<String>,
     ax_subrole: Option<String>,
     window_tags: Option<u64>,
+    dimensions: Option<[Option<DimensionComparison>; 2]>,
     specificity: usize,
     index: usize,
 }
@@ -180,6 +184,7 @@ struct CompiledRule {
 pub struct AppRuleEngine {
     rules_by_app_id: HashMap<String, Vec<CompiledRule>>,
     wildcard_rules: Vec<CompiledRule>,
+    has_size_rules: bool,
 }
 
 impl AppRuleEngine {
@@ -189,6 +194,7 @@ impl AppRuleEngine {
             let Some(rule) = CompiledRule::new(index, rule) else {
                 continue;
             };
+            engine.has_size_rules |= rule.dimensions.is_some();
             if let Some(app_id) = rule.app_id.clone() {
                 engine.rules_by_app_id.entry(app_id).or_default().push(rule);
             } else {
@@ -196,6 +202,20 @@ impl AppRuleEngine {
             }
         }
         engine
+    }
+
+    pub(crate) fn has_size_rules(&self) -> bool { self.has_size_rules }
+
+    /// Prefilter valid native dimensions before AX discovery.
+    pub(crate) fn may_match_size(&self, size: CGSize, app_id: Option<&str>) -> bool {
+        let matches = |rule: &CompiledRule| {
+            rule.dimensions.is_some_and(|dims| CompiledRule::matches_size(dims, size))
+        };
+        self.wildcard_rules.iter().any(matches)
+            || self.rules_by_app_id.iter().any(|(id, rules)| {
+                app_id.is_none_or(|app_id| id.eq_ignore_ascii_case(app_id))
+                    && rules.iter().any(matches)
+            })
     }
 
     pub fn evaluate(&self, context: WindowRuleContext<'_>) -> Option<AppRuleDecision> {
@@ -229,12 +249,22 @@ impl AppRuleEngine {
 
     fn matching_rule(
         &self,
-        context: WindowRuleContext<'_>,
+        mut context: WindowRuleContext<'_>,
         tags: impl Fn() -> Option<u64>,
     ) -> Option<&CompiledRule> {
         let app_id = context.app_bundle_id.map(str::to_ascii_lowercase);
         let app_name = context.app_name.map(str::to_lowercase);
         let title = context.window_title.map(str::to_lowercase);
+        if self.has_size_rules
+            && let Some(size) = &mut context.initial_size
+        {
+            // NaN fails every supported comparison. Validate once per observation.
+            for value in [&mut size.width, &mut size.height] {
+                if !value.is_finite() || *value <= 0.0 {
+                    *value = f64::NAN;
+                }
+            }
+        }
         self.wildcard_rules
             .iter()
             .chain(
@@ -292,6 +322,8 @@ impl CompiledRule {
             },
             None => None,
         };
+        let size = size.unwrap_or_default();
+        let dimensions = size.comparisons();
         let specificity = [
             app_id.is_some(),
             app_name.is_some(),
@@ -300,6 +332,8 @@ impl CompiledRule {
             ax_role.is_some(),
             ax_subrole.is_some(),
             window_tags.is_some(),
+            dimensions[0].is_some(),
+            dimensions[1].is_some(),
         ]
         .into_iter()
         .filter(|present| *present)
@@ -314,7 +348,7 @@ impl CompiledRule {
                 workspace,
                 floating,
                 position,
-                size,
+                size: size.resize(),
                 focus,
             },
             app_id,
@@ -324,6 +358,7 @@ impl CompiledRule {
             ax_role,
             ax_subrole,
             window_tags,
+            dimensions: (dimensions != [None, None]).then_some(dimensions),
             specificity,
             index,
         })
@@ -336,7 +371,9 @@ impl CompiledRule {
         app_name: Option<&str>,
         title: Option<&str>,
     ) -> bool {
-        self.app_id.as_deref().is_none_or(|rule| app_id == Some(rule))
+        self.dimensions.is_none_or(|dims| {
+            context.initial_size.is_some_and(|size| Self::matches_size(dims, size))
+        }) && self.app_id.as_deref().is_none_or(|rule| app_id == Some(rule))
             && self.app_name.as_deref().is_none_or(|rule| {
                 app_name.is_some_and(|actual| rule.contains(actual) || actual.contains(rule))
             })
@@ -349,6 +386,11 @@ impl CompiledRule {
                 .is_none_or(|rule| title.is_some_and(|actual| actual.contains(rule)))
             && self.ax_role.as_deref().is_none_or(|rule| context.ax_role == Some(rule))
             && self.ax_subrole.as_deref().is_none_or(|rule| context.ax_subrole == Some(rule))
+    }
+
+    fn matches_size([width, height]: [Option<DimensionComparison>; 2], size: CGSize) -> bool {
+        width.is_none_or(|rule| rule.matches(size.width))
+            && height.is_none_or(|rule| rule.matches(size.height))
     }
 }
 
@@ -410,7 +452,7 @@ mod tests {
             workspace: None,
             floating: true,
             position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
-            size: Some(AppRuleSize { w: Some(640.0), h: Some(480.0) }),
+            size: Some(toml::from_str("w = 640\nh = 480").unwrap()),
             focus: true,
             manage: Some(true),
             title_regex: Some("project \\d+".into()),
@@ -481,7 +523,7 @@ mod tests {
         let generic = rule("com.example.Editor", 1);
         let mut titled = rule("com.example.Editor", 2);
         titled.title_substring = Some("special".into());
-        titled.size = Some(AppRuleSize { w: Some(80.0), h: None });
+        titled.size = Some(toml::from_str("w = 80").unwrap());
         let engine = AppRuleEngine::new(&[generic, titled]);
 
         let fallback = engine
@@ -502,5 +544,58 @@ mod tests {
             .unwrap();
         assert_eq!(title_match.workspace, Some(WorkspaceSelector::Index(2)));
         assert_eq!(title_match.size, Some(AppRuleSize { w: Some(80.0), h: None }));
+    }
+
+    #[test]
+    fn size_rules_match_boundaries_and_preserve_numeric_actions() {
+        for (op, expected) in [
+            ("<", [true, false, false]),
+            ("<=", [true, true, false]),
+            ("=", [false, true, false]),
+            (">=", [false, true, true]),
+            (">", [false, false, true]),
+        ] {
+            let rule = toml::from_str(&format!("size = {{ w = '{op}50', h = 500 }}")).unwrap();
+            let engine = AppRuleEngine::new(&[rule]);
+            let cases = [49., 50., 51.]
+                .map(|width| Some(CGSize::new(width, 40.)))
+                .into_iter()
+                .zip(expected);
+            for (initial_size, matches) in cases.chain([
+                (None, false),
+                (Some(CGSize::new(0., 40.)), false),
+                (Some(CGSize::new(f64::INFINITY, 40.)), false),
+            ]) {
+                let decision = engine.evaluate(WindowRuleContext {
+                    initial_size,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    decision.map(|d| d.size),
+                    matches.then_some(Some(AppRuleSize { w: None, h: Some(500.) }))
+                );
+            }
+        }
+
+        let engine = AppRuleEngine::new(&[
+            toml::from_str("app_id = 'com.example.Editor'\nsize = { h = 500 }\nfloating = true")
+                .unwrap(),
+            toml::from_str("size = { w = '<50', h = '<50' }\nmanage = false").unwrap(),
+            toml::from_str("size = { w = '<60', h = '<60' }\nworkspace = 2").unwrap(),
+        ]);
+        for (height, manage, workspace) in [
+            (40.0, Some(false), None),
+            (50.0, None, Some(WorkspaceSelector::Index(2))),
+            (60.0, None, None),
+        ] {
+            let decision = engine
+                .evaluate(WindowRuleContext {
+                    app_bundle_id: Some("com.example.Editor"),
+                    initial_size: Some(CGSize::new(40.0, height)),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!((decision.manage, decision.workspace), (manage, workspace));
+        }
     }
 }

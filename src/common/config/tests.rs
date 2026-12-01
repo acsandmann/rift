@@ -164,7 +164,10 @@ fn app_rules_parse_placement_size_and_focus() {
 
     let rule = &settings.app_rules[0];
     assert_eq!(rule.position, Some(AppRulePosition { x: 0.4, y: 0.7 }));
-    assert_eq!(rule.size, Some(AppRuleSize { w: Some(640.0), h: Some(480.0) }));
+    assert_eq!(
+        rule.size.unwrap().resize(),
+        Some(AppRuleSize { w: Some(640.0), h: Some(480.0) })
+    );
     assert!(rule.focus);
     assert!(settings.validate().is_empty());
 
@@ -178,7 +181,7 @@ fn app_rules_parse_placement_size_and_focus() {
     )
     .unwrap();
     assert_eq!(
-        height_only.app_rules[0].size,
+        height_only.app_rules[0].size.unwrap().resize(),
         Some(AppRuleSize { w: None, h: Some(320.0) })
     );
     assert!(height_only.validate().is_empty());
@@ -192,9 +195,9 @@ fn app_rule_geometry_validation_rejects_invalid_values() {
         workspace: None,
         floating: false,
         position: Some(AppRulePosition { x: -0.1, y: 1.1 }),
-        size: Some(AppRuleSize {
-            w: Some(0.0),
-            h: Some(f64::NAN),
+        size: Some(AppRuleDimensions {
+            w: Some(RuleDimension::Resize(0.0)),
+            h: Some(RuleDimension::Resize(f64::NAN)),
         }),
         focus: false,
         manage: Some(true),
@@ -210,6 +213,53 @@ fn app_rule_geometry_validation_rejects_invalid_values() {
     assert!(issues.iter().any(|issue| issue.contains("between 0 and 1")));
     assert!(issues.iter().any(|issue| issue.contains("only applies")));
     assert!(issues.iter().any(|issue| issue.contains("finite positive")));
+}
+
+#[test]
+fn app_rule_dimension_configuration_validates_and_round_trips() {
+    let mut settings: VirtualWorkspaceSettings = toml::from_str(
+        r#"
+        app_rules = [
+            { size = { w = " <= 50 ", h = 500 }, floating = true },
+            { size = { w = "<50", h = ">=20" }, manage = false },
+        ]
+    "#,
+    )
+    .unwrap();
+    let mut document = ConfigDocument::parse(
+        "[settings]\n# Keep this setting\nanimate = false\n[keys]\n[virtual_workspaces]\n",
+    )
+    .unwrap();
+    let rules = &settings.app_rules;
+    document
+        .update(|source| source.virtual_workspaces.app_rules.clone_from(rules))
+        .unwrap();
+    let saved = document.to_string();
+    assert!(saved.contains("# Keep this setting\nanimate = false"));
+    assert!(saved.contains("w = \"<=50\""));
+    assert_eq!(
+        Config::parse(&saved).unwrap().virtual_workspaces.app_rules,
+        settings.app_rules
+    );
+
+    settings
+        .app_rules
+        .push(toml::from_str("size = { w = '<=50.0', h = 300 }").unwrap());
+    assert!(
+        settings
+            .validate()
+            .iter()
+            .any(|issue| issue.contains("matches the same windows"))
+    );
+
+    for invalid in [
+        "50", "<", "!=30", "==9", "< -2", ">0", ">=NaN", "<1e400", ">20pt",
+    ] {
+        let error = toml::from_str::<AppWorkspaceRule>(&format!("size = {{ h = '{invalid}' }}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("finite positive threshold"), "{error}");
+    }
 }
 
 #[test]

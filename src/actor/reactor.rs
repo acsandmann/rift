@@ -1813,9 +1813,10 @@ impl Reactor {
             Event::WindowServerAppeared(wsid, sid, kind) => {
                 let resolved = self.resolve_native_space(wsid, Some(sid));
                 let tracked_window = self.state.windows.tracked_window_id(wsid);
-                let queried = window_server::get_window_with_transient(wsid)
-                    .filter(|(info, _)| tracked_window.is_none_or(|wid| wid.pid == info.pid));
-                if let Some((info, native)) = queried {
+                let check_tiny = self.layout_manager.layout_engine.app_rules().has_size_rules();
+                let queried = window_server::get_window_appearance(wsid, check_tiny)
+                    .filter(|(info, _, _)| tracked_window.is_none_or(|wid| wid.pid == info.pid));
+                if let Some((info, native, _)) = queried {
                     let space = resolved.unwrap_or(sid);
                     if tracked_window.is_some() {
                         self.state.windows.track_window_server_info(info);
@@ -1848,7 +1849,8 @@ impl Reactor {
                 let observations = topology_workflow::WindowServerAppearedObservations {
                     resolved_space: resolved,
                     last_known_user_space,
-                    window_server_info: queried.map(|(info, _)| info),
+                    window_server_info: queried.map(|(info, _, _)| info),
+                    tiny_eligible: queried.is_some_and(|(_, _, eligible)| eligible),
                 };
                 self.reconcile_native_appearance(changes, wsid, sid, kind, observations);
                 return Ok(());

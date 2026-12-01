@@ -2056,6 +2056,7 @@ impl LayoutEngine {
                                 ax_role: info.ax_role.as_deref(),
                                 ax_subrole: info.ax_subrole.as_deref(),
                                 window_tags: None,
+                                initial_size: None,
                             },
                             false,
                         )
@@ -3466,6 +3467,8 @@ impl LayoutEngine {
 
     pub fn workspaces_mut(&mut self) -> &mut WorkspaceStore { &mut self.workspaces }
 
+    pub(crate) fn app_rules(&self) -> &AppRuleEngine { &self.app_rules }
+
     pub(crate) fn assign_window_with_app_info<'a>(
         &mut self,
         window_store: &mut WindowStore,
@@ -3477,6 +3480,7 @@ impl LayoutEngine {
         let mut decision = {
             let window = window_store.window(window_id).map(|window| &window.info);
             let context = WindowRuleContext {
+                initial_size: window.map(|info| info.frame.size),
                 window_title: context
                     .window_title
                     .or_else(|| window.map(|info| info.title.as_str())),

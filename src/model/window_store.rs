@@ -101,7 +101,7 @@ pub enum NativeFullscreenTransition {
     ExitObserved(Option<SpaceId>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeFullscreenRecord {
     pub original_window_id: WindowId,
     pub current_window_id: WindowId,
@@ -110,6 +110,8 @@ pub struct NativeFullscreenRecord {
     pub last_known_user_space: Option<SpaceId>,
     pub fullscreen_space: SpaceId,
     pub transition: NativeFullscreenTransition,
+    // An AX destruction during fullscreen drops the snapshot before a replacement arrives.
+    initial_size: Option<objc2_core_foundation::CGSize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,7 +747,13 @@ impl WindowStore {
         self.windows.get_mut(&window_id).and_then(|record| record.state.as_mut())
     }
 
-    pub(crate) fn insert_window(&mut self, window_id: WindowId, window: WindowState) {
+    pub(crate) fn insert_window(&mut self, window_id: WindowId, mut window: WindowState) {
+        if let Some(size) = self
+            .native_fullscreen_record_for_window(window_id)
+            .and_then(|record| record.initial_size)
+        {
+            window.info.frame.size = size;
+        }
         let wsid = window.info.sys_id;
         let retained_workspace = {
             let record = self.windows.entry(window_id).or_default();
@@ -1088,6 +1096,7 @@ impl WindowStore {
                 .or_else(|| existing.and_then(|record| record.last_known_user_space)),
             fullscreen_space,
             transition,
+            initial_size: existing.and_then(|record| record.initial_size),
         };
         self.windows.entry(window_id).or_default();
         self.app_windows.entry(window_id.pid).or_default().insert(window_id);
@@ -1223,11 +1232,13 @@ impl WindowStore {
     /// AX destruction during native fullscreen can be an identity replacement.
     /// Retain ownership, classification, transfer intent and the native binding.
     pub(crate) fn suspend_fullscreen_ax_identity(&mut self, window: WindowId) -> bool {
-        if self.native_fullscreen_record_for_window(window).is_none() {
+        let Some(original) = self.native_fullscreen_original_window(window) else {
             return false;
-        }
-        if let Some(record) = self.windows.get_mut(&window) {
-            record.state = None;
+        };
+        if let Some(state) = self.windows.get_mut(&window).and_then(|record| record.state.take()) {
+            let record =
+                self.native_fullscreen_records_by_original_window.get_mut(&original).unwrap();
+            record.initial_size.get_or_insert(state.info.frame.size);
         }
         true
     }
@@ -1349,6 +1360,14 @@ impl WindowStore {
     /// churn. The caller remains responsible for replacing any layout/window
     /// state that still references `from`.
     pub(crate) fn replace_window_identity(&mut self, from: WindowId, to: WindowId) {
+        if let Some(size) = self
+            .window(from)
+            .map(|window| window.info.frame.size)
+            .or_else(|| self.native_fullscreen_record_for_window(from).and_then(|r| r.initial_size))
+            && let Some(window) = self.window_mut(to)
+        {
+            window.info.frame.size = size;
+        }
         self.transfer_persistent_window_metadata(from, to);
         self.remove_window(from);
     }

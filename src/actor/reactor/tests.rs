@@ -5509,14 +5509,26 @@ fn unmapped_native_disappearance_restores_repeated_activation() {
 }
 
 #[test]
-fn ignored_native_window_does_not_block_repeated_activation() {
-    for non_normal_layer in [true, false] {
+fn tiny_window_discovery_respects_native_eligibility_and_size_rules() {
+    for (layer, eligible, threshold, discovered) in [
+        (1, true, "", false),
+        (0, true, "", false),
+        (1, true, "<50", false),
+        (0, false, "<50", false),
+        (0, true, "<40", false),
+        (0, true, "<50", true),
+    ] {
         let (mut apps, mut reactor, space, main, mut info) = pending_activation_context();
-        if non_normal_layer {
-            info.layer = 1;
-        } else {
-            info.frame.size = CGSize::new(1., 1.);
+        if !threshold.is_empty() {
+            let mut config = reactor.config.clone();
+            config.virtual_workspaces.app_rules = vec![
+                toml::from_str(&format!("size = {{ w = '{threshold}' }}\nfloating = true"))
+                    .unwrap(),
+            ];
+            reactor.handle_event(Event::ConfigUpdated(config));
         }
+        info.frame.size = CGSize::new(40.0, 40.0);
+        info.layer = layer;
         reactor.commit_test(|reactor, changes| {
             reactor.reconcile_native_appearance(
                 changes,
@@ -5525,12 +5537,23 @@ fn ignored_native_window_does_not_block_repeated_activation() {
                 SpaceEventKind::User,
                 topology_workflow::WindowServerAppearedObservations {
                     resolved_space: Some(space),
-
                     last_known_user_space: Some(space),
                     window_server_info: Some(info),
+                    tiny_eligible: eligible,
                 },
             )
         });
+        assert_eq!(
+            reactor.state.windows.is_window_server_observed(info.id),
+            discovered
+        );
+        if discovered {
+            let wid = WindowId::new(info.pid, 99);
+            let ax = make_window_info(info.frame, Some(info.id), "Tiny window", None);
+            reactor.discover_test_windows(info.pid, vec![(wid, ax)], vec![wid]);
+            assert!(reactor.layout_manager.layout_engine.is_window_floating(wid));
+            continue;
+        }
         // Later metadata snapshots must not turn an ignored window into a barrier.
         reactor.commit_test(|reactor, changes| {
             reactor.update_partial_window_server_info(changes, vec![info])
@@ -6234,14 +6257,15 @@ fn reloading_management_rules_rejects_and_readmits_an_existing_window() {
 
         let config = reactor.config.clone();
         let mut excluded = config.clone();
+        let width = apps.windows[&window].frame.size.width;
+        assert!(width > 50.0);
+        let mut snapshot = reactor.state.windows.window(window).unwrap().info.clone();
+        snapshot.frame = apps.windows[&window].frame;
+        reactor.discover_test_windows(window.pid, vec![(window, snapshot)], vec![window]);
         excluded
             .virtual_workspaces
             .app_rules
-            .push(crate::common::config::AppWorkspaceRule {
-                app_id: Some("com.testapp1".into()),
-                manage: Some(false),
-                ..Default::default()
-            });
+            .push(toml::from_str("size = { w = '=50' }\nmanage = false").unwrap());
         let owner = crate::model::window_store::ClaimOwner(1);
         if claimed {
             reactor
@@ -6363,7 +6387,7 @@ fn title_change_non_title_fallback_preserves_manually_moved_workspace() {
                 app_id: Some("com.testapp1".into()),
                 workspace: Some(WorkspaceSelector::Index(1)),
                 title_substring: Some("btop".into()),
-                size: Some(crate::common::config::AppRuleSize { w: Some(80.0), h: None }),
+                size: Some(toml::from_str("w = 80").unwrap()),
                 ..Default::default()
             },
         ],
@@ -8582,6 +8606,10 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
             test_layout(&mut reactor, space, screen),
             expected,
             "creating a tab must preserve order, widths, selection, and camera position"
+        );
+        assert_eq!(
+            reactor.state.windows.window(new).unwrap().info.frame.size,
+            old_info.frame.size
         );
 
         // Closing the new tab returns to the original, now a single-tab window.
@@ -11833,7 +11861,9 @@ fn fullscreen_exit_waits_for_ax_identity_without_losing_workspace() {
     let (mut reactor, window, wsid, user, _, screen) = reactor_with_window_on_space1();
     let fullscreen = SpaceId::new(0x400000000 + user.get());
     let workspace = reactor.state.windows.workspace_for_window(window).unwrap();
-    let info = reactor.state.windows.window(window).unwrap().info.clone();
+    let mut info = reactor.state.windows.window(window).unwrap().info.clone();
+    let initial_size = info.frame.size;
+    info.frame.size = screen.size;
     window_server_appeared(&mut reactor, wsid, fullscreen, SpaceEventKind::Fullscreen);
     reactor.handle_event(Event::WindowDestroyed(window));
     reactor.handle_event(space_state_event_with(vec![screen], vec![Some(user)], |state| {
@@ -11852,6 +11882,10 @@ fn fullscreen_exit_waits_for_ax_identity_without_losing_workspace() {
     // The surviving WindowServer identity binds a replacement AX identity.
     let replacement = WindowId::new(window.pid, 99);
     reactor.discover_test_windows(window.pid, vec![(replacement, info)], vec![replacement]);
+    assert_eq!(
+        reactor.state.windows.window(replacement).unwrap().info.frame.size,
+        initial_size
+    );
     assert!(reactor.state.windows.native_fullscreen_record_for_window(replacement).is_none());
     assert_eq!(
         reactor.state.windows.workspace_for_window(replacement),
@@ -13849,6 +13883,7 @@ fn native_only_transient_appearance_preserves_discovery_and_scopes_hover_cancell
 
                     last_known_user_space: Some(space),
                     window_server_info: Some(info),
+                    tiny_eligible: true,
                 },
             )
         });

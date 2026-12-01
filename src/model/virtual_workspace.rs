@@ -1717,6 +1717,7 @@ impl WorkspaceStore {
                 ax_role,
                 ax_subrole,
                 window_tags: None,
+                initial_size: None,
             },
         );
         self.apply_app_rule_decision(window_store, window_id, space, decision, false)

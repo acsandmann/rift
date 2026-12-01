@@ -95,6 +95,7 @@ pub struct WindowServerAppearedObservations {
     pub resolved_space: Option<SpaceId>,
     pub last_known_user_space: Option<SpaceId>,
     pub window_server_info: Option<crate::sys::window_server::WindowServerInfo>,
+    pub tiny_eligible: bool,
 }
 
 impl Reactor {
@@ -153,6 +154,7 @@ impl Reactor {
             resolved_space,
             last_known_user_space,
             window_server_info,
+            tiny_eligible,
         } = observations;
         if matches!(kind, SpaceEventKind::User)
             && let Some(resolved_space) = resolved_space
@@ -192,16 +194,28 @@ impl Reactor {
             return;
         }
         if !known {
-            self.state.windows.mark_window_server_observed(wsid);
-            if let Some(info) = window_server_info
-                && (info.layer != 0
-                    || info.frame.size.width <= 0.0
-                    || info.frame.size.height <= 0.0
-                    || (info.frame.size.width < 50.0 && info.frame.size.height < 50.0))
-            {
-                self.state.windows.clear_window_server_observed(wsid);
-                return;
+            if let Some(info) = window_server_info {
+                let size = info.frame.size;
+                let tiny = size.width < 50.0 && size.height < 50.0;
+                let eligible = || {
+                    let app_id = self
+                        .app_manager
+                        .apps
+                        .get(&info.pid)
+                        .and_then(|app| app.info.bundle_id.as_deref());
+                    self.layout_manager.layout_engine.app_rules().may_match_size(size, app_id)
+                };
+                if info.layer != 0
+                    || !size.width.is_finite()
+                    || !size.height.is_finite()
+                    || size.width <= 0.0
+                    || size.height <= 0.0
+                    || (tiny && !(tiny_eligible && eligible()))
+                {
+                    return;
+                }
             }
+            self.state.windows.mark_window_server_observed(wsid);
         }
 
         if matches!(kind, SpaceEventKind::Fullscreen) {

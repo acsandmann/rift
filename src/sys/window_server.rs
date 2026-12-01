@@ -576,7 +576,7 @@ pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
 }
 
 pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> {
-    get_window_with_transient(id).map(|(info, _)| info)
+    get_window_appearance(id, false).map(|(info, _, _)| info)
 }
 
 fn get_num(dict: &CFDictionary<CFString, CFType>, key: &'static CFString) -> Option<i64> {
@@ -622,11 +622,14 @@ fn window_is_effectively_invisible(alpha: f32, layer: i32) -> bool {
     layer == 0 && alpha <= EFFECTIVELY_INVISIBLE_WINDOW_ALPHA
 }
 
-/// Appearance-only metadata and transient classification from one native query.
-pub(crate) fn get_window_with_transient(id: WindowServerId) -> Option<(WindowServerInfo, bool)> {
+/// Window metadata, transient classification, and tiny-window eligibility from one query.
+pub(crate) fn get_window_appearance(
+    id: WindowServerId,
+    check_tiny: bool,
+) -> Option<(WindowServerInfo, bool, bool)> {
     #[cfg(test)]
     {
-        return get_windows(&[id]).into_iter().next().map(|info| (info, false));
+        return get_windows(&[id]).into_iter().next().map(|info| (info, false, check_tiny));
     }
     #[cfg(not(test))]
     {
@@ -634,13 +637,16 @@ pub(crate) fn get_window_with_transient(id: WindowServerId) -> Option<(WindowSer
         if query.count() != 1 || query.advance().is_none() {
             return None;
         }
-        Some((
-            window_info_from_query(&query)?,
-            native_window_is_transient(
-                SLSWindowTags::from_bits_retain(query.tags()),
-                query.parent_id(),
-            ),
-        ))
+        let info = window_info_from_query(&query)?;
+        let tags = SLSWindowTags::from_bits_retain(query.tags());
+        let parent = query.parent_id();
+        let transient = native_window_is_transient(tags, parent);
+        let tiny_eligible = check_tiny
+            && !transient
+            && parent == 0
+            && tags_match_app_window_role(tags)
+            && !tags.contains(SLSWindowTags::IGNORE_FOR_EVENTS);
+        Some((info, transient, tiny_eligible))
     }
 }
 

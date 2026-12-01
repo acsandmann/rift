@@ -1225,10 +1225,14 @@ fn rule_name(model: &Model, rule: &AppWorkspaceRule) -> String {
     rule.app_id
         .as_deref()
         .and_then(|id| model.env.inventory.borrow().name_for_bundle(id).map(str::to_owned))
-        .unwrap_or_else(|| rule_summary(rule))
+        .map_or_else(
+            || rule_summary(rule),
+            |name| rule_summary_with_size(rule, Some(name)),
+        )
 }
 fn rule_summary(r: &AppWorkspaceRule) -> String {
-    r.app_name
+    let name = r
+        .app_name
         .as_ref()
         .or(r.app_id.as_ref())
         .or(r.title_substring.as_ref())
@@ -1236,11 +1240,25 @@ fn rule_summary(r: &AppWorkspaceRule) -> String {
         .or(r.ax_subrole.as_ref())
         .or(r.ax_role.as_ref())
         .cloned()
-        .unwrap_or_else(|| {
+        .or_else(|| {
             r.window_tags
                 .map(|bits| format!("Raw window tags · {} selected", bits.count_ones()))
-                .unwrap_or_else(|| "Any application".into())
-        })
+        });
+    rule_summary_with_size(r, name)
+}
+
+fn rule_summary_with_size(rule: &AppWorkspaceRule, name: Option<String>) -> String {
+    let sizes = rule.size.unwrap_or_default().comparisons();
+    if sizes == [None, None] {
+        return name.unwrap_or_else(|| "Any application".into());
+    }
+    let mut parts: Vec<_> = name.into_iter().collect();
+    for (label, comparison) in ["Width", "Height"].into_iter().zip(sizes) {
+        if let Some(c) = comparison {
+            parts.push(format!("{label} {} {}", <&str>::from(c.operator), c.threshold()));
+        }
+    }
+    format!("{} pt", parts.join(" · "))
 }
 /// Keep the long private-tag catalog out of the rule form.
 fn window_tag_picker(f: &mut FormBuilder, model: &Rc<Model>, i: usize) -> SettingsRow {
@@ -1587,9 +1605,6 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
             advanced = advanced.row(row);
         }
     }
-    let raw_tags = Section::new(&ui, "").row(window_tag_picker(&mut f, model, i));
-    advanced = advanced.content(Disclosure::new(&ui, "Raw WindowServer tags", raw_tags).compact());
-    matches = matches.content(Disclosure::new(&ui, "Advanced matching", advanced));
     let workspace = workspace_popup(
         &mut f,
         "Workspace",
@@ -1641,11 +1656,9 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
     let mut geometry = Section::new(&ui, "Initial size and position").description(
         "Leave blank to use the existing geometry. Position applies to floating windows.",
     );
-    for (title, axis) in [
-        ("Horizontal position (%)", 0),
-        ("Vertical position (%)", 1),
-        ("Width (points)", 2),
-        ("Height (points)", 3),
+    for (title, horizontal) in [
+        ("Horizontal position (%)", true),
+        ("Vertical position (%)", false),
     ] {
         let row = f.text(
             title,
@@ -1653,54 +1666,46 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
                 s.virtual_workspaces
                     .app_rules
                     .get(i)
-                    .and_then(|r| match axis {
-                        0 => r.position.map(|p| p.x),
-                        1 => r.position.map(|p| p.y),
-                        2 => r.size.and_then(|p| p.w),
-                        _ => r.size.and_then(|p| p.h),
-                    })
-                    .map(|v| {
-                        if axis < 2 {
-                            super::pages::percentage_text(v)
-                        } else {
-                            v.to_string()
-                        }
-                    })
+                    .and_then(|r| r.position)
+                    .map(|p| super::pages::percentage_text(if horizontal { p.x } else { p.y }))
                     .unwrap_or_default()
             },
             move |s, v| {
                 let value = optional_number(&v)?;
                 if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
-                    if axis < 2 {
-                        r.position = value.map(|v| {
-                            let mut p = r.position.unwrap_or(AppRulePosition { x: 0.0, y: 0.0 });
-                            if axis == 0 {
-                                p.x = v / 100.0;
-                            } else {
-                                p.y = v / 100.0;
-                            }
-                            p
-                        });
-                    } else {
-                        let mut size = r.size.unwrap_or(AppRuleSize { w: None, h: None });
-                        if axis == 2 {
-                            size.w = value;
+                    r.position = value.map(|v| {
+                        let mut p = r.position.unwrap_or(AppRulePosition { x: 0.0, y: 0.0 });
+                        if horizontal {
+                            p.x = v / 100.0;
                         } else {
-                            size.h = value;
+                            p.y = v / 100.0;
                         }
-                        r.size = (size.w.is_some() || size.h.is_some()).then_some(size);
-                    }
+                        p
+                    });
                 }
                 Ok(())
             },
         );
-        if axis < 2 {
-            f.enabled(&row, move |s| {
-                s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating)
-            });
-        }
+        f.enabled(&row, move |s| {
+            s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating)
+        });
         geometry = geometry.row(row);
     }
+    for (title, resize_title, width) in [
+        ("Window width", "Width (points)", true),
+        ("Window height", "Height (points)", false),
+    ] {
+        let (condition, resize) = rule_dimension_rows(&mut f, i, width, title, resize_title);
+        advanced = advanced.row(condition);
+        geometry = geometry.row(resize);
+    }
+    advanced = advanced.content(Caption::new(
+        &ui,
+        "Matches the window’s initial size, before Rift arranges it.",
+    ));
+    let raw_tags = Section::new(&ui, "").row(window_tag_picker(&mut f, model, i));
+    advanced = advanced.content(Disclosure::new(&ui, "Raw WindowServer tags", raw_tags).compact());
+    matches = matches.content(Disclosure::new(&ui, "Advanced matching", advanced));
     f.finish(
         VStack::new(&ui)
             .spacing(Metrics::SECTION_SPACING)
@@ -1708,6 +1713,111 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
             .push(actions)
             .push(Disclosure::new(&ui, "Set initial size and position", geometry)),
     )
+}
+
+fn rule_dimension_rows(
+    f: &mut FormBuilder,
+    i: usize,
+    width: bool,
+    title: &str,
+    resize_title: &str,
+) -> (SettingsRow, SettingsRow) {
+    use strum::IntoEnumIterator;
+
+    let ui = f.ui;
+    let get = move |s: &ConfigSource| {
+        let size = s.virtual_workspaces.app_rules.get(i)?.size?;
+        if width { size.w } else { size.h }
+    };
+    let set = move |s: &mut ConfigSource, matching: bool, value: Option<RuleDimension>| {
+        let rule = s.virtual_workspaces.app_rules.get_mut(i).ok_or("Rule no longer exists")?;
+        let mut size = rule.size.unwrap_or_default();
+        let axis = if width { &mut size.w } else { &mut size.h };
+        if axis.is_some_and(|v| v.comparison().is_some() != matching) {
+            return Err(if matching {
+                "Clear the resize value first"
+            } else {
+                "Choose Any in Advanced matching first"
+            }
+            .into());
+        }
+        *axis = value;
+        rule.size = (size.w.is_some() || size.h.is_some()).then_some(size);
+        Ok(())
+    };
+    let comparison = move |s: &ConfigSource| get(s).and_then(RuleDimension::comparison);
+    let message = Rc::new(ValidationMessage::new(&ui));
+    let selected = Rc::new(Cell::new(None::<DimensionOperator>));
+    // Operator changes reuse the current threshold. The draft stays empty until a number is entered.
+    let change = f.change(
+        move |s| comparison(s).map_or((None, None), |c| (Some(c.operator), Some(c.threshold()))),
+        move |s, (operator, threshold)| {
+            let threshold = threshold.or_else(|| comparison(s).map(DimensionComparison::threshold));
+            let value = operator
+                .zip(threshold)
+                .map(|(op, threshold)| DimensionComparison::new(op, threshold))
+                .transpose()?
+                .map(RuleDimension::Match);
+            set(s, true, value)
+        },
+        Rc::downgrade(&message),
+    );
+    let selection = selected.clone();
+    let edit_threshold = change.clone();
+    let number = Rc::new(NumberField::new(&ui).on_change_optional(move |value| {
+        if let Some(op) = selection.get() {
+            edit_threshold((value.map(|_| op), value));
+        }
+    }));
+    number.accessibility_label(title);
+    number.ns_number_formatter().setMaximumFractionDigits(340);
+    let threshold_field = number.clone();
+    let selection = selected.clone();
+    let popup = Rc::new(ChoicePopup::new(
+        &ui,
+        std::iter::once(("Any", None))
+            .chain(DimensionOperator::iter().map(|op| (op.into(), Some(op)))),
+        move |op| {
+            selection.set(op);
+            threshold_field.set_enabled(op.is_some());
+            if op.is_none() {
+                threshold_field.set_inherited("Enter size");
+            }
+            change((op, None));
+        },
+    ));
+    popup.accessibility_label(&format!("{title} comparison"));
+    let resize_status = Rc::new(Caption::new(&ui, "Used for resizing in Window behavior."));
+    let controls = Rc::new(HStack::new(&ui).push(popup.clone()).push(number.clone()));
+    let status = resize_status.clone();
+    f.sync_when(&controls, get, move |_, value| {
+        let comparison = value.and_then(RuleDimension::comparison);
+        let op = comparison.map(|c| c.operator);
+        selected.set(op);
+        popup.select_or_first(&op);
+        let resizing = matches!(value, Some(RuleDimension::Resize(_)));
+        WeakView::new(popup.as_ref()).set_enabled(!resizing);
+        status.set_hidden(!resizing);
+        number.set_enabled(op.is_some());
+        if let Some(c) = comparison {
+            number.set_value(c.threshold());
+        } else {
+            number.set_inherited("Enter size");
+        }
+    });
+    let can_resize = move |s: &ConfigSource| comparison(s).is_none();
+    let resize = f.text(
+        resize_title,
+        move |s| match get(s) {
+            Some(RuleDimension::Resize(value)) => value.to_string(),
+            Some(RuleDimension::Match(_)) => "Used for matching".into(),
+            None => String::new(),
+        },
+        move |s, value| set(s, false, optional_number(&value)?.map(RuleDimension::Resize)),
+    );
+    f.enabled(&resize, can_resize);
+    let condition = f.row(title, controls, message).suffix("pt").description_view(resize_status);
+    (condition, resize)
 }
 
 pub(super) fn strings(

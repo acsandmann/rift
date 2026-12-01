@@ -153,9 +153,9 @@ pub struct AppWorkspaceRule {
     /// and `(1, 1)` is the bottom-right of the available screen area.
     #[setting(custom)]
     pub position: Option<AppRulePosition>,
-    /// Preferred window size in logical pixels.
+    /// Numeric dimensions resize in logical points. Comparison strings match the initial size.
     #[setting(custom)]
-    pub size: Option<AppRuleSize>,
+    pub size: Option<AppRuleDimensions>,
     /// Focus the window after applying this rule, switching virtual workspaces if needed.
     #[serde(default)]
     #[setting(custom)]
@@ -205,11 +205,125 @@ pub struct AppRulePosition {
     pub y: f64,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub struct AppRuleSize {
     pub w: Option<f64>,
     pub h: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AppRuleDimensions {
+    pub w: Option<RuleDimension>,
+    pub h: Option<RuleDimension>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(
+    untagged,
+    expecting = "a resize number or a size comparison (=, <, >, <=, >=) with a finite positive threshold"
+)]
+pub enum RuleDimension {
+    Resize(f64),
+    Match(DimensionComparison),
+}
+
+impl AppRuleDimensions {
+    pub fn comparisons(self) -> [Option<DimensionComparison>; 2] {
+        [self.w, self.h].map(|dimension| dimension.and_then(RuleDimension::comparison))
+    }
+
+    pub fn resize(self) -> Option<AppRuleSize> {
+        let [w, h] = [self.w, self.h].map(|dimension| match dimension {
+            Some(RuleDimension::Resize(value)) => Some(value),
+            _ => None,
+        });
+        w.or(h).map(|_| AppRuleSize { w, h })
+    }
+}
+
+impl RuleDimension {
+    pub fn comparison(self) -> Option<DimensionComparison> {
+        let Self::Match(value) = self else { return None };
+        Some(value)
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    strum::EnumIter,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+pub enum DimensionOperator {
+    #[strum(serialize = "<")]
+    Less,
+    #[strum(serialize = "<=")]
+    LessEqual,
+    #[strum(serialize = "=")]
+    Equal,
+    #[strum(serialize = ">=")]
+    GreaterEqual,
+    #[strum(serialize = ">")]
+    Greater,
+}
+
+#[derive(SerializeDisplay, DeserializeFromStr, Debug, Clone, Copy, PartialEq)]
+pub struct DimensionComparison {
+    pub operator: DimensionOperator,
+    threshold: f64,
+}
+
+impl DimensionComparison {
+    pub fn new(operator: DimensionOperator, threshold: f64) -> Result<Self, &'static str> {
+        if threshold.is_finite() && threshold > 0.0 {
+            Ok(Self { operator, threshold })
+        } else {
+            Err("Size comparison threshold must be a finite positive number")
+        }
+    }
+
+    pub fn threshold(self) -> f64 { self.threshold }
+
+    pub(crate) fn matches(self, observed: f64) -> bool {
+        match self.operator {
+            DimensionOperator::Less => observed < self.threshold,
+            DimensionOperator::LessEqual => observed <= self.threshold,
+            DimensionOperator::Equal => observed == self.threshold,
+            DimensionOperator::GreaterEqual => observed >= self.threshold,
+            DimensionOperator::Greater => observed > self.threshold,
+        }
+    }
+}
+
+impl std::str::FromStr for DimensionComparison {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim_start();
+        let threshold = text.trim_start_matches(['<', '=', '>']);
+        let operator = text[..text.len() - threshold.len()]
+            .parse()
+            .map_err(|_| "Size comparison must start with =, <, >, <=, or >=")?;
+        Self::new(
+            operator,
+            threshold
+                .trim()
+                .parse()
+                .map_err(|_| "Size comparison threshold must be a finite positive number")?,
+        )
+    }
+}
+
+impl std::fmt::Display for DimensionComparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", <&str>::from(self.operator), self.threshold)
+    }
 }
 
 impl Default for VirtualWorkspaceSettings {
@@ -317,6 +431,9 @@ impl VirtualWorkspaceSettings {
         let mut seen_matchers: crate::common::collections::HashMap<_, usize> = Default::default();
 
         for (index, rule) in self.app_rules.iter().enumerate() {
+            let size = rule.size.unwrap_or_default();
+            let comparisons = size.comparisons();
+            let resize = size.resize();
             fn field(value: &Option<String>) -> Option<&str> {
                 value.as_deref().filter(|v| !v.is_empty())
             }
@@ -328,6 +445,7 @@ impl VirtualWorkspaceSettings {
                 field(&rule.ax_role).map(str::to_owned),
                 field(&rule.ax_subrole).map(str::to_owned),
                 rule.window_tags,
+                comparisons.map(|value| value.map(|c| (c.operator, c.threshold.to_bits()))),
             );
             let first = *seen_matchers.entry(matcher).or_insert(index);
             if first != index {
@@ -350,9 +468,10 @@ impl VirtualWorkspaceSettings {
                 && rule.ax_role.is_none()
                 && rule.ax_subrole.is_none()
                 && rule.window_tags.is_none()
+                && comparisons == [None, None]
             {
                 issues.push(format!(
-                    "App rule {} needs at least one matching condition (application, title, Accessibility role, or raw window tags)",
+                    "App rule {} needs at least one matching condition (application, title, Accessibility role, raw window tags, or size)",
                     index
                 ));
             }
@@ -394,9 +513,9 @@ impl VirtualWorkspaceSettings {
                         index
                     ));
                 }
-                if size.w.is_some_and(|value| !value.is_finite() || value <= 0.0)
-                    || size.h.is_some_and(|value| !value.is_finite() || value <= 0.0)
-                {
+                if resize.is_some_and(|resize| {
+                    [resize.w, resize.h].into_iter().flatten().any(|v| !v.is_finite() || v <= 0.0)
+                }) {
                     issues.push(format!(
                         "App rule {} size dimensions must be finite positive values",
                         index
@@ -430,7 +549,7 @@ impl VirtualWorkspaceSettings {
                 && (rule.workspace.is_some()
                     || rule.floating
                     || rule.position.is_some()
-                    || rule.size.is_some()
+                    || resize.is_some()
                     || rule.focus)
             {
                 issues.push(format!(
