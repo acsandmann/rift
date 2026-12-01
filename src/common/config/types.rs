@@ -569,9 +569,7 @@ pub struct Settings {
     #[serde(default)]
     #[setting(ignore)]
     pub focus_follows_mouse_disable_hotkey: Option<HotkeySpec>,
-    /// Switch to the workspace of an app's window when the app is activated
-    /// (Cmd+Tab, the Dock, an app raising itself). When false, only explicit
-    /// commands switch workspaces.
+    /// Follow app activation and same-app window focus to another workspace.
     #[serde(default = "yes")]
     #[setting(
         label = "Switch workspace on app activation",

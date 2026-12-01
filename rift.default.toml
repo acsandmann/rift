@@ -38,8 +38,8 @@ mouse_hides_on_focus = true
 # e.g. "Fn"; omit or set to null to keep focus-follows-mouse always active
 #focus_follows_mouse_disable_hotkey = "Fn"
 
-# Switch to an app's workspace when the app is activated (Cmd+Tab, the Dock,
-# an app raising itself). When false, only explicit commands switch workspaces.
+# Follow app activation and same-app window focus to another workspace.
+# Disable this to keep the current workspace when focus changes.
 auto_switch_workspace_on_activation = true
 
 # Prevent certain apps from stealing focus/causing workspace switches

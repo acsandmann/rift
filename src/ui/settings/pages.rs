@@ -983,12 +983,11 @@ fn advanced(ui: Ui, model: &Rc<Model>) -> Page {
         |s| s.settings.run_on_start.clone(),
         |s, values| s.settings.run_on_start = values,
     );
-    let switching = f.fields(
-        Section::new(&ui, "Workspace switching"),
-        &["auto_switch_workspace_on_activation"],
+    let switching = Section::new(&ui, "Workspace switching").row(f.field(
+        "auto_switch_workspace_on_activation",
         |s| &s.settings,
         |s| &mut s.settings,
-    );
+    ));
     let blacklist = super::editors::strings(
         &mut f,
         "Autofocus blacklist",
