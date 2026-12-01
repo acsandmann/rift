@@ -195,17 +195,12 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
             style.ns_segmented_control().setEnabled(*enabled);
         },
     );
-    let style = f.row("Show workspaces as", style, message).description(
-        "Layouts show window arrangements. Text shows only the current workspace. \
-         Unnamed workspaces use their index.",
+    let style = f.row("Show workspaces as", style, message);
+    let fullscreen = f.field(
+        "show_fullscreen_indicator",
+        |s| &s.settings.ui.menu_bar,
+        |s| &mut s.settings.ui.menu_bar,
     );
-    let fullscreen = f
-        .field(
-            "show_fullscreen_indicator",
-            |s| &s.settings.ui.menu_bar,
-            |s| &mut s.settings.ui.menu_bar,
-        )
-        .description("Adds brackets around fullscreen workspaces in all display styles.");
     let appearance = Section::new(&ui, "Appearance").row(style).row(fullscreen);
     let message = Rc::new(ValidationMessage::new(&ui));
     let error = Rc::downgrade(&message);
