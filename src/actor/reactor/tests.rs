@@ -4180,6 +4180,73 @@ fn rapid_navigation_dispatches_latest_intent_without_activation_and_ignores_old_
 }
 
 #[test]
+fn workspace_switch_waits_for_focus_verification_before_retrying() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let source = WindowId::new(1, 1);
+    let target = WindowId::new(1, 2);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(1),
+        follow: false,
+        window_id: Some(target.idx.get()),
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(source, space, None));
+    apps.requests();
+
+    let (verify_tx, mut verify_rx) = actor::channel();
+    reactor.notification_manager.window_notify_tx = Some(verify_tx);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    let requests = apps.requests();
+    let authority = requests
+        .iter()
+        .find_map(|request| match request {
+            Request::Focus(window, authority, focus::FocusMode::NativeFirst)
+                if *window == target =>
+            {
+                Some(authority)
+            }
+            _ => None,
+        })
+        .expect("the workspace switch must focus the destination window");
+    assert!(authority.try_issue());
+
+    let during_handoff = Instant::now();
+    reactor.handle_event(Event::FocusExecuted(
+        target,
+        authority.generation,
+        focus::FocusExecution::NativeOnly,
+    ));
+    let (_, VerifyFocus(destination, verification)) = verify_rx.try_recv().unwrap() else {
+        panic!("expected a focus verification request");
+    };
+    // The resolver can still deliver a sample from before the focus operation
+    // finished, while the destination verification is queued.
+    reactor.handle_event(Event::WindowServerFocusChanged(
+        source,
+        space,
+        Some(during_handoff),
+    ));
+    assert!(
+        !apps.requests().iter().any(|request| matches!(request, Request::Focus(..))),
+        "a pre-verification sample must not raise the destination again"
+    );
+
+    reactor.handle_event(Event::FocusVerified(
+        verification.generation,
+        destination,
+        Some(target),
+        Instant::now(),
+    ));
+    assert!(reactor.focus.pending().is_none());
+    assert_eq!(reactor.main_window(), Some(target));
+    assert!(!apps.requests().iter().any(|request| matches!(request, Request::Focus(..))));
+}
+
+#[test]
 fn already_focused_target_uses_destination_sample_or_expires() {
     let (mut apps, mut reactor) = test_context();
     let (verify_tx, mut verify_rx) = actor::channel();
@@ -4198,7 +4265,11 @@ fn already_focused_target_uses_destination_sample_or_expires() {
         let authority = requests
             .iter()
             .find_map(|request| match request {
-                Request::Focus(target, authority, true) if *target == window => Some(authority),
+                Request::Focus(target, authority, focus::FocusMode::AlreadyFocused)
+                    if *target == window =>
+                {
+                    Some(authority)
+                }
                 _ => None,
             })
             .expect("cached native focus should avoid issuing another raise");
@@ -13432,13 +13503,19 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             "stale native visibility must not replace the explicitly selected window"
         );
         animation_rx.commands.try_iter().for_each(drop);
-        let authority = requests
+        let (authority, mode) = requests
             .iter()
             .find_map(|request| match request {
-                Request::Focus(window, authority, _) if *window == target => Some(authority),
+                Request::Focus(window, authority, mode) if *window == target => {
+                    Some((authority, mode))
+                }
                 _ => None,
             })
             .unwrap();
+        assert!(matches!(
+            (switch_workspace, mode),
+            (true, focus::FocusMode::NativeFirst) | (false, focus::FocusMode::Raise)
+        ));
         assert!(authority.try_issue());
         reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
         let sibling = WindowId::new(target.pid, 1);
@@ -13464,6 +13541,8 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             authority.generation,
             if fails {
                 focus::FocusExecution::Failed
+            } else if switch_workspace {
+                focus::FocusExecution::NativeOnly
             } else {
                 focus::FocusExecution::Issued
             },
@@ -13488,7 +13567,11 @@ fn overview_activation_arranges_and_focuses_under_cover() {
                 .requests()
                 .into_iter()
                 .find_map(|request| match request {
-                    Request::Focus(window, authority, false) if window == target => Some(authority),
+                    Request::Focus(window, authority, focus::FocusMode::Raise)
+                        if window == target =>
+                    {
+                        Some(authority)
+                    }
                     _ => None,
                 })
                 .expect("restored sibling should cause one corrective execution");

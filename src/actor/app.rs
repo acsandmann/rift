@@ -18,7 +18,7 @@ use tokio::select;
 use tracing::{Span, debug, info, instrument, trace, warn};
 
 use crate::actor;
-use crate::actor::reactor::focus::{FocusAuthority, FocusExecution};
+use crate::actor::reactor::focus::{FocusAuthority, FocusExecution, FocusMode};
 use crate::actor::reactor::transaction_manager::TransactionId;
 use crate::actor::reactor::{self, Event, Requested};
 use crate::actor::wm_controller::{self, WmEvent};
@@ -639,7 +639,7 @@ pub enum Request {
     EndWindowAnimation(WindowId, FrameAuthority),
     CancelWindowAnimation(WindowId, u64, FrameAuthority),
 
-    Focus(WindowId, FocusAuthority, bool),
+    Focus(WindowId, FocusAuthority, FocusMode),
     Stack(Vec<WindowId>, FocusAuthority),
 }
 
@@ -1623,9 +1623,9 @@ impl State {
                     None,
                 ));
             }
-            Request::Focus(window, authority, already_focused) => {
+            Request::Focus(window, authority, mode) => {
                 self.flush_focus_frames(pending_frames, eui, &authority, &[window]);
-                let result = self.focus_window(window, &authority, already_focused);
+                let result = self.focus_window(window, &authority, mode);
                 self.send_event(Event::FocusExecuted(window, authority.generation, result));
             }
             Request::Stack(windows, authority) => {
@@ -1865,14 +1865,14 @@ impl State {
         &mut self,
         wid: WindowId,
         authority: &FocusAuthority,
-        already_focused: bool,
+        mode: FocusMode,
     ) -> FocusExecution {
         let result = (|| {
             if !authority.is_current() {
                 return Ok(FocusExecution::Cancelled);
             }
             let window = self.window(wid)?;
-            if already_focused {
+            if matches!(mode, FocusMode::AlreadyFocused) {
                 return Ok(FocusExecution::AlreadyFocused);
             }
             let server =
@@ -1880,8 +1880,8 @@ impl State {
             if !authority.try_issue() {
                 return Ok(FocusExecution::Cancelled);
             }
-            // Select AXMain before make-key and raise immediately afterwards.
-            // Otherwise apps can restore a different window on another display.
+            // Select AXMain before make-key so activation doesn't restore another
+            // window on a different display.
             if let Err(error) = window.elem.set_bool_attribute("AXMain", true) {
                 debug!(?wid, ?error, "Failed to select AX main window");
             }
@@ -1899,6 +1899,11 @@ impl State {
             });
             if !authority.is_current() {
                 return Ok(FocusExecution::Cancelled);
+            }
+            if made_key && matches!(mode, FocusMode::NativeFirst) {
+                // Activation can already bring the destination to the front.
+                // The reactor will request an AX raise if verification disagrees.
+                return Ok(FocusExecution::NativeOnly);
             }
             if let Err(error) = window.elem.raise() {
                 if !made_key || matches!(error, AxError::Ax(AXError::InvalidUIElement)) {

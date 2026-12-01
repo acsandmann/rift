@@ -68,8 +68,16 @@ impl FocusAuthority {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum FocusMode {
+    AlreadyFocused,
+    NativeFirst,
+    Raise,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum FocusExecution {
     Issued,
+    NativeOnly,
     AlreadyFocused,
     AxFallback(Option<WindowId>),
     Cancelled,
@@ -93,10 +101,12 @@ pub(super) struct FocusIntent {
     sample_after: Instant,
     observed: Option<(Instant, Option<WindowId>)>,
     execution: Option<FocusExecution>,
+    verification_pending: bool,
     awaiting_activation: bool,
     pub(super) space: Option<SpaceId>,
     corrected: bool,
     force_raise: bool,
+    native_first: bool,
     warp: Option<CGPoint>,
     pub overview: Option<Instant>,
 }
@@ -199,6 +209,16 @@ impl Reactor {
             for batch in &mut plan.raise_windows {
                 batch.retain(|wid| *wid != window);
             }
+            let space = overview
+                .map(|(space, _)| space)
+                .or_else(|| self.assigned_space_for_window_id(window))
+                .or_else(|| self.state.windows.native_space(window))
+                .or_else(|| {
+                    self.state
+                        .windows
+                        .window(window)
+                        .and_then(|state| self.best_space_for_frame(&state.frame_monotonic))
+                });
             self.focus.latest = Some(FocusIntent {
                 window,
                 pointer: plan.pointer,
@@ -207,19 +227,15 @@ impl Reactor {
                 sample_after: now,
                 observed: None,
                 execution: None,
+                verification_pending: false,
                 awaiting_activation: !self.main_window_tracker.is_globally_frontmost(window.pid),
-                space: overview
-                    .map(|(space, _)| space)
-                    .or_else(|| self.assigned_space_for_window_id(window))
-                    .or_else(|| self.state.windows.native_space(window))
-                    .or_else(|| {
-                        self.state
-                            .windows
-                            .window(window)
-                            .and_then(|state| self.best_space_for_frame(&state.frame_monotonic))
-                    }),
+                space,
                 corrected: false,
                 force_raise,
+                native_first: space.is_some()
+                    && self.workspace_switch_manager.active_workspace_switch == space
+                    && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
+                    && self.notification_manager.window_notify_tx.is_some(),
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
@@ -271,22 +287,20 @@ impl Reactor {
     fn dispatch_focus(&mut self) {
         let Some(intent) = &mut self.focus.latest else { return };
         let window = intent.window;
+        let mode = if !intent.force_raise
+            && !intent.awaiting_activation
+            && self.focus.superseded.iter().all(|(_, until)| *until <= Instant::now())
+            && self.main_window_tracker.native_focus_at(window, intent.space)
+        {
+            FocusMode::AlreadyFocused
+        } else if intent.native_first && !intent.force_raise {
+            FocusMode::NativeFirst
+        } else {
+            FocusMode::Raise
+        };
         if !intent.authority.is_current()
             || self.app_manager.apps.get(&window.pid).is_none_or(|app| {
-                app.handle
-                    .send(Request::Focus(
-                        window,
-                        intent.authority.clone(),
-                        !intent.force_raise
-                            && !intent.awaiting_activation
-                            && self
-                                .focus
-                                .superseded
-                                .iter()
-                                .all(|(_, until)| *until <= Instant::now())
-                            && self.main_window_tracker.native_focus_at(window, intent.space),
-                    ))
-                    .is_err()
+                app.handle.send(Request::Focus(window, intent.authority.clone(), mode)).is_err()
             })
         {
             self.cancel_focus();
@@ -437,7 +451,7 @@ impl Reactor {
         window: Option<WindowId>,
         at: Instant,
     ) {
-        let Some(intent) = &self.focus.latest else { return };
+        let Some(intent) = &mut self.focus.latest else { return };
         if intent.authority.generation != generation
             || intent.space != Some(space)
             || at < intent.sample_after
@@ -445,6 +459,7 @@ impl Reactor {
         {
             return;
         }
+        intent.verification_pending = false;
         if let Some(window) = window {
             let _ = self.main_window_tracker.handle_event(&Event::WindowServerFocusChanged(
                 window,
@@ -509,10 +524,20 @@ impl Reactor {
                 ))
                 .is_ok()
         {
+            intent.verification_pending = true;
+            return;
+        }
+        // A notification sampled during the native calls can reach the reactor
+        // after execution completes. Wait for the requested verification before
+        // using a mismatch to issue another raise.
+        if intent.verification_pending {
             return;
         }
         if !intent.corrected
-            && (matches!(execution, FocusExecution::AlreadyFocused) && intent.observed.is_some()
+            && (matches!(
+                execution,
+                FocusExecution::AlreadyFocused | FocusExecution::NativeOnly
+            ) && intent.observed.is_some()
                 || observed.is_some_and(|window| {
                     window.pid == intent.window.pid
                         || self

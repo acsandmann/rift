@@ -178,12 +178,13 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "cgs"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36ad02608373382723b2ccb8bea73aa59c301ca58d7c8f5b59966a2aa46b1278"
+checksum = "51dc8980d08be45ab70420ffb650ce56d7dd0f96a5d272780c6b77be7662c7cc"
 dependencies = [
  "block2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
