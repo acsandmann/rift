@@ -5150,6 +5150,7 @@ fn same_app_native_focus_follows_window_to_workspace() {
 fn same_app_native_focus_respects_auto_switch_guards() {
     for guard in [
         "blacklist",
+        "setting_off",
         "wake",
         "manual",
         "auto",
@@ -5175,6 +5176,7 @@ fn same_app_native_focus_respects_auto_switch_guards() {
         assert!(reactor.assign_test_window_to_workspace(space, hidden, workspace));
         match guard {
             "blacklist" => reactor.config.settings.auto_focus_blacklist.push("com.testapp2".into()),
+            "setting_off" => reactor.config.settings.auto_switch_workspace_on_activation = false,
             "wake" => reactor.handle_event(Event::SystemWoke),
             "manual" | "auto" => {
                 reactor.workspace_switch_manager.start_workspace_switch(
@@ -5591,6 +5593,28 @@ fn wake_restored_activation_does_not_switch_workspace_before_user_input() {
                 "auto workspace switching should resume after explicit user input"
             );
         }
+    }
+}
+
+#[test]
+fn activation_respects_auto_switch_setting() {
+    for (enabled, expected_workspace) in [(false, 1), (true, 0)] {
+        let (_apps, mut reactor, space, main, _) = pending_activation_context();
+        reactor.config.settings.auto_switch_workspace_on_activation = enabled;
+
+        reactor.handle_event(Event::FocusInput);
+        reactor.handle_event(Event::ApplicationMainWindowChanged(
+            main.pid,
+            Some(main),
+            Quiet::No,
+        ));
+        reactor.handle_event(Event::ApplicationActivated(main.pid, Quiet::No));
+
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(expected_workspace),
+            "activation with automatic switching enabled = {enabled}"
+        );
     }
 }
 
