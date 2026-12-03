@@ -56,6 +56,7 @@ mod tests {
             path: None,
             ax_role: Some("AXWindow".into()),
             ax_subrole: Some(subrole.into()),
+            ignores_mouse_events: false,
         }
     }
 

@@ -34,7 +34,10 @@ impl TransientFocusGuard {
         if self.windows.get(&id).is_some_and(|t| t.native && t.pid == pid) {
             return;
         }
-        if is_ax_transient(info)
+        // An overlay can advertise a dialog role even when the WindowServer
+        // passes pointer events through it.
+        if !info.ignores_mouse_events
+            && is_ax_transient(info)
             && matches!(
                 info.ax_role.as_deref(),
                 Some("AXWindow" | "AXSheet" | "AXPopover" | "AXMenu")

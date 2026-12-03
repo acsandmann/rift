@@ -1818,16 +1818,13 @@ impl Reactor {
                     .filter(|(info, _, _)| tracked_window.is_none_or(|wid| wid.pid == info.pid));
                 if let Some((info, native, _)) = queried {
                     let space = resolved.unwrap_or(sid);
-                    if tracked_window.is_some() {
-                        self.state.windows.track_window_server_info(info);
-                    }
-                    let windows = &self.state.windows;
                     self.transient_focus.native(info.id, info.pid, space, native);
-                    if !native
-                        && let Some(wid) = tracked_window
-                        && let Some(window) = windows.window(wid)
-                    {
-                        self.transient_focus.ax(wsid, info.pid, &window.info, space);
+                    if let Some(wid) = tracked_window {
+                        self.state.windows.track_window_server_info(info);
+                        if let Some(window) = self.state.windows.window_mut(wid) {
+                            window.info.ignores_mouse_events = info.attributes.ignores_events();
+                            self.transient_focus.ax(wsid, info.pid, &window.info, space);
+                        }
                     }
                     self.transient_focus.visibility(wsid, true);
                 }

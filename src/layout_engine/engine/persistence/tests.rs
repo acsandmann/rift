@@ -50,6 +50,7 @@ fn live_state(window: WindowId) -> WindowState {
             path: None,
             ax_role: None,
             ax_subrole: None,
+            ignores_mouse_events: false,
         },
         frame_monotonic: frame,
         is_manageable: true,

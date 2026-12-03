@@ -204,6 +204,7 @@ impl<'de> Deserialize<'de> for RuntimeWindowData {
             path: None,
             ax_role: None,
             ax_subrole: None,
+            ignores_mouse_events: false,
         };
 
         Ok(RuntimeWindowData {
@@ -321,6 +322,7 @@ mod tests {
             path: None,
             ax_role: None,
             ax_subrole: None,
+            ignores_mouse_events: false,
         };
         let data = RuntimeWindowData {
             layout_frame: None,

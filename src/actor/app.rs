@@ -26,7 +26,7 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::model::hidden_window_placement::ScrollingDisplayBounds;
 use crate::model::tx_store::WindowTxStore;
 pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
-use crate::sys::app::{NSRunningApplicationExt, NativeWindowIdentity};
+use crate::sys::app::{AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity};
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
@@ -1051,9 +1051,9 @@ impl State {
         for (elem, mut identity) in window_elems {
             let wsid = identity.resolve(|| WindowServerId::try_from(&elem).ok());
             let hint = wsid.and_then(|id| server_info_by_id.get(&id).copied());
-            let mut info =
+            let AxWindowObservation { mut info, parent_id, .. } =
                 match WindowInfo::from_ax_element_with_identity(&elem, hint, &mut identity) {
-                    Ok((info, _)) => info,
+                    Ok(observation) => observation,
                     Err(err) => {
                         let id = self.id_with_identity(&elem, &mut identity).ok();
                         trace!(?id, ?err, "Failed to refresh window info; will retry later");
@@ -1063,7 +1063,7 @@ impl State {
             if self.should_ignore_window_info(&elem, &info) {
                 continue;
             }
-            self.normalize_window_info(&elem, &mut info);
+            self.normalize_window_info(&elem, &mut info, parent_id);
             if !Self::has_visible_cg_peer(wsid, hint) && !info.is_minimized {
                 trace!(pid = ?self.pid, ?wsid, "Ignoring AX window without a visible CG window");
                 continue;
@@ -2101,8 +2101,11 @@ impl State {
         };
         let idx = window_server_id.as_nonzero()?;
 
-        let Ok((mut info, server_info)) =
-            WindowInfo::from_ax_element_with_identity(&elem, server_info_hint, identity)
+        let Ok(AxWindowObservation {
+            mut info,
+            server_info,
+            parent_id,
+        }) = WindowInfo::from_ax_element_with_identity(&elem, server_info_hint, identity)
         else {
             return None;
         };
@@ -2115,7 +2118,7 @@ impl State {
             return None;
         }
 
-        self.normalize_window_info(&elem, &mut info);
+        self.normalize_window_info(&elem, &mut info, parent_id);
 
         let wid = WindowId { pid: self.pid, idx };
         if self.windows.contains_key(&wid) {
@@ -2285,7 +2288,12 @@ impl State {
         false
     }
 
-    fn normalize_window_info(&self, elem: &AXUIElement, info: &mut WindowInfo) {
+    fn normalize_window_info(
+        &self,
+        elem: &AXUIElement,
+        info: &mut WindowInfo,
+        parent_id: Option<WindowServerId>,
+    ) {
         info.is_minimized |= self.is_hidden;
         // TODO: improve this heuristic using ideas from AeroSpace(maybe implement a similar testing architecture based on ax dumps)
         if (self.bundle_id.as_deref() == Some("com.googlecode.iterm2")
@@ -2295,44 +2303,27 @@ impl State {
             info.is_standard = false;
         }
 
-        if let Some(wsid) = info.sys_id {
-            info.is_root = window_server::window_parent(wsid).is_none();
-
-            if self.bundle_id.as_deref() == Some("com.google.Chrome")
-                && !info.is_standard
-                && !info.is_resizable
-            {
-                trace!(
-                    ?wsid,
-                    title = %info.title,
-                    role = ?info.ax_role,
-                    subrole = ?info.ax_subrole,
-                    "Ignoring Chrome non-standard non-resizable window by marking it non-root"
-                );
-                info.is_root = false;
-                return;
-            }
-
-            if !info.is_root && !info.is_standard {
-                // Non-standard subrole windows (e.g. Java/Swing) may report a
-                // parent because the toolkit creates a container window. If
-                // that parent is not on-screen (frame is zero-sized or not
-                // visible in the window list), treat this as a root window so
-                // it can be managed.
-                if let Some(parent_id) = window_server::window_parent(wsid) {
-                    if let Some(parent_info) = window_server::get_window(parent_id) {
-                        let on_screen = parent_info.frame.size.width > 1.0
-                            && parent_info.frame.size.height > 1.0;
-                        if !on_screen {
-                            info.is_root = true;
-                        }
-                    } else {
-                        info.is_root = true;
-                    }
-                }
-            }
-        } else {
-            info.is_root = true;
+        if let Some(wsid) = info.sys_id
+            && self.bundle_id.as_deref() == Some("com.google.Chrome")
+            && !info.is_standard
+            && !info.is_resizable
+        {
+            trace!(
+                ?wsid,
+                title = %info.title,
+                role = ?info.ax_role,
+                subrole = ?info.ax_subrole,
+                "Ignoring Chrome non-standard non-resizable window by marking it non-root"
+            );
+            info.is_root = false;
+        } else if !info.is_standard
+            && let Some(parent_id) = parent_id
+        {
+            // Java/Swing and similar toolkits may report a hidden container
+            // as the parent. Such a container does not disqualify the child.
+            info.is_root = !window_server::get_window(parent_id).is_some_and(|parent| {
+                parent.frame.size.width > 1.0 && parent.frame.size.height > 1.0
+            });
         }
     }
 

@@ -1619,6 +1619,7 @@ fn discovery_with_new_window_does_not_replay_old_focus() {
         frame: screen,
         min_frame: CGSize::ZERO,
         max_frame: CGSize::ZERO,
+        attributes: Default::default(),
     });
     reactor.mark_test_window_visible_in_space(newest_wsid, space);
     reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(newest), Quiet::No));
@@ -3558,6 +3559,7 @@ fn fullscreen_does_not_suppress_other_same_pid_windows() {
             frame,
             min_frame: frame.size,
             max_frame: frame.size,
+            attributes: Default::default(),
         }),
         None,
     ));
@@ -5279,6 +5281,7 @@ fn same_app_native_focus_respects_auto_switch_guards() {
                         frame: screen,
                         min_frame: CGSize::ZERO,
                         max_frame: CGSize::ZERO,
+                        attributes: Default::default(),
                     }])
                 });
                 assert!(reactor.state.windows.has_pending_window_for_pid(2));
@@ -5362,6 +5365,7 @@ fn native_focus_race_waits_for_new_window_activation() {
         frame,
         min_frame: CGSize::ZERO,
         max_frame: CGSize::ZERO,
+        attributes: Default::default(),
     };
 
     reactor.handle_event(space_state_event(vec![frame], vec![Some(space)]));
@@ -5445,6 +5449,7 @@ fn pending_activation_context() -> (Apps, Reactor, SpaceId, WindowId, WindowServ
         frame,
         min_frame: CGSize::ZERO,
         max_frame: CGSize::ZERO,
+        attributes: Default::default(),
     };
     (apps, reactor, space, main, info)
 }
@@ -5965,6 +5970,7 @@ fn mouse_hit_missing_from_inventory_refreshes_its_owner_once() {
         frame: CGRect::new(CGPoint::ZERO, CGSize::new(800.0, 600.0)),
         min_frame: CGSize::ZERO,
         max_frame: CGSize::ZERO,
+        attributes: Default::default(),
     });
     reactor.handle_event(Event::MouseMoved(wsid));
     let (_, Request::RefreshWindowInventory(token)) = app_rx.try_recv().unwrap() else {
@@ -6666,6 +6672,7 @@ fn it_retains_windows_without_server_ids_after_login_visibility_failure() {
         path: None,
         ax_role: None,
         ax_subrole: None,
+        ignores_mouse_events: false,
     };
 
     reactor.handle_events(apps.make_app_with_opts(
@@ -8658,6 +8665,7 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
                     frame,
                     min_frame: CGSize::ZERO,
                     max_frame: CGSize::ZERO,
+                    attributes: Default::default(),
                 }),
                 None,
             ));
@@ -13886,7 +13894,8 @@ fn ax_dialog_is_unmanaged_and_blocks_mouse_focus_until_hidden() {
     ));
     reactor.handle_events(apps.make_app(1, make_windows(1)));
     let target = WindowId::new(1, 1);
-    let about = WindowId::new(2, 1);
+    let dialog_pid = 1234; // Owner returned by the WindowServer fixture.
+    let about = WindowId::new(dialog_pid, 1);
     let mut info = make_windows(1).remove(0);
     info.bundle_id = Some("com.test.dialog".into());
     info.ax_role = Some("AXWindow".into());
@@ -13894,8 +13903,8 @@ fn ax_dialog_is_unmanaged_and_blocks_mouse_focus_until_hidden() {
     info.is_resizable = false;
     info.title.clear();
     info.frame = CGRect::new(CGPoint::new(616., 144.), CGSize::new(280., 503.));
-    reactor.handle_events(apps.make_app_with_opts(2, vec![info], Some(about), true, true));
-    reactor.handle_event(Event::ApplicationGloballyActivated(2));
+    reactor.handle_events(apps.make_app_with_opts(dialog_pid, vec![info], Some(about), true, true));
+    reactor.handle_event(Event::ApplicationGloballyActivated(dialog_pid));
     assert!(!reactor.state.windows.window(about).unwrap().is_admitted());
     assert!(reactor.test_workspace_for_window(space, about).is_none());
     assert!(reactor.transient_blocks_mouse_focus());
@@ -13916,10 +13925,32 @@ fn ax_dialog_is_unmanaged_and_blocks_mouse_focus_until_hidden() {
     dialog.ax_role = Some("AXWindow".into());
     dialog.ax_subrole = Some("AXDialog".into());
     dialog.sys_id = Some(WindowServerId::new(20002));
-    let created = WindowId::new(2, 2);
+    let created = WindowId::new(dialog_pid, 2);
     reactor.handle_event(Event::WindowCreated(created, dialog, None, None));
     assert!(reactor.transient_blocks_mouse_focus());
     reactor.handle_event(Event::WindowDestroyed(created));
+    assert!(!reactor.transient_blocks_mouse_focus());
+
+    let mut overlay = make_window(2);
+    overlay.ax_role = Some("AXWindow".into());
+    overlay.ax_subrole = Some("AXSystemDialog".into());
+    let overlay_id = WindowServerId::new(20002);
+    overlay.sys_id = Some(overlay_id);
+    overlay.ignores_mouse_events = true;
+    reactor.handle_event(Event::WindowCreated(created, overlay.clone(), None, None));
+    assert!(!reactor.state.windows.is_admitted(created));
+    reactor.handle_event(Event::MouseMoved(reactor.test_window_server_id(target)));
+    let (_, plan) = raise_rx.try_recv().expect("click-through overlays must allow hover focus");
+    assert_eq!(plan.focus_window.map(|(window, _)| window), Some(target));
+
+    // The reappearance snapshot reports that the window now accepts input.
+    reactor.handle_event(Event::WindowServerAppeared(
+        overlay_id,
+        space,
+        SpaceEventKind::User,
+    ));
+    assert!(reactor.transient_blocks_mouse_focus());
+    reactor.discover_test_windows(dialog_pid, vec![(created, overlay)], vec![]);
     assert!(!reactor.transient_blocks_mouse_focus());
 
     let mut report = make_windows(1).remove(0);

@@ -738,6 +738,7 @@ fn minimize_and_lose_admission_while_claimed(reactor: &mut Reactor, window: Wind
         frame,
         min_frame: CGSize::ZERO,
         max_frame: CGSize::ZERO,
+        attributes: Default::default(),
     };
     reactor.commit_test(|reactor, changes| {
         reactor.update_partial_window_server_info(changes, vec![server_info(3)])

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tracing::trace;
 
 use super::geometry::CGRectDef;
-use super::window_server::{WindowServerId, WindowServerInfo, window_parent};
+use super::window_server::{WindowServerId, WindowServerInfo, window_snapshot};
 use crate::sys::axuielement::{
     AX_STANDARD_WINDOW_SUBROLE, AX_WINDOW_ROLE, AXUIElement, Error as AxError,
 };
@@ -420,6 +420,14 @@ pub struct WindowInfo {
     pub path: Option<PathBuf>,
     pub ax_role: Option<String>,
     pub ax_subrole: Option<String>,
+    #[serde(default)]
+    pub(crate) ignores_mouse_events: bool,
+}
+
+pub(crate) struct AxWindowObservation {
+    pub info: WindowInfo,
+    pub server_info: Option<WindowServerInfo>,
+    pub parent_id: Option<WindowServerId>,
 }
 
 /// A successful native identity shared only while processing one owned AX element.
@@ -448,18 +456,19 @@ impl WindowInfo {
         element: &AXUIElement,
         server_info_hint: Option<WindowServerInfo>,
     ) -> Result<(Self, Option<WindowServerInfo>), AxError> {
-        Self::from_ax_element_with_identity(
+        let observation = Self::from_ax_element_with_identity(
             element,
             server_info_hint,
             &mut NativeWindowIdentity::default(),
-        )
+        )?;
+        Ok((observation.info, observation.server_info))
     }
 
     pub(crate) fn from_ax_element_with_identity(
         element: &AXUIElement,
         server_info_hint: Option<WindowServerInfo>,
         identity: &mut NativeWindowIdentity,
-    ) -> Result<(Self, Option<WindowServerInfo>), AxError> {
+    ) -> Result<AxWindowObservation, AxError> {
         let super::axuielement::WindowAttributes {
             frame,
             role,
@@ -467,40 +476,41 @@ impl WindowInfo {
             minimized: is_minimized,
             title,
         } = element.window_attributes()?;
-        let is_standard = role == AX_WINDOW_ROLE && subrole == AX_STANDARD_WINDOW_SUBROLE;
+        let is_window = role == AX_WINDOW_ROLE;
+        let is_standard = is_window && subrole == AX_STANDARD_WINDOW_SUBROLE;
 
         let ax_role = Some(role);
         let ax_subrole = Some(subrole);
 
-        let mut server_info = server_info_hint;
-        let id = server_info
+        let server_info_hint = server_info_hint.filter(|info| info.id.as_nonzero().is_some());
+        let id = server_info_hint
             .map(|info| info.id)
-            .filter(|id| id.as_nonzero().is_some())
             .or_else(|| identity.resolve(|| WindowServerId::try_from(element).ok()));
         let is_resizable = element.can_resize().unwrap_or(true);
 
-        let (bundle_id, path) = if ax_role.as_deref() != Some(AX_WINDOW_ROLE) {
-            (None, None)
-        } else if let Some(info) = server_info {
+        let (snapshot, attributes) = server_info_hint
+            .map(|info| (Some(info), info.attributes))
+            .or_else(|| id.and_then(window_snapshot))
+            .unwrap_or_default();
+        // Non-window AX elements still require a peer supplied by the caller.
+        let server_info = if is_window {
+            snapshot
+        } else {
+            server_info_hint
+        };
+        let (bundle_id, path) = if is_window && let Some(info) = server_info {
             bundle_info_for_pid(info.pid)
-        } else if let Some(window_id) = id {
-            server_info = crate::sys::window_server::get_window(window_id);
-            server_info.map(|info| bundle_info_for_pid(info.pid)).unwrap_or((None, None))
         } else {
             (None, None)
         };
-
-        let min_size = server_info.map(|info| info.min_frame).or_else(|| None);
-        let max_size = server_info.map(|info| info.max_frame).or_else(|| None);
-        let is_root = id.map(|id| window_parent(id).is_none()).unwrap_or(true);
         let info = WindowInfo {
             has_native_tabs: is_standard && element.has_native_tabs(),
             is_standard,
-            is_root,
+            is_root: attributes.parent.is_none(),
             is_minimized,
             is_resizable,
-            min_size,
-            max_size,
+            min_size: server_info.map(|info| info.min_frame),
+            max_size: server_info.map(|info| info.max_frame),
             title,
             frame,
             sys_id: id,
@@ -508,9 +518,14 @@ impl WindowInfo {
             path,
             ax_role,
             ax_subrole,
+            ignores_mouse_events: attributes.ignores_events(),
         };
 
-        Ok((info, server_info))
+        Ok(AxWindowObservation {
+            info,
+            server_info,
+            parent_id: attributes.parent,
+        })
     }
 }
 

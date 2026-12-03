@@ -1863,6 +1863,7 @@ mod tests {
             frame: Default::default(),
             min_frame: Default::default(),
             max_frame: Default::default(),
+            attributes: Default::default(),
         });
         store.suspend_window_server_to_native_fullscreen(
             7,
@@ -1888,6 +1889,7 @@ mod tests {
             frame: Default::default(),
             min_frame: Default::default(),
             max_frame: Default::default(),
+            attributes: Default::default(),
         });
         store.mark_window_server_observed(wsid);
         assert!(!store.has_pending_window_for_pid(2));
@@ -1940,6 +1942,7 @@ mod tests {
             path: None,
             ax_role: None,
             ax_subrole: None,
+            ignores_mouse_events: false,
         });
         state.is_manageable = true;
         state
@@ -2233,6 +2236,7 @@ mod tests {
                 path: None,
                 ax_role: None,
                 ax_subrole: None,
+                ignores_mouse_events: false,
             }),
         );
         let _ = window_store.suspend_window_to_native_fullscreen(

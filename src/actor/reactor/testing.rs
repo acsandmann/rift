@@ -250,6 +250,7 @@ impl Reactor {
             frame,
             min_frame: frame.size,
             max_frame: frame.size,
+            attributes: Default::default(),
         });
     }
 
@@ -290,6 +291,7 @@ impl Reactor {
                 path: None,
                 ax_role: None,
                 ax_subrole: None,
+                ignores_mouse_events: false,
             },
             frame_monotonic: frame,
             is_manageable,
@@ -476,6 +478,7 @@ pub fn make_window_info(
         path: None,
         ax_role: None,
         ax_subrole: None,
+        ignores_mouse_events: false,
     }
 }
 
@@ -557,6 +560,7 @@ impl Apps {
                         frame: info.frame,
                         min_frame: CGSize::ZERO,
                         max_frame: CGSize::ZERO,
+                        attributes: Default::default(),
                     })
                     .collect()
             } else {

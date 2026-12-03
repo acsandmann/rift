@@ -373,6 +373,28 @@ pub struct WindowServerInfo {
     pub min_frame: CGSize,
     #[serde(with = "CGSizeDef")]
     pub max_frame: CGSize,
+    #[serde(default)]
+    pub(crate) attributes: WindowServerAttributes,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct WindowServerAttributes {
+    pub parent: Option<WindowServerId>,
+    tags: u64,
+}
+
+impl WindowServerAttributes {
+    fn from_query(query: &WindowIterator) -> Self {
+        let parent = query.parent_id();
+        Self {
+            parent: (parent != 0).then(|| WindowServerId::new(parent)),
+            tags: query.tags(),
+        }
+    }
+
+    fn tags(self) -> SLSWindowTags { SLSWindowTags::from_bits_retain(self.tags) }
+
+    pub fn ignores_events(self) -> bool { self.tags().contains(SLSWindowTags::IGNORE_FOR_EVENTS) }
 }
 
 /// Global CG on-screen window snapshot.
@@ -420,16 +442,6 @@ pub fn window_tags(id: WindowServerId) -> Option<u64> {
     (query.count() == 1)
         .then(|| query.advance().map(|window| window.tags()))
         .flatten()
-}
-
-pub fn window_parent(id: WindowServerId) -> Option<WindowServerId> {
-    let query = WindowIterator::new(&[id])?;
-    if query.count() == 1 {
-        let p = query.advance()?.parent_id();
-        (p != 0).then(|| WindowServerId::new(p))
-    } else {
-        None
-    }
 }
 
 pub fn window_is_sticky(id: WindowServerId) -> bool {
@@ -556,6 +568,7 @@ pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
             frame: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(800.0, 600.0)),
             min_frame: CGSize::ZERO,
             max_frame: CGSize::ZERO,
+            attributes: Default::default(),
         })
         .collect()
 }
@@ -575,8 +588,30 @@ pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
     out
 }
 
-pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> {
-    get_window_appearance(id, false).map(|(info, _, _)| info)
+pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> { window_snapshot(id)?.0 }
+
+/// The parent and tags are available even when the window is effectively invisible.
+pub(crate) fn window_snapshot(
+    id: WindowServerId,
+) -> Option<(Option<WindowServerInfo>, WindowServerAttributes)> {
+    #[cfg(test)]
+    {
+        let info = get_windows(&[id]).into_iter().next()?;
+        Some((Some(info), info.attributes))
+    }
+    #[cfg(not(test))]
+    {
+        let query = WindowIterator::new(&[id])?;
+        if query.count() != 1 || query.advance().is_none() {
+            return None;
+        }
+        let info = window_info_from_query(&query);
+        let attributes = info.map_or_else(
+            || WindowServerAttributes::from_query(&query),
+            |info| info.attributes,
+        );
+        Some((info, attributes))
+    }
 }
 
 fn get_num(dict: &CFDictionary<CFString, CFType>, key: &'static CFString) -> Option<i64> {
@@ -629,17 +664,13 @@ pub(crate) fn get_window_appearance(
 ) -> Option<(WindowServerInfo, bool, bool)> {
     #[cfg(test)]
     {
-        return get_windows(&[id]).into_iter().next().map(|info| (info, false, check_tiny));
+        return get_window(id).map(|info| (info, false, check_tiny));
     }
     #[cfg(not(test))]
     {
-        let query = WindowIterator::new(&[id])?;
-        if query.count() != 1 || query.advance().is_none() {
-            return None;
-        }
-        let info = window_info_from_query(&query)?;
-        let tags = SLSWindowTags::from_bits_retain(query.tags());
-        let parent = query.parent_id();
+        let info = get_window(id)?;
+        let tags = info.attributes.tags();
+        let parent = info.attributes.parent.map_or(0, WindowServerId::as_u32);
         let transient = native_window_is_transient(tags, parent);
         let tiny_eligible = check_tiny
             && !transient
@@ -679,6 +710,7 @@ fn window_info_from_query(query: &WindowIterator) -> Option<WindowServerInfo> {
         frame: query.bounds(),
         min_frame,
         max_frame,
+        attributes: WindowServerAttributes::from_query(query),
     })
 }
 
