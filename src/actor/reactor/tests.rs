@@ -14088,6 +14088,72 @@ fn ax_reclassification_updates_blocking_and_preserves_native_only_identity() {
 }
 
 #[test]
+fn click_through_overlay_with_a_dialog_subrole_does_not_pause_mouse_focus() {
+    use crate::sys::skylight::SLSWindowTags;
+
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    reactor.handle_event(space_state_event(
+        vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.))],
+        vec![Some(space)],
+    ));
+    // The stubbed window server reports this pid as the owner of every window.
+    let pid = 1234;
+    apps.make_app_and_settle(&mut reactor, pid, make_windows(1));
+    reactor.handle_event(Event::ApplicationGloballyActivated(pid));
+    let terminal = WindowId::new(pid, 1);
+
+    // A non-activating panel attached above its window reports AXSystemDialog.
+    let overlay = WindowId::new(pid, 2);
+    let wsid = WindowServerId::new(20004);
+    let mut info = reactor.state.windows.window(terminal).unwrap().info.clone();
+    info.ax_role = Some("AXWindow".into());
+    info.ax_subrole = Some("AXSystemDialog".into());
+    info.sys_id = Some(wsid);
+    let click_through =
+        SLSWindowTags::ATTACHED | SLSWindowTags::IGNORE_FOR_EVENTS | SLSWindowTags::KIT_VISIBLE;
+
+    window_server::set_window_tags_override(wsid, Some(click_through));
+    reactor.discover_test_windows(pid, vec![(overlay, info.clone())], vec![terminal]);
+    assert!(!reactor.transient_blocks_mouse_focus());
+    // The guard lets go of the overlay; the layout still does not take it.
+    assert!(!reactor.state.windows.window(overlay).unwrap().is_admitted());
+    assert!(reactor.state.windows.window(terminal).unwrap().is_admitted());
+
+    // Once it takes pointer events it is a dialog like any other, and back again.
+    window_server::set_window_tags_override(wsid, Some(SLSWindowTags::KIT_VISIBLE));
+    reactor.discover_test_windows(pid, vec![(overlay, info.clone())], vec![terminal]);
+    assert!(reactor.transient_blocks_mouse_focus());
+    window_server::set_window_tags_override(wsid, Some(click_through));
+    reactor.discover_test_windows(pid, vec![(overlay, info.clone())], vec![terminal]);
+    assert!(!reactor.transient_blocks_mouse_focus());
+
+    // Reappearing on the space classifies it the same way.
+    let appeared = || Event::WindowServerAppeared(wsid, space, SpaceEventKind::User);
+    window_server::set_window_tags_override(wsid, Some(SLSWindowTags::KIT_VISIBLE));
+    reactor.handle_event(appeared());
+    assert!(reactor.transient_blocks_mouse_focus());
+    window_server::set_window_tags_override(wsid, Some(click_through));
+    reactor.handle_event(appeared());
+    assert!(!reactor.transient_blocks_mouse_focus());
+
+    // So does an overlay first seen through its creation.
+    let created = WindowId::new(pid, 3);
+    let created_wsid = WindowServerId::new(20005);
+    let mut created_info = info.clone();
+    created_info.sys_id = Some(created_wsid);
+    window_server::set_window_tags_override(created_wsid, Some(click_through));
+    reactor.handle_event(Event::WindowCreated(created, created_info, None, None));
+    assert!(!reactor.transient_blocks_mouse_focus());
+    window_server::set_window_tags_override(created_wsid, None);
+
+    // A failed tag query is not evidence of a click-through window.
+    window_server::set_window_tags_override(wsid, None);
+    reactor.discover_test_windows(pid, vec![(overlay, info)], vec![terminal, created]);
+    assert!(reactor.transient_blocks_mouse_focus());
+}
+
+#[test]
 fn native_admission_veto_survives_manage_rule() {
     let (mut apps, mut reactor, space, main, _) = pending_activation_context();
     let id = WindowServerId::new(20003);

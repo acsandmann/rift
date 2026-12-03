@@ -46,6 +46,7 @@ thread_local! {
     static TEST_WINDOW_SPACES_OVERRIDE: RefCell<HashMap<u32, Vec<u64>>> = RefCell::new(HashMap::default());
     static TEST_WINDOW_ORDERED_IN_OVERRIDE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::default());
     static TEST_CURSOR_LOCATION_OVERRIDE: std::cell::Cell<Option<CGPoint>> = const { std::cell::Cell::new(None) };
+    static TEST_WINDOW_TAGS_OVERRIDE: RefCell<HashMap<u32, u64>> = RefCell::new(HashMap::default());
 }
 
 pub const WINDOWSERVER_QUIET_US: u64 = 350_000;
@@ -420,6 +421,19 @@ pub fn window_tags(id: WindowServerId) -> Option<u64> {
     (query.count() == 1)
         .then(|| query.advance().map(|window| window.tags()))
         .flatten()
+}
+
+/// Whether pointer events positively pass through the window. Such a surface,
+/// like an overlay an app draws above its own window, cannot be clicked, so it
+/// is not a dialog waiting for the pointer. A failed query is not evidence.
+pub fn window_ignores_events(id: WindowServerId) -> bool {
+    #[cfg(test)]
+    let tags = TEST_WINDOW_TAGS_OVERRIDE.with(|tags| tags.borrow().get(&id.as_u32()).copied());
+    #[cfg(not(test))]
+    let tags = window_tags(id);
+    tags.is_some_and(|tags| {
+        SLSWindowTags::from_bits_retain(tags).contains(SLSWindowTags::IGNORE_FOR_EVENTS)
+    })
 }
 
 pub fn window_parent(id: WindowServerId) -> Option<WindowServerId> {
@@ -990,6 +1004,18 @@ pub fn set_space_window_list_for_space_override(space: u64, ids: Option<Vec<u32>
 #[cfg(test)]
 pub fn set_cursor_location_override(point: Option<CGPoint>) {
     TEST_CURSOR_LOCATION_OVERRIDE.with(|location| location.set(point));
+}
+
+#[cfg(test)]
+pub fn set_window_tags_override(id: WindowServerId, tags: Option<SLSWindowTags>) {
+    TEST_WINDOW_TAGS_OVERRIDE.with(|override_tags| {
+        let mut override_tags = override_tags.borrow_mut();
+        if let Some(tags) = tags {
+            override_tags.insert(id.as_u32(), tags.bits());
+        } else {
+            override_tags.remove(&id.as_u32());
+        }
+    });
 }
 
 #[cfg(test)]

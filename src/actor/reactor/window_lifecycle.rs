@@ -368,7 +368,9 @@ impl Reactor {
         if let Some(state) = self.state.windows.window(window)
             && let Some(id) = state.info.sys_id
         {
-            self.transient_focus.ax(id, window.pid, &state.info, space);
+            self.transient_focus.ax(id, window.pid, &state.info, space, || {
+                crate::sys::window_server::window_ignores_events(id)
+            });
         }
         let app = self.app_manager.apps.get(&window.pid).map(|app| app.info.clone());
         let visible: Vec<_> = self.iter_active_spaces().collect();

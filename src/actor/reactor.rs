@@ -1827,7 +1827,9 @@ impl Reactor {
                         && let Some(wid) = tracked_window
                         && let Some(window) = windows.window(wid)
                     {
-                        self.transient_focus.ax(wsid, info.pid, &window.info, space);
+                        self.transient_focus.ax(wsid, info.pid, &window.info, space, || {
+                            window_server::window_ignores_events(wsid)
+                        });
                     }
                     self.transient_focus.visibility(wsid, true);
                 }
@@ -4341,7 +4343,9 @@ impl Reactor {
                 && let Some(space) =
                     native_spaces[&id].or_else(|| self.best_space_for_frame(&info.frame))
             {
-                self.transient_focus.ax(id, wid.pid, &info, space);
+                self.transient_focus.ax(id, wid.pid, &info, space, || {
+                    window_server::window_ignores_events(id)
+                });
             }
             let (new, returned) = self.observe_ax_window(changes, wid, info);
             if new {
