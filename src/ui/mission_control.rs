@@ -8,7 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DeclaredClass, define_class};
 use objc2_app_kit::{
-    NSColor, NSCursor, NSFont, NSImage, NSRunningApplication, NSScreen, NSWorkspace,
+    NSApplication, NSColor, NSCursor, NSFont, NSImage, NSRunningApplication, NSScreen, NSWorkspace,
 };
 use objc2_core_foundation::{
     CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
@@ -1395,6 +1395,7 @@ fn set_desktop_snapshot(background: &CALayer, image: &CGImage) {
 pub(crate) struct DesktopBackgrounds {
     entries: Vec<DesktopBackground>,
     displays: Vec<(u32, CGSize, f64, Option<crate::sys::screen::SpaceId>)>,
+    appearance: Option<Retained<NSString>>,
     generation: u64,
 }
 
@@ -1409,6 +1410,15 @@ struct DesktopBackground {
 }
 
 impl DesktopBackgrounds {
+    fn sync_appearance(&mut self, appearance: Retained<NSString>) {
+        if self.appearance.as_ref() != Some(&appearance) {
+            // Dynamic wallpapers can change their rendered image without changing URL.
+            // Drop pending captures too; their completion belongs to the old appearance.
+            self.entries.clear();
+            self.appearance = Some(appearance);
+        }
+    }
+
     pub(crate) fn displays_changed(&mut self, screens: &[ScreenInfo]) -> bool {
         let displays: Vec<_> = screens
             .iter()
@@ -1427,6 +1437,7 @@ impl DesktopBackgrounds {
     }
 
     pub(crate) fn sync(&mut self, mtm: MainThreadMarker, wake: &Sender) {
+        self.sync_appearance(NSApplication::sharedApplication(mtm).effectiveAppearance().name());
         if !CGPreflightScreenCaptureAccess() {
             self.entries.clear();
             return;
@@ -3641,6 +3652,55 @@ impl OverviewSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cached_desktop_backgrounds(appearance: &str) -> DesktopBackgrounds {
+        DesktopBackgrounds {
+            appearance: Some(NSString::from_str(appearance)),
+            generation: 2,
+            entries: [1, 2]
+                .into_iter()
+                .map(|display_id| DesktopBackground {
+                    display_id,
+                    size: CGSize::new(1920., 1080.),
+                    scale: 1.,
+                    wallpaper: Some(objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(
+                        "/System/Library/Desktop Pictures/Wallpaper.heic",
+                    ))),
+                    generation: u64::from(display_id),
+                    snapshot: None,
+                    image: None,
+                })
+                .collect(),
+            ..DesktopBackgrounds::default()
+        }
+    }
+
+    #[test]
+    fn desktop_background_appearance_change_invalidates_every_display() {
+        for (before, after) in [
+            ("NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"),
+            ("NSAppearanceNameDarkAqua", "NSAppearanceNameAqua"),
+        ] {
+            let mut backgrounds = cached_desktop_backgrounds(before);
+            backgrounds.sync_appearance(NSString::from_str(after));
+            assert!(backgrounds.entries.is_empty(), "{before} -> {after}");
+            assert_eq!(backgrounds.appearance, Some(NSString::from_str(after)));
+            // A late capture from the previous appearance must not populate the new cache.
+            assert!(backgrounds.ready(1, 1).is_none());
+            assert_eq!(backgrounds.generation, 2);
+        }
+    }
+
+    #[test]
+    fn desktop_background_unchanged_appearance_keeps_cached_displays() {
+        for appearance in ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"] {
+            let mut backgrounds = cached_desktop_backgrounds(appearance);
+            backgrounds.sync_appearance(NSString::from_str(appearance));
+            assert_eq!(backgrounds.entries.len(), 2);
+            assert_eq!(backgrounds.generation, 2);
+        }
+    }
+
     #[test]
     fn workspace_labels_enter_at_their_target_and_visible_labels_follow_motion() {
         let _tx = LayerTransaction::disabled();
