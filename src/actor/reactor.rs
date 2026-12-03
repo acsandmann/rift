@@ -1747,7 +1747,7 @@ impl Reactor {
                 if self.state.windows.suspend_fullscreen_ax_identity(wid) {
                     self.reconcile_window_membership(changes, wid, None);
                 } else {
-                    self.retire_window(changes, wid);
+                    self.close_window(changes, wid);
                 }
                 self.reconcile_observed_focus(changes, raised_window);
                 return Ok(());
@@ -1760,7 +1760,7 @@ impl Reactor {
                 if self.retain_native_tab_slot_on_departure(wid) {
                     return Ok(());
                 }
-                self.retire_window(changes, wid);
+                self.close_window(changes, wid);
                 self.reconcile_observed_focus(changes, raised_window);
                 return Ok(());
             }

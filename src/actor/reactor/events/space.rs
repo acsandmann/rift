@@ -131,7 +131,7 @@ impl Reactor {
                     self.reassign_window_to_authoritative_space(changes, wid, space, false);
                 }
                 NativeDeparture::Closed(wid) => {
-                    self.retire_window(changes, wid);
+                    self.close_window(changes, wid);
                 }
                 NativeDeparture::Hidden(Some(wid)) => {
                     self.reconcile_window_membership(changes, wid, None);

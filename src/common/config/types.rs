@@ -87,6 +87,13 @@ pub struct VirtualWorkspaceSettings {
         aliases = "back and forth previous desktop"
     )]
     pub workspace_auto_back_and_forth: bool,
+    #[serde(default)]
+    /// After closing the last window on the active workspace, return to the previous workspace if it has windows.
+    #[setting(
+        label = "Switch back after closing the last window",
+        aliases = "close last window previous desktop"
+    )]
+    pub switch_back_when_empty: bool,
     #[serde(default, alias = "prevent_wrapping_around")]
     /// Stop workspace navigation at the first and last workspace.
     #[setting(label = "Prevent wrapping", aliases = "cycle last first workspace")]
@@ -336,6 +343,7 @@ impl Default for VirtualWorkspaceSettings {
             preserve_focus_per_workspace: true,
             restore_windows_to_active_workspace: false,
             workspace_auto_back_and_forth: false,
+            switch_back_when_empty: false,
             prevent_wrapping: false,
             workspace_names: default_workspace_names(),
             default_workspace: 0,

@@ -6172,6 +6172,91 @@ fn workspace_query_uses_authoritative_assignment_after_move() {
 }
 
 #[test]
+fn switch_back_when_empty_follows_workspace_history_only_after_a_final_close() {
+    for (case, expected) in [
+        ("AX close", 0),
+        ("native close", 0),
+        ("disabled", 1),
+        ("empty history", 1),
+        ("inactive", 1),
+        ("nonfinal", 1),
+        ("minimize", 1),
+        ("move", 1),
+        ("manual empty", 2),
+    ] {
+        let settings = toml::from_str(if case == "disabled" {
+            ""
+        } else {
+            "switch_back_when_empty = true"
+        })
+        .unwrap();
+        let mut reactor = test_reactor_with_workspace_settings(&settings);
+        let mut apps = Apps::new();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let windows = if matches!(case, "inactive" | "nonfinal") {
+            3
+        } else {
+            2
+        };
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(windows));
+
+        let move_to = |reactor: &mut Reactor, index, idx, follow| {
+            reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(index),
+                follow,
+                window_id: Some(idx),
+            });
+        };
+        move_to(&mut reactor, 1, 2, true);
+        match case {
+            "inactive" => move_to(&mut reactor, 2, 3, false),
+            "nonfinal" => move_to(&mut reactor, 1, 3, false),
+            "empty history" => move_to(&mut reactor, 2, 1, false),
+            _ => {}
+        }
+        apps.simulate_until_quiet(&mut reactor);
+
+        let (tx, mut broadcasts) = actor::channel();
+        reactor.communication_manager.event_broadcaster = tx;
+        let (tx, mut raises) = actor::channel();
+        reactor.focus_plans = Some(tx);
+        let closing = WindowId::new(1, 2);
+        let ax = Event::WindowDestroyed(closing);
+        let native = Event::WindowClosed(reactor.test_window_server_id(closing));
+        match case {
+            "AX close" => reactor.handle_events(vec![ax, native]),
+            "native close" => reactor.handle_events(vec![native, ax]),
+            "inactive" => reactor.handle_event(Event::WindowDestroyed(WindowId::new(1, 3))),
+            "minimize" => reactor.handle_event(Event::WindowMinimized(closing)),
+            "move" => move_to(&mut reactor, 0, 2, false),
+            "manual empty" => {
+                reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(2))
+            }
+            _ => reactor.handle_event(ax),
+        }
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(expected),
+            "{case}"
+        );
+        if expected == 0 {
+            assert_eq!(
+                next_raise(&mut raises).focus_window.map(|(window, _)| window),
+                Some(WindowId::new(1, 1))
+            );
+            assert!(raises.try_recv().is_err());
+            assert_eq!(
+                std::iter::from_fn(|| broadcasts.try_recv().ok())
+                    .filter(|(_, event)| matches!(event, BroadcastEvent::WorkspaceChanged { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn workspace_query_exposes_scrolling_order_for_inactive_workspace() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));

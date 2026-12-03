@@ -2,7 +2,7 @@ use tracing::{debug, warn};
 
 use super::{Changes, Presentation, Reactor, RefocusState, utils};
 use crate::actor::app::{AppInfo, WindowId, WindowInfo, pid_t};
-use crate::layout_engine::LayoutEvent;
+use crate::layout_engine::{LayoutCommand, LayoutEvent};
 use crate::model::virtual_workspace::WorkspaceContext;
 use crate::model::window_store::NativeFullscreenTransition;
 use crate::model::{AppRuleEffects, AppRuleResult, WindowRuleContext};
@@ -69,6 +69,41 @@ impl Reactor {
             return;
         };
         self.reconcile_layout_event(changes, event);
+    }
+
+    pub(super) fn close_window(&mut self, changes: &mut Changes, wid: WindowId) {
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        let switch_from = if workspaces.settings.enabled
+            && workspaces.settings.switch_back_when_empty
+            && !self.refreshes_blocked()
+        {
+            self.state.windows.workspace_for_window(wid).and_then(|workspace| {
+                let space = workspaces.workspace_space(workspace)?;
+                if !self.is_space_active(space)
+                    || workspaces.active_workspace(space) != Some(workspace)
+                    || self.state.windows.workspace_window_count(workspace) != 1
+                {
+                    return None;
+                }
+                let visible: Vec<_> = self.iter_active_spaces().collect();
+                let previous =
+                    workspaces.previous_target(WorkspaceContext { space, visible: &visible })?;
+                (self.state.windows.workspace_window_count(previous.id) > 0).then_some(space)
+            })
+        } else {
+            None
+        };
+
+        self.retire_window(changes, wid);
+
+        if let Some(space) = switch_from {
+            self.dispatch_layout_command(
+                changes,
+                LayoutCommand::SwitchToLastWorkspace,
+                Some(space),
+                false,
+            );
+        }
     }
 
     pub(super) fn retire_window(&mut self, changes: &mut Changes, wid: WindowId) {
