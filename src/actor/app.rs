@@ -215,24 +215,13 @@ impl WindowId {
 
     /// Parse a WindowId from its string representation (format: "WindowId { pid: 123, idx: 456 }")
     pub fn from_debug_string(s: &str) -> Option<WindowId> {
-        if !s.starts_with("WindowId { pid: ") {
-            return None;
-        }
-
-        let s = s.strip_prefix("WindowId { pid: ")?;
-        let (pid_str, rest) = s.split_once(", idx: ")?;
-        let idx_str = rest.strip_suffix(" }")?;
-
-        let pid: pid_t = pid_str.parse().ok()?;
-        let idx: u32 = idx_str.parse().ok()?;
-
-        Some(WindowId {
-            pid,
-            idx: std::num::NonZeroU32::new(idx)?,
-        })
+        let id: rift_protocol::WindowId = s.parse().ok()?;
+        Some(Self::new(id.pid, id.idx))
     }
 
-    pub fn to_debug_string(&self) -> String { format!("{:?}", self) }
+    pub fn to_debug_string(&self) -> String {
+        rift_protocol::WindowId::from(*self).to_debug_string()
+    }
 }
 
 impl AxNotificationKind {

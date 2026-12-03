@@ -27,16 +27,7 @@ impl<'de> Deserialize<'de> for WindowId {
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where E: de::Error {
-                let value = value
-                    .strip_prefix("WindowId { pid: ")
-                    .and_then(|value| value.strip_suffix(" }"))
-                    .ok_or_else(|| E::custom("invalid WindowId debug string"))?;
-                let (pid, idx) = value
-                    .split_once(", idx: ")
-                    .ok_or_else(|| E::custom("invalid WindowId debug string"))?;
-                let pid = pid.parse().map_err(|_| E::custom("invalid WindowId pid"))?;
-                let idx = idx.parse().map_err(|_| E::custom("invalid WindowId idx"))?;
-                WindowId::new(pid, idx).ok_or_else(|| E::custom("window id index must be non-zero"))
+                value.parse().map_err(E::custom)
             }
 
             fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
@@ -70,6 +61,22 @@ impl<'de> Deserialize<'de> for WindowId {
         }
 
         deserializer.deserialize_any(WindowIdVisitor)
+    }
+}
+
+impl std::str::FromStr for WindowId {
+    type Err = &'static str;
+
+    /// Parse the legacy text form used by older clients and shell subscriptions.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (pid, idx) = value
+            .strip_prefix("WindowId { pid: ")
+            .and_then(|value| value.strip_suffix(" }"))
+            .and_then(|value| value.split_once(", idx: "))
+            .ok_or("invalid WindowId debug string")?;
+        let pid = pid.parse().map_err(|_| "invalid WindowId pid")?;
+        let idx = idx.parse().map_err(|_| "invalid WindowId idx")?;
+        Self::new(pid, idx).ok_or("window id index must be non-zero")
     }
 }
 

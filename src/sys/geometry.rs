@@ -1,6 +1,6 @@
 //! converting between different binding's geometry types
 
-use objc2_core_foundation as ic;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, SerializeAs};
 
@@ -8,13 +8,13 @@ pub trait Round {
     fn round(&self) -> Self;
 }
 
-impl Round for ic::CGRect {
+impl Round for CGRect {
     fn round(&self) -> Self {
         let min_rounded = self.min().round();
         let max_rounded = self.max().round();
-        ic::CGRect {
+        CGRect {
             origin: min_rounded,
-            size: ic::CGSize {
+            size: CGSize {
                 width: max_rounded.x - min_rounded.x,
                 height: max_rounded.y - min_rounded.y,
             },
@@ -22,18 +22,18 @@ impl Round for ic::CGRect {
     }
 }
 
-impl Round for ic::CGPoint {
+impl Round for CGPoint {
     fn round(&self) -> Self {
-        ic::CGPoint {
+        CGPoint {
             x: self.x.round(),
             y: self.y.round(),
         }
     }
 }
 
-impl Round for ic::CGSize {
+impl Round for CGSize {
     fn round(&self) -> Self {
-        ic::CGSize {
+        CGSize {
             width: self.width.round(),
             height: self.height.round(),
         }
@@ -44,19 +44,19 @@ pub trait IsWithin {
     fn is_within(&self, how_much: f64, other: Self) -> bool;
 }
 
-impl IsWithin for ic::CGRect {
+impl IsWithin for CGRect {
     fn is_within(&self, how_much: f64, other: Self) -> bool {
         self.origin.is_within(how_much, other.origin) && self.size.is_within(how_much, other.size)
     }
 }
 
-impl IsWithin for ic::CGPoint {
+impl IsWithin for CGPoint {
     fn is_within(&self, how_much: f64, other: Self) -> bool {
         self.x.is_within(how_much, other.x) && self.y.is_within(how_much, other.y)
     }
 }
 
-impl IsWithin for ic::CGSize {
+impl IsWithin for CGSize {
     fn is_within(&self, how_much: f64, other: Self) -> bool {
         self.width.is_within(how_much, other.width) && self.height.is_within(how_much, other.height)
     }
@@ -70,30 +70,30 @@ pub trait SameAs: IsWithin + Sized {
     fn same_as(&self, other: Self) -> bool { self.is_within(0.1, other) }
 }
 
-impl SameAs for ic::CGRect {}
-impl SameAs for ic::CGPoint {}
-impl SameAs for ic::CGSize {}
+impl SameAs for CGRect {}
+impl SameAs for CGPoint {}
+impl SameAs for CGSize {}
 
 pub trait CGRectExt {
     fn intersection(&self, other: &Self) -> Self;
-    fn contains(&self, point: ic::CGPoint) -> bool;
+    fn contains(&self, point: CGPoint) -> bool;
     fn contains_rect(&self, other: Self) -> bool;
     fn area(&self) -> f64;
 }
 
-impl CGRectExt for ic::CGRect {
+impl CGRectExt for CGRect {
     fn intersection(&self, other: &Self) -> Self {
         let min_x = f64::max(self.min().x, other.min().x);
         let max_x = f64::min(self.max().x, other.max().x);
         let min_y = f64::max(self.min().y, other.min().y);
         let max_y = f64::min(self.max().y, other.max().y);
-        ic::CGRect {
-            origin: ic::CGPoint::new(min_x, min_y),
-            size: ic::CGSize::new(f64::max(max_x - min_x, 0.), f64::max(max_y - min_y, 0.)),
+        CGRect {
+            origin: CGPoint::new(min_x, min_y),
+            size: CGSize::new(f64::max(max_x - min_x, 0.), f64::max(max_y - min_y, 0.)),
         }
     }
 
-    fn contains(&self, point: ic::CGPoint) -> bool {
+    fn contains(&self, point: CGPoint) -> bool {
         (self.min().x..=self.max().x).contains(&point.x)
             && (self.min().y..=self.max().y).contains(&point.y)
     }
@@ -109,37 +109,37 @@ impl CGRectExt for ic::CGRect {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "ic::CGRect")]
+#[serde(remote = "CGRect")]
 pub struct CGRectDef {
     #[serde(with = "CGPointDef")]
-    pub origin: ic::CGPoint,
+    pub origin: CGPoint,
     #[serde(with = "CGSizeDef")]
-    pub size: ic::CGSize,
+    pub size: CGSize,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "ic::CGPoint")]
+#[serde(remote = "CGPoint")]
 pub struct CGPointDef {
     pub x: f64,
     pub y: f64,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "ic::CGSize")]
+#[serde(remote = "CGSize")]
 pub struct CGSizeDef {
     pub width: f64,
     pub height: f64,
 }
 
-impl SerializeAs<ic::CGRect> for CGRectDef {
-    fn serialize_as<S>(value: &ic::CGRect, serializer: S) -> Result<S::Ok, S::Error>
+impl SerializeAs<CGRect> for CGRectDef {
+    fn serialize_as<S>(value: &CGRect, serializer: S) -> Result<S::Ok, S::Error>
     where S: serde::Serializer {
         CGRectDef::serialize(value, serializer)
     }
 }
 
-impl<'de> DeserializeAs<'de, ic::CGRect> for CGRectDef {
-    fn deserialize_as<D>(deserializer: D) -> Result<ic::CGRect, D::Error>
+impl<'de> DeserializeAs<'de, CGRect> for CGRectDef {
+    fn deserialize_as<D>(deserializer: D) -> Result<CGRect, D::Error>
     where D: Deserializer<'de> {
         CGRectDef::deserialize(deserializer)
     }
@@ -148,11 +148,11 @@ impl<'de> DeserializeAs<'de, ic::CGRect> for CGRectDef {
 /// Project an intended floating frame into a display, keeping the title bar
 /// reachable even when application minimum dimensions exceed the viewport.
 pub(crate) fn frame_on_display(
-    mut frame: ic::CGRect,
-    source: Option<ic::CGRect>,
-    target: ic::CGRect,
-    minimum: ic::CGSize,
-) -> ic::CGRect {
+    mut frame: CGRect,
+    source: Option<CGRect>,
+    target: CGRect,
+    minimum: CGSize,
+) -> CGRect {
     frame.size.width = frame.size.width.min(target.size.width).max(minimum.width);
     frame.size.height = frame.size.height.min(target.size.height).max(minimum.height);
     if let Some(source) = source.filter(|s| s.size.width > 0. && s.size.height > 0.) {

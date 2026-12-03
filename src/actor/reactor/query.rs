@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::sync::mpsc::{RecvError, SyncSender, sync_channel};
 
 use objc2_core_foundation::CGRect;
 use rift_protocol::{
-    ApplicationData, ContainerTreeNode, LayoutStateData, Point, Rect, Size, WindowLayoutPosition,
-    WorkspaceLayoutData,
+    ApplicationData, ContainerTreeNode, LayoutStateData, Point, Rect, Size, WindowData,
+    WindowLayoutPosition, WorkspaceLayoutData,
 };
+use serde::Serialize;
 
 use crate::actor::app::WindowId;
 use crate::actor::menu_bar;
@@ -172,7 +174,10 @@ impl ReactorQueryHandle {
     }
 
     pub fn query_metrics(&self) -> serde_json::Value {
-        self.send_query(QueryRequest::Metrics).unwrap_or_else(|_| serde_json::json!({}))
+        self.send_query(QueryRequest::Metrics).unwrap_or_else(|error| {
+            tracing::debug!(%error, "Metrics query disconnected");
+            serde_json::json!({})
+        })
     }
 }
 
@@ -279,9 +284,6 @@ impl Reactor {
             .or_else(|| self.active_display_space())
             .or_else(|| self.raw_command_space())
     }
-
-    #[cfg(test)]
-    pub(crate) fn test_default_query_space(&self) -> Option<SpaceId> { self.default_query_space() }
 
     pub fn query_space_for_display(&self, display_uuid: &str) -> Option<SpaceId> {
         self.space_state
@@ -455,7 +457,7 @@ impl Reactor {
             .collect()
     }
 
-    fn resolve_menu_bar_space_with_preferred(
+    pub(super) fn resolve_menu_bar_space_with_preferred(
         &self,
         preferred_space: Option<SpaceId>,
     ) -> Option<SpaceId> {
@@ -464,14 +466,6 @@ impl Reactor {
                 self.space_state.screens.iter().any(|screen| screen.space == Some(*space))
             })
             .or_else(|| self.default_query_space())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_resolve_menu_bar_space_with_preferred(
-        &self,
-        preferred_space: Option<SpaceId>,
-    ) -> Option<SpaceId> {
-        self.resolve_menu_bar_space_with_preferred(preferred_space)
     }
 
     pub fn query_workspaces(
@@ -881,217 +875,210 @@ impl Reactor {
         })
     }
 
-    pub fn query_metrics(&self) -> serde_json::Value {
+    pub fn query_metrics(&self) -> serde_json::Value { serde_json::json!(self.metrics()) }
+
+    pub(crate) fn metrics(&self) -> impl Serialize {
+        #[derive(Serialize)]
+        struct Metrics {
+            applications: usize,
+            screens: usize,
+            windows_managed: usize,
+            workspace_stats: BTreeMap<String, usize>,
+            workspaces: usize,
+        }
+
         let workspaces = self.layout_manager.layout_engine.workspaces();
-        let workspace_stats: crate::common::collections::HashMap<String, usize> = workspaces
+        Metrics {
+            applications: self.apps.len(),
+            screens: self.space_state.screens.len(),
+            windows_managed: self.windows.tracked_window_count(),
+            workspace_stats: self.workspace_window_counts(),
+            workspaces: workspaces.workspaces.len(),
+        }
+    }
+
+    fn workspace_window_counts(&self) -> BTreeMap<String, usize> {
+        self.layout_manager
+            .layout_engine
+            .workspaces()
             .window_counts(&self.windows)
             .map(|(id, count)| (format!("{id:?}"), count))
-            .collect();
-        serde_json::json!({
-               "windows_managed": self.windows.tracked_window_count(),
-            "workspaces": workspaces.workspaces.len(),
-            "applications": self.apps.len(),
-            "screens": self.space_state.screens.len(),
-            "workspace_stats": workspace_stats,
-        })
+            .collect()
+    }
+
+    fn diagnostic_window(&self, id: WindowId) -> DiagnosticWindow {
+        match self.create_window_data(id) {
+            Some(window) => DiagnosticWindow::Known(window.into()),
+            None => DiagnosticWindow::Missing { id: id.to_debug_string() },
+        }
     }
 
     pub(crate) fn serialize_state(&mut self) -> Result<String, serde_json::Error> {
-        let layout_engine_ron =
-            self.layout_manager.layout_engine.serialize_to_string(&self.windows);
-        let workspaces = self.layout_manager.layout_engine.workspaces();
-        let totals = (
-            workspaces.workspaces.len(),
-            self.windows.workspace_assignment_count(),
-            workspaces.active_workspace_per_space.len(),
-        );
-        let workspace_window_counts: serde_json::Map<_, _> = workspaces
-            .window_counts(&self.windows)
-            .map(|(id, count)| (format!("{id:?}"), serde_json::json!(count)))
-            .collect();
+        let layout_engine = &self.layout_manager.layout_engine;
+        let layout_engine_ron = layout_engine.serialize_to_string(&self.windows);
+        let workspaces = WorkspaceSummary {
+            active_spaces: layout_engine.workspaces().active_workspace_per_space.len(),
+            total_windows: self.windows.workspace_assignment_count(),
+            total_workspaces: layout_engine.workspaces().workspaces.len(),
+            workspace_window_counts: self.workspace_window_counts(),
+        };
 
-        let mut spaces_intermediate: Vec<(
-            u64,
-            Vec<(
-                crate::model::VirtualWorkspaceId,
-                String,
-                bool,
-                Vec<crate::actor::app::WindowId>,
-                Option<crate::actor::app::WindowId>,
-                Vec<(crate::actor::app::WindowId, objc2_core_foundation::CGRect)>,
-            )>,
-        )> = Vec::new();
-
+        let mut included_windows = HashSet::default();
+        let mut spaces = Vec::new();
         for screen in &self.space_state.screens {
-            if let Some(space) = screen.space.filter(|space| self.is_space_active(*space)) {
-                let workspaces =
-                    self.layout_manager.layout_engine.workspaces_mut().list_workspaces(space);
-                let active_ws =
-                    self.layout_manager.layout_engine.workspaces().active_workspace(space);
-
-                let mut ws_entries = Vec::new();
-                for (workspace_id, workspace_name) in workspaces {
-                    let window_ids: Vec<crate::actor::app::WindowId> =
-                        self.windows.workspace_windows(workspace_id);
-
-                    let last_focused = self
-                        .layout_manager
-                        .layout_engine
-                        .workspaces()
-                        .last_focused_window(space, workspace_id);
-
-                    let floating_positions = self
-                        .layout_manager
-                        .layout_engine
-                        .workspace_floating_positions(workspace_id);
-
-                    ws_entries.push((
-                        workspace_id,
-                        workspace_name,
-                        active_ws == Some(workspace_id),
-                        window_ids,
-                        last_focused,
-                        floating_positions,
-                    ));
-                }
-
-                spaces_intermediate.push((space.get(), ws_entries));
-            }
-        }
-
-        let mut mapping_intermediate: Vec<(
-            u64,
-            crate::actor::app::WindowId,
-            crate::model::VirtualWorkspaceId,
-        )> = Vec::new();
-        for (window_id, assignment) in self.windows.iter_workspace_assignments() {
-            mapping_intermediate.push((
-                self.layout_manager.layout_engine.workspaces()[assignment].space.get(),
-                window_id,
-                assignment,
-            ));
-        }
-
-        let mut included_windows: HashSet<crate::actor::app::WindowId> = HashSet::default();
-
-        let mut spaces_json = Vec::new();
-        for (space_num, ws_entries) in spaces_intermediate {
-            let mut ws_json = Vec::new();
-            for (
-                workspace_id,
-                workspace_name,
-                is_active,
-                window_ids,
-                last_focused,
-                floating_positions,
-            ) in ws_entries
-            {
-                let mut windows_json = Vec::new();
-                for wid in window_ids {
-                    if let Some(window_data) = self.create_window_data(wid) {
-                        let v = serde_json::to_value(&window_data)
-                            .unwrap_or_else(|_| serde_json::json!({ "id": wid.to_debug_string() }));
-                        windows_json.push(v);
-                    } else {
-                        windows_json.push(serde_json::json!({ "id": wid.to_debug_string() }));
-                    }
-
-                    let _ = included_windows.insert(wid);
-                }
-
-                let last_focused_json = last_focused.map(|w| w.to_debug_string());
-
-                let floating_json: Vec<serde_json::Value> = floating_positions
-                    .into_iter()
-                    .map(|(wid, rect)| {
-                        serde_json::json!({
-                            "window": wid.to_debug_string(),
-                            "rect": {
-                                "x": rect.origin.x,
-                                "y": rect.origin.y,
-                                "w": rect.size.width,
-                                "h": rect.size.height
-                            }
-                        })
-                    })
-                    .collect();
-
-                let id_str = workspace_id.to_string();
-                let digits: String = id_str.chars().filter(|c| c.is_ascii_digit()).collect();
-                let id_num = digits.parse::<u64>().unwrap_or(0);
-
-                ws_json.push(serde_json::json!({
-                    "id": id_str,
-                    "id_num": id_num,
-                    "name": workspace_name,
-                    "is_active": is_active,
-                    "windows": windows_json,
-                    "last_focused": last_focused_json,
-                    "floating_positions": floating_json,
-                }));
-            }
-
-            spaces_json.push(serde_json::json!({
-                "space": space_num,
-                "workspaces": ws_json,
-            }));
-        }
-
-        let mut mapping = Vec::new();
-        for (space_num, window_id, workspace_id) in mapping_intermediate {
-            let window_json = if let Some(window_data) = self.create_window_data(window_id) {
-                serde_json::to_value(&window_data)
-                    .unwrap_or_else(|_| serde_json::json!({ "id": window_id.to_debug_string() }))
-            } else {
-                serde_json::json!({ "id": window_id.to_debug_string() })
+            let Some(space) = screen.space.filter(|space| self.is_space_active(*space)) else {
+                continue;
             };
-
-            let _ = included_windows.insert(window_id);
-
-            mapping.push(serde_json::json!({
-                "space": space_num,
-                "window": window_json,
-                "workspace": workspace_id.to_string()
-            }));
+            let catalog = self.layout_manager.layout_engine.workspaces_mut().list_workspaces(space);
+            let layout_engine = &self.layout_manager.layout_engine;
+            let active = layout_engine.workspaces().active_workspace(space);
+            spaces.push(DiagnosticSpace {
+                space: space.get(),
+                workspaces: catalog
+                    .into_iter()
+                    .map(|(id, name)| DiagnosticWorkspace {
+                        id: id.to_string(),
+                        id_num: id.legacy_number().unwrap_or_default(),
+                        name,
+                        is_active: active == Some(id),
+                        windows: self
+                            .windows
+                            .workspace_windows(id)
+                            .into_iter()
+                            .map(|window| {
+                                included_windows.insert(window);
+                                self.diagnostic_window(window)
+                            })
+                            .collect(),
+                        last_focused: layout_engine
+                            .workspaces()
+                            .last_focused_window(space, id)
+                            .map(|window| window.to_debug_string()),
+                        floating_positions: layout_engine
+                            .workspace_floating_positions(id)
+                            .into_iter()
+                            .map(|(window, rect)| FloatingPosition {
+                                window: window.to_debug_string(),
+                                rect: FloatingRect {
+                                    x: rect.origin.x,
+                                    y: rect.origin.y,
+                                    w: rect.size.width,
+                                    h: rect.size.height,
+                                },
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            });
         }
 
-        let known_managed_windows: Vec<serde_json::Value> = self
+        let workspaces_by_id = self.layout_manager.layout_engine.workspaces();
+        let window_to_workspace = self
             .windows
-            .iter_windows()
-            .map(|(wid, _)| wid)
-            .filter(|w| !included_windows.contains(w))
-            .map(|w| {
-                if let Some(window_data) = self.create_window_data(w) {
-                    serde_json::to_value(&window_data)
-                        .unwrap_or_else(|_| serde_json::json!({ "id": w.to_debug_string() }))
-                } else {
-                    serde_json::json!({ "id": w.to_debug_string() })
+            .iter_workspace_assignments()
+            .map(|(window, workspace)| {
+                included_windows.insert(window);
+                WindowAssignment {
+                    space: workspaces_by_id[workspace].space.get(),
+                    window: self.diagnostic_window(window),
+                    workspace: workspace.to_string(),
                 }
             })
             .collect();
 
-        let reactor_summary = serde_json::json!({
-            "apps": self.apps.len(),
-            "managed_windows": self.windows.tracked_window_count(),
-            "window_server_info": self.windows.window_server_info_count(),
-            "visible_window_server_ids": self.windows.visible_window_server_count(),
-            "screens": self.space_state.screens.len(),
-            "known_managed_windows": known_managed_windows,
-        });
+        let reactor = ReactorSummary {
+            apps: self.apps.len(),
+            managed_windows: self.windows.tracked_window_count(),
+            window_server_info: self.windows.window_server_info_count(),
+            visible_window_server_ids: self.windows.visible_window_server_count(),
+            screens: self.space_state.screens.len(),
+            known_managed_windows: self
+                .windows
+                .iter_windows()
+                .map(|(window, _)| window)
+                .filter(|window| !included_windows.contains(window))
+                .map(|window| self.diagnostic_window(window))
+                .collect(),
+        };
 
-        let out = serde_json::json!({
-            "layout_engine_ron": layout_engine_ron,
-            "workspaces": {
-                "total_workspaces": totals.0,
-                "total_windows": totals.1,
-                "active_spaces": totals.2,
-                "workspace_window_counts": workspace_window_counts,
-            },
-            "spaces": spaces_json,
-            "window_to_workspace": mapping,
-            "reactor": reactor_summary,
-        });
-
-        serde_json::to_string_pretty(&out)
+        serde_json::to_string_pretty(&DiagnosticState {
+            layout_engine_ron,
+            workspaces,
+            spaces,
+            window_to_workspace,
+            reactor,
+        })
     }
+}
+
+#[derive(Serialize)]
+struct DiagnosticState {
+    layout_engine_ron: String,
+    reactor: ReactorSummary,
+    spaces: Vec<DiagnosticSpace>,
+    window_to_workspace: Vec<WindowAssignment>,
+    workspaces: WorkspaceSummary,
+}
+
+#[derive(Serialize)]
+struct WorkspaceSummary {
+    active_spaces: usize,
+    total_windows: usize,
+    total_workspaces: usize,
+    workspace_window_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Serialize)]
+struct ReactorSummary {
+    apps: usize,
+    known_managed_windows: Vec<DiagnosticWindow>,
+    managed_windows: usize,
+    screens: usize,
+    visible_window_server_ids: usize,
+    window_server_info: usize,
+}
+
+#[derive(Serialize)]
+struct DiagnosticSpace {
+    space: u64,
+    workspaces: Vec<DiagnosticWorkspace>,
+}
+
+#[derive(Serialize)]
+struct DiagnosticWorkspace {
+    floating_positions: Vec<FloatingPosition>,
+    id: String,
+    id_num: u64,
+    is_active: bool,
+    last_focused: Option<String>,
+    name: String,
+    windows: Vec<DiagnosticWindow>,
+}
+
+#[derive(Serialize)]
+struct FloatingPosition {
+    rect: FloatingRect,
+    window: String,
+}
+
+#[derive(Serialize)]
+struct FloatingRect {
+    h: f64,
+    w: f64,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Serialize)]
+struct WindowAssignment {
+    space: u64,
+    window: DiagnosticWindow,
+    workspace: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DiagnosticWindow {
+    Known(WindowData),
+    Missing { id: String },
 }

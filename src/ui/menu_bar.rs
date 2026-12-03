@@ -271,7 +271,7 @@ impl MenuIcon {
 
     pub fn update_menu_state(&self, active_space_is_activated: bool, workspaces: &[Workspace]) {
         let active = workspaces.iter().find(|workspace| workspace.is_active);
-        let active_layout = active.and_then(|workspace| parse_layout_mode(&workspace.layout_mode));
+        let active_layout = active.and_then(|workspace| workspace.layout_mode.parse().ok());
         let active_id = active.map(|workspace| workspace.id.as_str());
 
         for (mode, item) in &self.layout_items {
@@ -671,18 +671,6 @@ fn workspace_cell_rect(x: f64, width: f64, height: f64) -> CGRect {
 
 fn as_any_object<T: Message>(obj: &T) -> &AnyObject {
     unsafe { &*(obj as *const T as *const AnyObject) }
-}
-
-fn parse_layout_mode(layout_mode: &str) -> Option<LayoutMode> {
-    match layout_mode {
-        "traditional" => Some(LayoutMode::Traditional),
-        "bsp" => Some(LayoutMode::Bsp),
-        "floating" => Some(LayoutMode::Floating),
-        "stack" => Some(LayoutMode::Stack),
-        "master_stack" => Some(LayoutMode::MasterStack),
-        "scrolling" => Some(LayoutMode::Scrolling),
-        _ => None,
-    }
 }
 
 fn layout_title(mode: &LayoutMode) -> &'static str {

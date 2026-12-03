@@ -1,6 +1,6 @@
 use objc2_core_foundation::CGSize;
 use serde::{Deserialize, Serialize};
-use slotmap::{SlotMap, new_key_type};
+use slotmap::{Key, SlotMap, new_key_type};
 use tracing::{error, warn};
 
 use crate::actor::app::WindowId;
@@ -169,14 +169,34 @@ pub(crate) enum WorkspaceTransferReason {
     Restoration,
 }
 
+impl VirtualWorkspaceId {
+    pub(crate) fn protocol_id(self) -> rift_protocol::WorkspaceId {
+        // Slotmap packs the version in the upper half and the index in the lower half.
+        let value = self.data().as_ffi();
+        rift_protocol::WorkspaceId {
+            idx: value as u32,
+            version: (value >> 32) as u32,
+        }
+    }
+
+    /// The historical decimal projection joins index and version without a separator.
+    /// It can collide across keys and overflow, so it is only for display and diagnostics.
+    pub(crate) fn legacy_number(self) -> Option<u64> {
+        if self.is_null() {
+            return None;
+        }
+        let rift_protocol::WorkspaceId { idx, version } = self.protocol_id();
+        u64::from(idx)
+            .checked_mul(10_u64.pow(version.ilog10() + 1))?
+            .checked_add(u64::from(version))
+    }
+}
+
 impl std::fmt::Display for VirtualWorkspaceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let dbg = format!("{:?}", self);
-        let digits: String = dbg.chars().filter(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u64>() {
-            write!(f, "{:08}", n)
-        } else {
-            write!(f, "{}", dbg)
+        match self.legacy_number() {
+            Some(number) => write!(f, "{number:08}"),
+            None => std::fmt::Debug::fmt(self, f),
         }
     }
 }
@@ -1621,7 +1641,7 @@ impl WorkspaceStore {
             self.workspace_for_window(window_store, space, window_id)
         };
 
-        let rule_override = rule_decision.as_ref().and_then(AppRuleDecision::management_override);
+        let rule_override = rule_decision.as_ref().and_then(|decision| decision.manage);
         let admitted = window_store
             .window(window_id)
             .map(|window| window.is_admitted_with_override(rule_override))
@@ -1755,6 +1775,28 @@ mod tests {
     use crate::actor::app::WindowId;
     use crate::model::{HiddenWindowPlacement, HideCorner};
     use crate::sys::screen::SpaceId;
+
+    #[test]
+    fn workspace_id_keeps_legacy_text_when_a_slot_is_reused() {
+        let mut slots = SlotMap::<VirtualWorkspaceId, ()>::with_key();
+        let first = slots.insert(());
+        slots.remove(first).unwrap();
+        let reused = slots.insert(());
+        assert_eq!(first.to_string(), "00000011");
+        assert_eq!(reused.to_string(), "00000013");
+        assert_eq!(reused.protocol_id(), rift_protocol::WorkspaceId {
+            idx: 1,
+            version: 3
+        });
+
+        let overflow: VirtualWorkspaceId =
+            serde_json::from_str(r#"{"idx":4294967294,"version":4294967295}"#).unwrap();
+        assert_eq!(overflow.to_string(), "VirtualWorkspaceId(4294967294v4294967295)");
+        assert_eq!(
+            VirtualWorkspaceId::null().to_string(),
+            "VirtualWorkspaceId(null)"
+        );
+    }
 
     fn expect_managed(result: Result<AppRuleResult, WorkspaceError>) -> AppRuleEffects {
         match result {

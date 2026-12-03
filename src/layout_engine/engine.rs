@@ -3500,8 +3500,7 @@ impl LayoutEngine {
         };
         if window_store.is_claimed(window_id) {
             if let Some(window) = window_store.window_mut(window_id) {
-                window.manage_override =
-                    decision.as_ref().and_then(|rule| rule.management_override());
+                window.manage_override = decision.as_ref().and_then(|rule| rule.manage);
             }
             return Ok(None);
         }

@@ -347,25 +347,21 @@ fn resize_command_config_supports_legacy_and_oriented_forms() {
 }
 
 #[test]
-fn menu_bar_binding_mode_label_defaults_on_and_can_be_disabled() {
-    let settings: MenuBarSettings = toml::from_str("").unwrap();
+fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
+    let (mut document, config) = ConfigDocument::load("[settings]\n[keys]\n").unwrap();
+    let settings = config.settings.ui.menu_bar;
     assert!(settings.show_binding_mode);
-    assert!(MenuBarSettings::default().show_binding_mode);
-    let settings: MenuBarSettings = toml::from_str("show_binding_mode = false").unwrap();
-    assert!(!settings.show_binding_mode);
-    let roundtrip: MenuBarSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
-    assert!(!roundtrip.show_binding_mode);
-}
-
-#[test]
-fn menu_bar_fullscreen_indicator_defaults_off_and_can_be_enabled() {
-    let settings: MenuBarSettings = toml::from_str("").unwrap();
     assert!(!settings.show_fullscreen_indicator);
-    assert!(!MenuBarSettings::default().show_fullscreen_indicator);
-    let settings: MenuBarSettings = toml::from_str("show_fullscreen_indicator = true").unwrap();
-    assert!(settings.show_fullscreen_indicator);
-    let roundtrip: MenuBarSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
-    assert!(roundtrip.show_fullscreen_indicator);
+
+    document
+        .update(|source| {
+            source.settings.ui.menu_bar.show_binding_mode = false;
+            source.settings.ui.menu_bar.show_fullscreen_indicator = true;
+        })
+        .unwrap();
+    let (_, config) = ConfigDocument::load(&document.to_string()).unwrap();
+    assert!(!config.settings.ui.menu_bar.show_binding_mode);
+    assert!(config.settings.ui.menu_bar.show_fullscreen_indicator);
 }
 
 #[test]
@@ -691,6 +687,9 @@ fn scalar_edit_preserves_all_other_source_bytes_and_rolls_back_invalid_edits() {
     let saved = document.to_string();
     assert!(document.update(|source| source.settings.animation_duration = -1.0).is_err());
     assert_eq!(document.to_string(), saved);
+    let invalid = saved.replace("animation_duration = 0.2", "animation_duration = -1.0");
+    let error = ConfigDocument::load(&invalid).err().expect("invalid timing must fail on load");
+    assert!(error.to_string().contains("animation_duration"));
 }
 
 #[test]

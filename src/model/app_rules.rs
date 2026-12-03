@@ -31,10 +31,6 @@ pub struct AppRuleDecision {
     pub focus: bool,
 }
 
-impl AppRuleDecision {
-    pub(crate) fn management_override(&self) -> Option<bool> { self.manage }
-}
-
 /// Complete result of applying a managed app rule to workspace policy.
 ///
 /// The layout engine consumes this as one unit so rule effects do not get

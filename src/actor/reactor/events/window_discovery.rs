@@ -6,14 +6,13 @@ use crate::actor::reactor::LayoutEvent;
 use crate::common::collections::{HashMap, HashSet};
 use crate::sys::screen::SpaceId;
 
-pub(crate) struct EmitLayoutPayload<'a> {
+pub(crate) struct WindowDiscovery<'a> {
     pub(crate) pid: pid_t,
     pub(crate) known_visible: &'a [WindowId],
     pub(crate) resumed: &'a HashSet<WindowId>,
     pub(crate) app_info: &'a Option<AppInfo>,
     // Authoritative ownership and location allowing geometry fallback, respectively.
     pub(crate) window_spaces: HashMap<WindowId, (Option<SpaceId>, Option<SpaceId>)>,
-    pub(crate) active_spaces: Vec<SpaceId>,
     pub(crate) focused_window: Option<(SpaceId, WindowId)>,
 }
 
@@ -21,21 +20,27 @@ impl Reactor {
     pub(in crate::actor::reactor) fn reconcile_discovered_windows(
         &mut self,
         changes: &mut Changes,
-        payload: EmitLayoutPayload<'_>,
+        discovery: WindowDiscovery<'_>,
     ) {
-        let EmitLayoutPayload {
+        let WindowDiscovery {
             pid,
             known_visible,
             resumed,
             app_info,
             window_spaces,
-            active_spaces,
             focused_window,
-        } = payload;
+        } = discovery;
         if self.windows.window_ids_for_pid(pid).next().is_none() {
             return;
         }
 
+        let active_spaces: Vec<_> = self
+            .space_state
+            .screens
+            .iter()
+            .filter_map(|screen| screen.space)
+            .filter(|space| self.is_space_active(*space))
+            .collect();
         let native_visible = |wid| {
             self.windows
                 .record(wid)

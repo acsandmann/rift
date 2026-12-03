@@ -64,6 +64,8 @@ auto_focus_blacklist = []
 #   RIFT_WINDOW_TITLE          # new title (window_title_changed only)
 #   RIFT_EVENT_JSON            # full JSON payload of the event
 #
+# Quotes group arguments, and paired empty quotes pass an empty argument.
+# An open quote at the end groups the rest of the line.
 # Example (sketchybar integration):
 # run_on_start = [
 #   "rift-cli subscribe cli --event workspace_changed --command sh --args -c --args 'sketchybar --trigger rift_workspace_changed RIFT_WORKSPACE_NAME=\"$RIFT_WORKSPACE_NAME\" RIFT_WORKSPACE_ID=\"$RIFT_WORKSPACE_ID\"'",

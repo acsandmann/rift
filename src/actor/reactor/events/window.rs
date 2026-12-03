@@ -4,18 +4,13 @@ use super::super::*;
 use crate::sys::event::MouseState;
 
 #[derive(Debug)]
-pub struct WindowFrameChangedPayload {
+pub(in crate::actor::reactor) struct FrameChange {
     pub window: WindowId,
     pub new_frame: CGRect,
     pub old_space: Option<SpaceId>,
     pub new_space: Option<SpaceId>,
-    pub old_space_active: bool,
-    pub new_space_active: bool,
     pub active_resize_space: Option<SpaceId>,
-    pub pending_target_space: Option<SpaceId>,
     pub assigned_space: Option<SpaceId>,
-    pub keep_assigned_for_scrolling: bool,
-    pub screens: Vec<(SpaceId, CGRect, Option<String>)>,
 }
 
 pub fn frame_change_needs_layout(
@@ -82,28 +77,24 @@ impl Reactor {
     pub(in crate::actor::reactor) fn handle_window_frame_changed(
         &mut self,
         changes: &mut Changes,
-        payload: WindowFrameChangedPayload,
+        change: FrameChange,
     ) {
-        let WindowFrameChangedPayload {
+        let FrameChange {
             window: wid,
             new_frame,
             old_space,
             new_space,
-            old_space_active,
-            new_space_active,
             active_resize_space,
-            pending_target_space,
             assigned_space,
-            keep_assigned_for_scrolling,
-            screens,
-        } = payload;
+        } = change;
         let Some(window) = self.windows.window(wid) else {
             return;
         };
         let server_id = window.info.sys_id;
         let old_frame = window.frame_monotonic;
 
-        if !old_space_active && !new_space_active {
+        let active_space = new_space.filter(|space| self.is_space_active(*space));
+        if active_space.is_none() && !old_space.is_some_and(|space| self.is_space_active(space)) {
             return;
         }
         if old_frame.same_as(new_frame) {
@@ -152,6 +143,14 @@ impl Reactor {
         if self.drag_manager.actor.update_native(wid, new_frame) {
             self.drag_manager.sync_preview();
             if !old_frame.size.same_as(new_frame.size) && active_resize_space.is_some() {
+                let screens = self
+                    .space_state
+                    .screens
+                    .iter()
+                    .filter_map(|screen| {
+                        Some((screen.space?, screen.frame, screen.display_uuid_owned()))
+                    })
+                    .collect::<Vec<_>>();
                 self.reconcile_layout_event(changes, LayoutEvent::WindowResized {
                     wid,
                     old_frame,
@@ -164,12 +163,7 @@ impl Reactor {
                 changes.arrange(Some(space), Presentation::Animated);
             }
 
-            if old_space == new_space
-                || keep_assigned_for_scrolling
-                || (pending_target_space.is_some()
-                    && assigned_space == pending_target_space
-                    && new_space != pending_target_space)
-            {
+            if old_space == new_space {
                 return;
             }
             if let Some(server) = server_id {
@@ -179,7 +173,7 @@ impl Reactor {
                     self.windows.set_window_server_space(server, None);
                 }
             }
-            if let Some(space) = new_space.filter(|_| new_space_active) {
+            if let Some(space) = active_space {
                 self.reassign_window_to_authoritative_space(changes, wid, space, false);
             }
         }

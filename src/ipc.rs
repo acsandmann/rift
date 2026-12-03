@@ -156,7 +156,7 @@ impl IpcRequestHandler {
         data: serde_json::Value,
     ) -> Vec<u8> {
         let Ok(mut reactor) = self.reactor.try_borrow_mut() else {
-            return encode_error(serde_json::json!({ "message": "Reactor is busy" }));
+            return encode_error("Reactor is busy");
         };
         let owner = ClaimOwner(port);
         let result = change(&mut reactor, owner);
@@ -165,7 +165,7 @@ impl IpcRequestHandler {
         }
         match result {
             Ok(()) => encode_success(data),
-            Err(message) => encode_error(serde_json::json!({ "message": message })),
+            Err(message) => encode_error(message),
         }
     }
 
@@ -225,9 +225,7 @@ impl IpcRequestHandler {
                 if self.server_state.subscribe_client(client_port, event.to_string()) {
                     encode_success(serde_json::json!({ "subscribed": event.to_string() }))
                 } else {
-                    encode_error(serde_json::json!({
-                        "message": "Failed to monitor subscription port"
-                    }))
+                    encode_error("Failed to monitor subscription port")
                 }
             }
             RiftRequest::Unsubscribe { event } => {
@@ -268,7 +266,7 @@ impl IpcRequestHandler {
             ),
             request => match self.reactor.try_borrow_mut() {
                 Ok(mut reactor) => encode_reactor_response(&mut reactor, request),
-                Err(_) => encode_error(serde_json::json!({ "message": "Reactor is busy" })),
+                Err(_) => encode_error("Reactor is busy"),
             },
         };
         send_encoded_response(header, &response);
@@ -349,16 +347,14 @@ fn encode_reactor_response(reactor: &mut reactor::Reactor, request: RiftRequest)
         RiftRequest::GetWindowInfo { window_id } => {
             match window_id_from(window_id).ok().and_then(|id| reactor.query_window_info(id)) {
                 Some(window) => encode_success(rift_protocol::WindowData::from(window)),
-                None => encode_error(serde_json::json!({ "message": "Window not found" })),
+                None => encode_error("Window not found"),
             }
         }
 
         RiftRequest::GetLayoutState { space_id, workspace_id } => {
             match reactor.query_layout_state(space_id, workspace_id) {
                 Some(layout_state) => encode_success(layout_state),
-                None => {
-                    encode_error(serde_json::json!({ "message": "Space or workspace not found" }))
-                }
+                None => encode_error("Space or workspace not found"),
             }
         }
 
@@ -369,7 +365,7 @@ fn encode_reactor_response(reactor: &mut reactor::Reactor, request: RiftRequest)
             };
             match reactor.query_layout_state(Some(space.get()), workspace_id) {
                 Some(layout_state) => encode_success(layout_state),
-                None => encode_error(serde_json::json!({ "message": "Workspace not found" })),
+                None => encode_error("Workspace not found"),
             }
         }
 
@@ -399,7 +395,7 @@ fn encode_reactor_response(reactor: &mut reactor::Reactor, request: RiftRequest)
             unreachable!("recording leases bypass the reactor")
         }
 
-        RiftRequest::GetMetrics => encode_success(reactor.query_metrics()),
+        RiftRequest::GetMetrics => encode_success(reactor.metrics()),
 
         RiftRequest::GetConfig
         | RiftRequest::GetSettingsSource
@@ -422,7 +418,7 @@ fn encode_reactor_response(reactor: &mut reactor::Reactor, request: RiftRequest)
                 handle_reactor_command(reactor, crate::model::reactor::Command::Reactor(command))
             }
         },
-        _ => encode_error(serde_json::json!({ "message": "Unsupported request" })),
+        _ => encode_error("Unsupported request"),
     }
 }
 
@@ -438,11 +434,9 @@ fn query_space_for_display(
     reactor: &reactor::Reactor,
     display_uuid: &str,
 ) -> Result<crate::sys::screen::SpaceId, Vec<u8>> {
-    reactor.query_space_for_display(display_uuid).ok_or_else(|| {
-        encode_error(serde_json::json!({
-            "message": format!("Display not found: {display_uuid}")
-        }))
-    })
+    reactor
+        .query_space_for_display(display_uuid)
+        .ok_or_else(|| encode_error(&format!("Display not found: {display_uuid}")))
 }
 
 fn handle_reactor_command(
@@ -462,7 +456,7 @@ impl ConfigRequestHandler {
     fn snapshot(result: Result<Result<config_actor::SourceSnapshot, String>, String>) -> Vec<u8> {
         match result.and_then(|snapshot| snapshot) {
             Ok(snapshot) => encode_success(snapshot),
-            Err(message) => encode_error(serde_json::json!({ "message": message })),
+            Err(message) => encode_error(&message),
         }
     }
 
@@ -490,10 +484,12 @@ impl ConfigRequestHandler {
         match request {
             RiftRequest::GetConfig => match self.perform(config_actor::Event::QueryConfig) {
                 Ok(config) => encode_success(config),
-                Err(error) => encode_error(serde_json::json!({
-                    "message": "Failed to get config response",
-                    "details": error,
-                })),
+                Err(error) => encode_response(&ErrorResponse {
+                    error: ErrorDetails {
+                        message: "Failed to get config response",
+                        details: Some(&error),
+                    },
+                }),
             },
             RiftRequest::ExecuteCommand {
                 command: rift_protocol::RiftCommand::Config(command),
@@ -501,10 +497,8 @@ impl ConfigRequestHandler {
                 .perform(|response| config_actor::Event::ApplyConfig { cmd: command, response })
             {
                 Ok(Ok(())) => encode_success("Config applied successfully"),
-                Ok(Err(message)) => encode_error(serde_json::json!({ "message": message })),
-                Err(error) => encode_error(serde_json::json!({
-                    "message": format!("Failed to apply config: {error}"),
-                })),
+                Ok(Err(message)) => encode_error(&message),
+                Err(error) => encode_error(&format!("Failed to apply config: {error}")),
             },
             RiftRequest::GetSettingsSource => {
                 Self::snapshot(self.perform(config_actor::Event::QuerySource))
@@ -521,9 +515,7 @@ impl ConfigRequestHandler {
                             response,
                         }))
                     }
-                    Err(error) => encode_error(serde_json::json!({
-                        "message": format!("Invalid configuration: {error}"),
-                    })),
+                    Err(error) => encode_error(&format!("Invalid configuration: {error}")),
                 }
             }
             _ => unreachable!("only config requests are queued to config workers"),
@@ -585,7 +577,7 @@ unsafe extern "C" fn handle_mach_client_disconnect_c(
 }
 
 fn send_error_response(header: &mut mach_msg_header_t, message: &str) {
-    let response = encode_error(serde_json::json!({ "message": message }));
+    let response = encode_error(message);
     send_encoded_response(header, &response);
 }
 
@@ -593,11 +585,25 @@ fn encode_success<T: Serialize>(data: T) -> Vec<u8> {
     encode_response(&RiftResponse::Success { data })
 }
 
-fn encode_error(error: serde_json::Value) -> Vec<u8> {
-    encode_response::<serde_json::Value>(&RiftResponse::Error { error })
+#[derive(Serialize)]
+struct ErrorResponse<'a> {
+    error: ErrorDetails<'a>,
 }
 
-fn encode_response<T: Serialize>(response: &RiftResponse<T>) -> Vec<u8> {
+#[derive(Serialize)]
+struct ErrorDetails<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a str>,
+    message: &'a str,
+}
+
+fn encode_error(message: &str) -> Vec<u8> {
+    encode_response(&ErrorResponse {
+        error: ErrorDetails { message, details: None },
+    })
+}
+
+fn encode_response(response: &impl Serialize) -> Vec<u8> {
     let mut response_json = match serde_json::to_vec(response) {
         Ok(response) => response,
         Err(error) => {
@@ -616,10 +622,7 @@ fn send_encoded_response(original_msg: *mut mach_msg_header_t, response_json: &[
     // An unsendable reply would leave the client waiting; report the size instead.
     if response_json.len() > MAX_RESPONSE_SIZE {
         let message = format!("Response exceeds the {MAX_RESPONSE_SIZE}-byte IPC limit");
-        return send_encoded_response(
-            original_msg,
-            &encode_error(serde_json::json!({ "message": message })),
-        );
+        return send_encoded_response(original_msg, &encode_error(&message));
     }
     unsafe {
         if !send_mach_reply(

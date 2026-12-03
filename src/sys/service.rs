@@ -1,12 +1,10 @@
 // ported from https://github.com/koekeishiya/yabai/blob/master/src/misc/service.h
 
-use std::env;
-use std::fs::{self, File};
-use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use std::{env, fs, io};
 
 use clap::Subcommand;
 use nix::unistd::getuid;
@@ -127,6 +125,31 @@ fn find_rift_executable() -> io::Result<PathBuf> {
     ))
 }
 
+fn escape_plist_string(value: &str) -> io::Result<String> {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        escaped.push_str(match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\r' => "&#13;",
+            '\0'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid XML character in LaunchAgent value",
+                ));
+            }
+            _ => {
+                escaped.push(ch);
+                continue;
+            }
+        });
+    }
+    Ok(escaped)
+}
+
 fn plist_contents() -> io::Result<String> {
     let user =
         env::var("USER").map_err(|_| io::Error::new(io::ErrorKind::Other, "env USER not set"))?;
@@ -138,15 +161,7 @@ fn plist_contents() -> io::Result<String> {
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "non-UTF8 executable path"))?;
 
-    let escape = |value: &str| {
-        value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
-    };
-    let plist = format!(
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -187,31 +202,17 @@ fn plist_contents() -> io::Result<String> {
 </plist>
 "#,
         name = RIFT_PLIST,
-        exe = escape(exe_str),
-        path_env = escape(&path_env),
-        user = escape(&user)
-    );
-
-    Ok(plist)
+        exe = escape_plist_string(exe_str)?,
+        path_env = escape_plist_string(&path_env)?,
+        user = escape_plist_string(&user)?
+    ))
 }
-/*<key>MachServices</key>
-<dict>
-    <key>{name}</key>
-    <true/>
-</dict> */
 
-fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+fn write_plist(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    Ok(())
-}
-
-fn write_file_atomic(path: &Path, contents: &str) -> io::Result<()> {
-    ensure_parent_dir(path)?;
-    let mut f = File::create(path)?;
-    f.write_all(contents.as_bytes())?;
-    Ok(())
+    fs::write(path, contents)
 }
 
 fn run_launchctl(args: &[&str], suppress_output: bool) -> io::Result<i32> {
@@ -270,8 +271,7 @@ fn bootout(target: &str) -> io::Result<()> {
 
 pub fn service_install_internal(plist_path: &Path) -> io::Result<()> {
     let plist = plist_contents()?;
-    write_file_atomic(plist_path, &plist)?;
-    Ok(())
+    write_plist(plist_path, &plist)
 }
 
 fn pending_plist_update(plist_path: &Path) -> io::Result<Option<String>> {
@@ -341,7 +341,7 @@ fn start_or_restart(restart: bool) -> io::Result<()> {
             bootout(&target)?;
             loaded = false;
         }
-        write_file_atomic(&path, &desired)?;
+        write_plist(&path, &desired)?;
     }
     if !loaded {
         launchctl(&["enable", &target])?;

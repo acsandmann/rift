@@ -41,7 +41,6 @@ use events::{
 };
 use focus::{FocusPlan, FocusState};
 use main_window::MainWindowTracker;
-use managers::LayoutManager;
 use objc2_core_foundation::{CGPoint, CGRect};
 pub use replay::{Record, replay};
 use rift_protocol::DirectionalDistance;
@@ -64,9 +63,7 @@ pub(crate) use crate::layout_engine::WorkspaceDropRequest as OverviewDrop;
 use crate::layout_engine::{self as layout, Direction, LayoutEngine, LayoutEvent};
 use crate::model::WindowStore;
 use crate::model::app_rules::{AppRuleFrame, AppRulePlacement, AppRuleResize};
-use crate::model::broadcast::{
-    BroadcastEvent, BroadcastSender, protocol_window_id, protocol_workspace_id,
-};
+use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
 use crate::model::space_activation::{SpaceActivationConfig, SpaceActivationPolicy};
 use crate::model::tx_store::{TransactionId, WindowTxStore};
 use crate::model::window_store::NativeFullscreenTransition;
@@ -1890,19 +1887,6 @@ impl Reactor {
                     } else {
                         (old_space, new_space)
                     };
-                let crossing = !dragging && old_space != new_space;
-                let old_space_active = old_space.is_some_and(|s| self.is_space_active(s));
-                let new_space_active = new_space.is_some_and(|s| self.is_space_active(s));
-                let pending_target_space = server_id
-                    .filter(|_| crossing)
-                    .and_then(|server| self.pending_target_space_for_window_server_id(server));
-                let keep_assigned_for_scrolling = crossing
-                    && old_space.is_some_and(|space| {
-                        self.layout_manager.layout_engine.active_layout_mode_at(space)
-                            == crate::common::config::LayoutMode::Scrolling
-                            && !self.layout_manager.layout_engine.is_window_floating(wid)
-                            && assigned_space == Some(space)
-                    });
                 let active_resize_space = if dragging && !old_frame.size.same_as(new_frame.size) {
                     assigned_space
                         .or_else(|| self.best_space_for_window(&new_frame, server_id))
@@ -1913,33 +1897,14 @@ impl Reactor {
                 } else {
                     None
                 };
-                let screens = if active_resize_space.is_some() {
-                    self.space_state
-                        .screens
-                        .iter()
-                        .filter_map(|screen| {
-                            Some((screen.space?, screen.frame, screen.display_uuid_owned()))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                self.handle_window_frame_changed(
-                    changes,
-                    window_workflow::WindowFrameChangedPayload {
-                        window: wid,
-                        new_frame,
-                        old_space,
-                        new_space,
-                        old_space_active,
-                        new_space_active,
-                        active_resize_space,
-                        pending_target_space,
-                        assigned_space,
-                        keep_assigned_for_scrolling,
-                        screens,
-                    },
-                );
+                self.handle_window_frame_changed(changes, window_workflow::FrameChange {
+                    window: wid,
+                    new_frame,
+                    old_space,
+                    new_space,
+                    active_resize_space,
+                    assigned_space,
+                });
                 if infer_release {
                     self.infer_left_mouse_up(changes);
                 }
@@ -2859,14 +2824,14 @@ impl Reactor {
             }
         }
         let arrange = !blocked && changes.has_layouts();
-        let layout_changed = arrange && LayoutManager::commit(self, &mut changes);
+        let layout_changed = arrange && self.commit_layouts(&mut changes);
         if arrange && dragging {
             self.refresh_active_drag_scene();
         }
         for &(space, change) in changes.spaces() {
             if change.tabs_changed && (!arrange || changes.for_space(space).presentation.is_none())
             {
-                LayoutManager::refresh_stack_tabs(self, space);
+                self.refresh_stack_tabs(space);
             }
         }
         if arrange || changes.refresh_menu {
@@ -3287,7 +3252,7 @@ impl Reactor {
             let display_uuid = self.display_uuid_for_space(space);
 
             let event = BroadcastEvent::WindowTitleChanged {
-                window_id: protocol_window_id(window_id),
+                window_id: window_id.into(),
                 workspace_id: protocol_workspace_id(workspace_id),
                 workspace_index,
                 workspace_name,
@@ -3316,7 +3281,7 @@ impl Reactor {
             let display_uuid = self.display_uuid_for_space(space);
 
             let event = BroadcastEvent::FocusedWindowChanged {
-                window_id: protocol_window_id(window_id),
+                window_id: window_id.into(),
                 workspace_id: protocol_workspace_id(workspace_id),
                 workspace_index,
                 workspace_name,
@@ -4298,23 +4263,15 @@ impl Reactor {
         self.transient_focus.windows.retain(|id, t| {
             t.native || t.pid != pid || self.windows.tracked_window_id(*id).is_some()
         });
-        let active_spaces = self
-            .space_state
-            .screens
-            .iter()
-            .filter_map(|screen| screen.space)
-            .filter(|space| self.is_space_active(*space))
-            .collect();
         let focused_window = self
             .focused_window_for_discovery(pid, &window_spaces)
             .filter(|(_, wid)| !has_admitted_windows || new_window_ids.contains(wid));
-        self.reconcile_discovered_windows(changes, window_discovery::EmitLayoutPayload {
+        self.reconcile_discovered_windows(changes, window_discovery::WindowDiscovery {
             pid,
             known_visible: &known_visible,
             resumed: &resumed,
             app_info: &app_info,
             window_spaces,
-            active_spaces,
             focused_window,
         });
         changes.refresh_notifications = true;
@@ -4622,11 +4579,12 @@ impl Reactor {
         wid: WindowId,
         native: Option<SpaceId>,
     ) -> (Option<SpaceId>, Option<SpaceId>) {
-        let authoritative = native.or_else(|| self.assigned_space_for_window_id(wid));
         if self.windows.native_fullscreen_record_for_window(wid).is_some() {
-            return (authoritative, None);
+            return (native.or_else(|| self.assigned_space_for_window_id(wid)), None);
         }
-        let discovery = self.assigned_space_for_window_id(wid).or(authoritative).or_else(|| {
+        let assigned = self.assigned_space_for_window_id(wid);
+        let authoritative = native.or(assigned);
+        let discovery = assigned.or(authoritative).or_else(|| {
             let window = self.windows.window(wid)?;
             self.best_space_for_frame(&window.frame_monotonic).filter(|space| {
                 self.is_space_active(*space)

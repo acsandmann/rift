@@ -117,12 +117,12 @@ pub(super) fn from_rift_modifiers(flags: crate::sys::hotkey::Modifiers) -> Modif
 }
 
 fn modifier_flags() -> [(Modifiers, crate::sys::hotkey::Modifiers); 4] {
-    use crate::sys::hotkey::Modifiers as M;
+    use crate::sys::hotkey::Modifiers as HotkeyModifiers;
     [
-        (Modifiers::Control, M::CONTROL),
-        (Modifiers::Option, M::ALT),
-        (Modifiers::Shift, M::SHIFT),
-        (Modifiers::Command, M::META),
+        (Modifiers::Control, HotkeyModifiers::CONTROL),
+        (Modifiers::Option, HotkeyModifiers::ALT),
+        (Modifiers::Shift, HotkeyModifiers::SHIFT),
+        (Modifiers::Command, HotkeyModifiers::META),
     ]
 }
 

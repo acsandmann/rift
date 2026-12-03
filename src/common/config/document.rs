@@ -37,7 +37,7 @@ impl ConfigDocument {
 
     /// Parse and validate once, returning the runtime config alongside the document.
     pub fn load(text: &str) -> anyhow::Result<(Self, Config)> {
-        let config = Config::parse(text)?;
+        let config = Config::parse_validated(text)?;
         Ok((Self { document: text.parse()? }, config))
     }
 
@@ -49,7 +49,7 @@ impl ConfigDocument {
         Ok(parse_config_file(&self.to_string())?)
     }
 
-    pub fn runtime(&self) -> anyhow::Result<Config> { Config::parse(&self.to_string()) }
+    pub fn runtime(&self) -> anyhow::Result<Config> { Config::parse_validated(&self.to_string()) }
 
     /// Generate from typed source using the handwritten default as the style template.
     #[cfg(test)]
@@ -95,15 +95,9 @@ impl ConfigDocument {
             "",
             None,
         )?;
-        let config = document.validated()?;
+        // Omitted defaults and legacy aliases are resolved from the patched document.
+        let config = document.runtime()?;
         Ok(Edited { document, config, source })
-    }
-
-    fn validated(&self) -> anyhow::Result<Config> {
-        let config = self.runtime()?;
-        let issues = config.validate();
-        anyhow::ensure!(issues.is_empty(), "{}", issues.join("; "));
-        Ok(config)
     }
 
     /// Adapter for the existing CLI's dotted setting keys. UI callers use `update`.
@@ -133,7 +127,7 @@ impl ConfigDocument {
                 .and_then(Item::as_table_like_mut)
                 .ok_or_else(|| anyhow::anyhow!("Invalid config path: {key}"))?;
         }
-        let runtime = candidate.validated()?;
+        let runtime = candidate.runtime()?;
         *self = candidate;
         Ok(runtime)
     }

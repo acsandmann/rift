@@ -163,7 +163,7 @@ impl Reactor {
             Presentation::Animated
         };
         changes.arrange(space, policy);
-        super::LayoutManager::commit(self, &mut changes)
+        self.commit_layouts(&mut changes)
     }
 
     pub fn mark_test_window_visible_in_space(&mut self, wsid: WindowServerId, space: SpaceId) {

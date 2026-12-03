@@ -17,16 +17,23 @@ impl Config {
 
     pub fn default() -> Config { Self::parse(include_str!("../../../rift.default.toml")).unwrap() }
 
+    pub(crate) fn parse_validated(text: &str) -> anyhow::Result<Self> {
+        let config = Self::parse(text)?;
+        // Parsing already checks each binding against the complete set of modes.
+        let issues = config.settings_issues();
+        anyhow::ensure!(issues.is_empty(), "{}", issues.join("; "));
+        Ok(config)
+    }
+
+    fn settings_issues(&self) -> Vec<String> {
+        let mut issues = self.settings.validate();
+        issues.extend(self.virtual_workspaces.validate());
+        issues
+    }
+
     /// Validates the entire configuration and returns a list of issues found.
     pub fn validate(&self) -> Vec<String> {
-        let mut issues = Vec::new();
-
-        // Validate settings
-        issues.extend(self.settings.validate());
-
-        // Validate virtual workspace settings
-        issues.extend(self.virtual_workspaces.validate());
-
+        let mut issues = self.settings_issues();
         let mode_names: HashSet<_> =
             self.binding_mode_specs.iter().map(|(name, _)| name.as_str()).collect();
         if mode_names.len() != self.binding_mode_specs.len() {
@@ -104,43 +111,32 @@ impl Config {
         row[b.len()]
     }
 
-    fn extract_unknown_variant(error: &str) -> Option<String> {
+    fn suggest_similar_command(error: &str) -> Option<(&str, Option<&'static str>)> {
         let rest = error.split_once("unknown variant `")?.1;
         let (unknown, expected) = rest.split_once('`')?;
-        let candidates = expected
-            .split('`')
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 1)
-            .map(|(_, name)| name)
-            .collect::<Vec<_>>();
-        Some(format!("{unknown}||{}", candidates.join(",")))
-    }
-
-    fn suggest_similar_command(unknown: &str) -> Option<(String, Option<String>)> {
-        let (token, candidates) = unknown.split_once("||").unwrap_or((unknown, ""));
-        let builtin = crate::actor::wm_controller::WmCmd::snake_case_variants();
-        let candidates: Vec<&str> = if candidates.is_empty() {
-            builtin.iter().map(|name| name.as_ref()).collect()
-        } else {
-            candidates.split(',').collect()
-        };
-        let (best, distance) = candidates
-            .into_iter()
-            .map(|name| {
-                (
-                    name,
-                    Self::levenshtein(&token.to_lowercase(), &name.to_lowercase()),
-                )
-            })
-            .min_by_key(|(_, distance)| *distance)?;
+        let unknown = unknown.to_lowercase();
+        let rank = |name: &str| Self::levenshtein(&unknown, &name.to_lowercase());
+        let best =
+            expected
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .min_by_key(|name| rank(name))
+                .or_else(|| {
+                    WmCmd::snake_case_variants()
+                        .iter()
+                        .map(String::as_str)
+                        .min_by_key(|name| rank(name))
+                })?;
+        let distance = rank(best);
         if distance > std::cmp::max(3, best.len() / 2) {
             return None;
         }
         let replacement = DEPRECATED_MAP
             .iter()
             .find(|(name, _)| *name == best)
-            .map(|(_, replacement)| replacement.to_string());
-        Some((best.to_string(), replacement))
+            .map(|&(_, replacement)| replacement);
+        Some((best, replacement))
     }
 
     pub(crate) fn parse(buf: &str) -> anyhow::Result<Config> {
@@ -214,9 +210,7 @@ impl Config {
             }
             Err(error) => {
                 let message = error.to_string();
-                if let Some((suggestion, replacement)) = Self::extract_unknown_variant(&message)
-                    .and_then(|token| Self::suggest_similar_command(&token))
-                {
+                if let Some((suggestion, replacement)) = Self::suggest_similar_command(&message) {
                     let note = replacement
                         .map(|replacement| {
                             format!(
@@ -238,11 +232,11 @@ mod tests {
     #[test]
     fn command_suggestion_from_serde_error() {
         let error =
-            "unknown variant `toggle_stak`, expected one of `toggle_stack`, `toggle_orientation`";
-        let token = Config::extract_unknown_variant(error).unwrap();
-        assert_eq!(
-            Config::suggest_similar_command(&token).unwrap().0,
-            "toggle_stack"
+            Config::parse("[keys]\n[settings.ui.mission_control.keys]\nF = \"fit_workspce\"")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("Did you mean `fit_workspace`?"),
+            "{error}"
         );
     }
 }

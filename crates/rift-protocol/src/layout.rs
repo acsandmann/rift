@@ -166,3 +166,11 @@ impl fmt::Display for LayoutMode {
         })
     }
 }
+
+impl std::str::FromStr for LayoutMode {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(serde::de::value::BorrowedStrDeserializer::new(value))
+    }
+}

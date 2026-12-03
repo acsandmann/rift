@@ -97,7 +97,7 @@ pub(super) fn argument(
     s: &ConfigSource,
     displays: &[ScreenInfo],
 ) -> Option<String> {
-    use WmCommand::ReactorCommand as RC;
+    use WmCommand::ReactorCommand;
     if let Some(options) = floating_options(cmd) {
         let mut parts = Vec::new();
         if options.center {
@@ -139,7 +139,10 @@ pub(super) fn argument(
             Arg::Layout(mode) => {
                 let label = super::pages::layout_title(mode);
                 match cmd {
-                    RC(Command::Layout(L::SetWorkspaceLayout { workspace: Some(i), .. })) => {
+                    ReactorCommand(Command::Layout(L::SetWorkspaceLayout {
+                        workspace: Some(i),
+                        ..
+                    })) => {
                         format!("{label} on {}", s.virtual_workspaces.workspace_name(*i))
                     }
                     _ => label.into(),
@@ -148,16 +151,16 @@ pub(super) fn argument(
         });
     }
     Some(match cmd {
-        RC(Command::Reactor(R::SaveLayout { path } | R::RestoreLayout { path, .. })) => {
-            path.display().to_string()
-        }
-        RC(Command::Reactor(R::FocusWindow { window_id, .. })) => {
+        ReactorCommand(Command::Reactor(
+            R::SaveLayout { path } | R::RestoreLayout { path, .. },
+        )) => path.display().to_string(),
+        ReactorCommand(Command::Reactor(R::FocusWindow { window_id, .. })) => {
             format!("Window {}:{}", window_id.pid, window_id.idx)
         }
-        RC(Command::Layout(L::SwapWindows(a, b))) => {
+        ReactorCommand(Command::Layout(L::SwapWindows(a, b))) => {
             format!("{}:{} ↔ {}:{}", a.pid, a.idx, b.pid, b.idx)
         }
-        RC(Command::Layout(L::MoveStackTab { window, target })) => {
+        ReactorCommand(Command::Layout(L::MoveStackTab { window, target })) => {
             format!("{}:{} → {}:{}", window.pid, window.idx, target.pid, target.idx)
         }
         WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) => text.clone(),

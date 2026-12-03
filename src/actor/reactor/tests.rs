@@ -35,6 +35,23 @@ fn active_container_tree(reactor: &Reactor, space: SpaceId) -> rift_protocol::Co
 }
 
 #[test]
+fn diagnostics_include_the_legacy_workspace_and_window_ids() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, SpaceId::new(1), 1, make_windows(1));
+
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&reactor.serialize_state().unwrap()).unwrap();
+    let workspace = &snapshot["spaces"][0]["workspaces"][0];
+    let id = serde_json::json!({ "pid": 1, "idx": 1 });
+    assert_eq!(workspace["id"], "00000011");
+    assert_eq!(workspace["id_num"], 11);
+    assert_eq!(workspace["windows"][0]["id"], id);
+    assert_eq!(snapshot["window_to_workspace"][0]["window"]["id"], id);
+    assert_eq!(snapshot["window_to_workspace"][0]["workspace"], "00000011");
+}
+
+#[test]
 fn startup_ready_waits_for_queryable_authoritative_space_and_fires_once() {
     let mut reactor = test_reactor_with_workspace_count(9);
     reactor.config.settings.default_disable = true;
@@ -51,7 +68,7 @@ fn startup_ready_waits_for_queryable_authoritative_space_and_fires_once() {
     reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
     assert_eq!(rx.try_recv(), Ok(()));
     assert!(reactor.startup_ready.is_none());
-    assert_eq!(reactor.test_default_query_space(), Some(space));
+    assert_eq!(reactor.default_query_space(), Some(space));
     assert_eq!(reactor.query_workspaces(None).len(), 9);
     assert_eq!(
         reactor.query_layout_state(None, None).unwrap().space_id,
@@ -1754,9 +1771,9 @@ fn menu_bar_space_prefers_active_menu_bar_display_space() {
         Some(space2),
     ]));
 
-    assert_eq!(reactor.test_default_query_space(), Some(space1));
+    assert_eq!(reactor.default_query_space(), Some(space1));
     assert_eq!(
-        reactor.test_resolve_menu_bar_space_with_preferred(Some(space2)),
+        reactor.resolve_menu_bar_space_with_preferred(Some(space2)),
         Some(space2),
         "menubar updates should follow the display currently hosting the menu bar"
     );
@@ -1772,7 +1789,7 @@ fn menu_bar_space_falls_back_when_preferred_space_is_not_visible() {
     reactor.handle_event(space_state_event(vec![screen], vec![Some(visible_space)]));
 
     assert_eq!(
-        reactor.test_resolve_menu_bar_space_with_preferred(Some(hidden_space)),
+        reactor.resolve_menu_bar_space_with_preferred(Some(hidden_space)),
         Some(visible_space),
         "menubar updates should fall back to the normal active context if the preferred menubar space is unavailable"
     );
@@ -8082,13 +8099,12 @@ fn ax_destroyed_window_stops_consuming_space_until_positive_ax_return() {
     // Capso's AX inventory is empty before WindowHidden arrives: cached native
     // visibility must not re-admit the invalidated AX identity during discovery.
     reactor.commit_test(|reactor, changes| {
-        reactor.reconcile_discovered_windows(changes, window_discovery::EmitLayoutPayload {
+        reactor.reconcile_discovered_windows(changes, window_discovery::WindowDiscovery {
             pid: window.pid,
             known_visible: &[],
             resumed: &HashSet::default(),
             app_info: &None,
             window_spaces: [(window, (Some(space), Some(space)))].into_iter().collect(),
-            active_spaces: vec![space],
             focused_window: None,
         })
     });
@@ -10614,7 +10630,7 @@ fn stack_tabs_keep_fullscreen_suppression_when_another_display_has_focus() {
     for focus_only in [true, false] {
         while tabs.try_recv().is_ok() {}
         if focus_only {
-            LayoutManager::refresh_stack_tabs(&mut reactor, first);
+            reactor.refresh_stack_tabs(first);
         } else {
             reactor.arrange_test(false, None);
         }
@@ -10647,7 +10663,7 @@ fn dragging_a_stack_tab_reorders_the_published_stack() {
             let group = groups.iter().max_by_key(|g| g.tabs.len()).unwrap();
             group.tabs.iter().map(|t| t.window_id).collect::<Vec<_>>()
         };
-        LayoutManager::refresh_stack_tabs(&mut reactor, SpaceId::new(1));
+        reactor.refresh_stack_tabs(SpaceId::new(1));
         let before = order(last_groups(&mut tabs));
         assert_eq!(before.len(), 3, "{mode:?}");
         reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::MoveStackTab {

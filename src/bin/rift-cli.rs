@@ -4,11 +4,10 @@ use std::process::{self};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rift_protocol::{EventKind, RiftRequest, RiftResponse};
-use rift_wm::actor::app::WindowId as InternalWindowId;
 use rift_wm::actor::reactor::{self, DisplaySelector};
 use rift_wm::common::config::{LayoutMode, WorkspaceSelector};
 use rift_wm::ipc::RiftMachClient;
-use rift_wm::layout_engine as layout;
+use rift_wm::layout_engine::{self as layout, LayoutCommand};
 use rift_wm::sys::window_server::WindowServerId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -647,7 +646,7 @@ fn build_query_request(query: QueryCommands) -> Result<RiftRequest, String> {
         },
         QueryCommands::Displays => Ok(RiftRequest::GetDisplays),
         QueryCommands::Window { window_id } => {
-            let window_id = protocol_window_id(&parse_window_id(&window_id)?)?;
+            let window_id = parse_window_id(&window_id)?;
             Ok(RiftRequest::GetWindowInfo { window_id })
         }
         QueryCommands::Applications => Ok(RiftRequest::GetApplications),
@@ -809,17 +808,20 @@ fn absolute_layout_path(path: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn map_window_command(cmd: WindowCommands) -> Result<CliCommand, String> {
-    use layout::LayoutCommand as LC;
     match cmd {
-        WindowCommands::Next => Ok(CliCommand::Reactor(reactor::Command::Layout(LC::NextWindow))),
-        WindowCommands::Prev => Ok(CliCommand::Reactor(reactor::Command::Layout(LC::PrevWindow))),
+        WindowCommands::Next => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::NextWindow,
+        ))),
+        WindowCommands::Prev => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::PrevWindow,
+        ))),
         WindowCommands::Focus {
             direction,
             window_id,
             window_server_id,
         } => match (direction, window_id) {
             (Some(direction), None) => Ok(CliCommand::Reactor(reactor::Command::Layout(
-                LC::MoveFocus(parse_focus_direction(&direction)?),
+                LayoutCommand::MoveFocus(parse_focus_direction(&direction)?),
             ))),
             (None, Some(window_id)) => Ok(CliCommand::Reactor(reactor::Command::Reactor(
                 reactor::ReactorCommand::FocusWindow {
@@ -837,22 +839,22 @@ fn map_window_command(cmd: WindowCommands) -> Result<CliCommand, String> {
             }
         },
         WindowCommands::ToggleFloat => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::ToggleWindowFloating,
+            LayoutCommand::ToggleWindowFloating,
         ))),
         WindowCommands::ToggleFullscreen => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::ToggleFullscreen,
+            LayoutCommand::ToggleFullscreen,
         ))),
         WindowCommands::ToggleFullscreenWithinGaps => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::ToggleFullscreenWithinGaps),
+            reactor::Command::Layout(LayoutCommand::ToggleFullscreenWithinGaps),
         )),
         WindowCommands::ResizeGrow { orientation } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::ResizeWindowGrow(orientation.into())),
+            reactor::Command::Layout(LayoutCommand::ResizeWindowGrow(orientation.into())),
         )),
         WindowCommands::ResizeShrink { orientation } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::ResizeWindowShrink(orientation.into())),
+            reactor::Command::Layout(LayoutCommand::ResizeWindowShrink(orientation.into())),
         )),
         WindowCommands::ResizeBy { amount } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::ResizeWindowBy { amount },
+            LayoutCommand::ResizeWindowBy { amount },
         ))),
         WindowCommands::Close { window_id } => {
             let window_server_id = window_id.as_deref().map(parse_window_server_id).transpose()?;
@@ -880,12 +882,12 @@ fn parse_window_server_id(input: &str) -> Result<WindowServerId, String> {
     Ok(WindowServerId::new(value))
 }
 
-fn parse_window_id(input: &str) -> Result<InternalWindowId, String> {
+fn parse_window_id(input: &str) -> Result<rift_protocol::WindowId, String> {
     let input = input.trim();
     if let Ok(window_id) = serde_json::from_str(input) {
         return Ok(window_id);
     }
-    if let Some(window_id) = InternalWindowId::from_debug_string(input) {
+    if let Ok(window_id) = input.parse() {
         return Ok(window_id);
     }
 
@@ -893,11 +895,6 @@ fn parse_window_id(input: &str) -> Result<InternalWindowId, String> {
         "Invalid window id '{}'; expected `{{\"pid\":123,\"idx\":456}}` or `WindowId {{ pid: 123, idx: 456 }}`",
         input
     ))
-}
-
-fn protocol_window_id(window_id: &InternalWindowId) -> Result<rift_protocol::WindowId, String> {
-    rift_protocol::WindowId::new(window_id.pid, window_id.idx.get())
-        .ok_or_else(|| "window id index must be non-zero".to_string())
 }
 
 fn parse_event_kind(input: &str) -> Result<EventKind, String> {
@@ -920,119 +917,116 @@ fn parse_event_kind(input: &str) -> Result<EventKind, String> {
 }
 
 fn parse_layout_mode(value: &str) -> Result<LayoutMode, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "traditional" => Ok(LayoutMode::Traditional),
-        "bsp" => Ok(LayoutMode::Bsp),
-        "floating" => Ok(LayoutMode::Floating),
-        "stack" => Ok(LayoutMode::Stack),
-        "master_stack" => Ok(LayoutMode::MasterStack),
-        "scrolling" => Ok(LayoutMode::Scrolling),
-        other => Err(format!(
+    let value = value.trim().to_ascii_lowercase();
+    value.parse().map_err(|_| {
+        format!(
             "Invalid layout mode '{}'; must be traditional, bsp, stack, master_stack, scrolling, or floating",
-            other
-        )),
-    }
+            value
+        )
+    })
 }
 
 fn map_workspace_command(cmd: WorkspaceCommands) -> Result<CliCommand, String> {
-    use layout::LayoutCommand as LC;
     match cmd {
         WorkspaceCommands::Next { skip_empty } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::NextWorkspace(skip_empty)),
+            reactor::Command::Layout(LayoutCommand::NextWorkspace(skip_empty)),
         )),
         WorkspaceCommands::Prev { skip_empty } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::PrevWorkspace(skip_empty)),
+            reactor::Command::Layout(LayoutCommand::PrevWorkspace(skip_empty)),
         )),
         WorkspaceCommands::Switch { workspace_id } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::SwitchToWorkspace(workspace_id)),
+            reactor::Command::Layout(LayoutCommand::SwitchToWorkspace(workspace_id)),
         )),
         WorkspaceCommands::MoveWindow {
             workspace_id,
             follow,
             window_id,
         } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::MoveWindowToWorkspace {
+            LayoutCommand::MoveWindowToWorkspace {
                 workspace: WorkspaceSelector::Index(workspace_id),
                 follow,
                 window_id,
             },
         ))),
         WorkspaceCommands::Create => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::CreateWorkspace,
+            LayoutCommand::CreateWorkspace,
         ))),
         WorkspaceCommands::Last => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::SwitchToLastWorkspace,
+            LayoutCommand::SwitchToLastWorkspace,
         ))),
         WorkspaceCommands::SetLayout { workspace_id, mode } => {
             let mode = parse_layout_mode(&mode)?;
             Ok(CliCommand::Reactor(reactor::Command::Layout(
-                LC::SetWorkspaceLayout { workspace: workspace_id, mode },
+                LayoutCommand::SetWorkspaceLayout { workspace: workspace_id, mode },
             )))
         }
     }
 }
 
 fn map_layout_command(cmd: LayoutCommands) -> Result<CliCommand, String> {
-    use layout::LayoutCommand as LC;
     match cmd {
-        LayoutCommands::Ascend => Ok(CliCommand::Reactor(reactor::Command::Layout(LC::Ascend))),
-        LayoutCommands::Descend => Ok(CliCommand::Reactor(reactor::Command::Layout(LC::Descend))),
+        LayoutCommands::Ascend => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::Ascend,
+        ))),
+        LayoutCommands::Descend => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::Descend,
+        ))),
         LayoutCommands::MoveNode { direction } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::MoveNode(direction.into())),
+            reactor::Command::Layout(LayoutCommand::MoveNode(direction.into())),
         )),
         LayoutCommands::JoinWindow { direction } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::JoinWindow(direction.into())),
+            reactor::Command::Layout(LayoutCommand::JoinWindow(direction.into())),
         )),
         LayoutCommands::ConsumeOrExpelWindow { direction } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::ConsumeOrExpelWindow(direction.into())),
+            reactor::Command::Layout(LayoutCommand::ConsumeOrExpelWindow(direction.into())),
         )),
-        LayoutCommands::ToggleStack => {
-            Ok(CliCommand::Reactor(reactor::Command::Layout(LC::ToggleStack)))
-        }
-        LayoutCommands::ToggleOrientation => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::ToggleOrientation,
+        LayoutCommands::ToggleStack => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::ToggleStack,
         ))),
-        LayoutCommands::Balance => Ok(CliCommand::Reactor(reactor::Command::Layout(LC::Balance))),
-        LayoutCommands::Unjoin => {
-            Ok(CliCommand::Reactor(reactor::Command::Layout(LC::UnjoinWindows)))
-        }
+        LayoutCommands::ToggleOrientation => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::ToggleOrientation,
+        ))),
+        LayoutCommands::Balance => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::Balance,
+        ))),
+        LayoutCommands::Unjoin => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::UnjoinWindows,
+        ))),
         LayoutCommands::ToggleFocusFloat => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::ToggleFocusFloating,
+            LayoutCommand::ToggleFocusFloating,
         ))),
         LayoutCommands::AdjustMasterRatio { delta } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::AdjustMasterRatio(delta)),
+            reactor::Command::Layout(LayoutCommand::AdjustMasterRatio(delta)),
         )),
         LayoutCommands::AdjustMasterCount { delta } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::AdjustMasterCount { delta }),
+            reactor::Command::Layout(LayoutCommand::AdjustMasterCount { delta }),
         )),
         LayoutCommands::PromoteToMaster => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::PromoteToMaster,
+            LayoutCommand::PromoteToMaster,
         ))),
         LayoutCommands::SwapMasterStack => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::SwapMasterStack,
+            LayoutCommand::SwapMasterStack,
         ))),
         LayoutCommands::RotateMasterStackNext => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::RotateMasterStackNext,
+            LayoutCommand::RotateMasterStackNext,
         ))),
         LayoutCommands::RotateMasterStackPrev => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::RotateMasterStackPrev,
+            LayoutCommand::RotateMasterStackPrev,
         ))),
         LayoutCommands::SwapWindows { a, b } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::SwapWindows(parse_window_id(&a)?.into(), parse_window_id(&b)?.into()),
+            LayoutCommand::SwapWindows(parse_window_id(&a)?.into(), parse_window_id(&b)?.into()),
         ))),
-        LayoutCommands::ScrollStrip { delta } => {
-            Ok(CliCommand::Reactor(reactor::Command::Layout(LC::ScrollStrip {
-                delta,
-            })))
-        }
-        LayoutCommands::SnapStrip => {
-            Ok(CliCommand::Reactor(reactor::Command::Layout(LC::SnapStrip)))
-        }
+        LayoutCommands::ScrollStrip { delta } => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::ScrollStrip { delta },
+        ))),
+        LayoutCommands::SnapStrip => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::SnapStrip,
+        ))),
         LayoutCommands::SwitchPresetColumnWidth { backwards } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LC::SwitchPresetColumnWidth { backwards }),
+            reactor::Command::Layout(LayoutCommand::SwitchPresetColumnWidth { backwards }),
         )),
         LayoutCommands::CenterSelection => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LC::CenterSelection,
+            LayoutCommand::CenterSelection,
         ))),
     }
 }

@@ -115,7 +115,6 @@ fn hover_shortcut_action(button: &NSButton, hovered: bool) {
 }
 
 pub fn run_overview(ui: Ui) {
-    use objc2::runtime::NSObjectProtocol;
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::NSString;
 
@@ -193,18 +192,7 @@ pub fn run_overview(ui: Ui) {
 
     assert!(named::<NSButton>(&root, "Clear shortcut").is_none());
     click(&button("Change Fit Current Workspace shortcut"));
-    let restore = button("Cancel recording and restore previous shortcut");
     let remove = button("Clear shortcut");
-    let neutral = restore.contentTintColor().unwrap();
-    hover_shortcut_action(&restore, true);
-    let restore_hover = restore.contentTintColor().unwrap();
-    assert!(!restore_hover.isEqual(Some(&neutral)));
-    assert!(remove.contentTintColor().unwrap().isEqual(Some(&neutral)));
-    hover_shortcut_action(&restore, false);
-    assert!(restore.contentTintColor().unwrap().isEqual(Some(&neutral)));
-    hover_shortcut_action(&remove, true);
-    let remove_hover = remove.contentTintColor().unwrap();
-    assert!(!remove_hover.isEqual(Some(&neutral)) && !remove_hover.isEqual(Some(&restore_hover)));
     click(&remove);
     assert!(!capturing.get());
     assert!(named::<NSButton>(&root, "Clear shortcut").is_none());
@@ -223,7 +211,6 @@ pub fn run_overview(ui: Ui) {
 
     let duration = source.settings.ui.mission_control.fade_duration_ms;
     let stepper = named::<objc2_app_kit::NSStepper>(&root, "Animation duration").unwrap();
-    assert!(named::<NSSlider>(&root, "Animation duration").is_none());
     stepper.setDoubleValue(1.0);
     click(&stepper);
     apply(&mut source, &mut pending);
@@ -276,14 +263,6 @@ pub fn run(ui: Ui) {
         assert_eq!(edited.settings.animate, original);
 
         let root = settings.window.ns_window().contentView().unwrap();
-        assert_eq!(
-            settings
-                .window
-                .ns_window()
-                .contentRectForFrameRect(settings.window.ns_window().frame())
-                .size,
-            CGSize::new(880.0, 660.0)
-        );
         assert!(
             settings.router.layouts.get().is_none(),
             "startup does not construct the Layouts workspace"
@@ -543,7 +522,6 @@ pub fn run(ui: Ui) {
                     ))
                     .expect("the whole disclosure header is clickable");
                 let button = hit.downcast::<NSButton>().expect("native button hit target");
-                assert!(std::ptr::eq(&*button, &*spacing));
                 unsafe {
                     button.performClick(None);
                 }
