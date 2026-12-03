@@ -190,7 +190,7 @@ impl Reactor {
 
         if plan
             .focus_window
-            .is_some_and(|(window, _)| !self.app_manager.apps.contains_key(&window.pid))
+            .is_some_and(|(window, _)| !self.apps.contains_key(&window.pid))
         {
             return;
         }
@@ -212,10 +212,9 @@ impl Reactor {
             let space = overview
                 .map(|(space, _)| space)
                 .or_else(|| self.assigned_space_for_window_id(window))
-                .or_else(|| self.state.windows.native_space(window))
+                .or_else(|| self.windows.native_space(window))
                 .or_else(|| {
-                    self.state
-                        .windows
+                    self.windows
                         .window(window)
                         .and_then(|state| self.best_space_for_frame(&state.frame_monotonic))
                 });
@@ -235,7 +234,7 @@ impl Reactor {
                 native_first: space.is_some()
                     && self.workspace_switch_manager.active_workspace_switch == space
                     && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
-                    && self.notification_manager.window_notify_tx.is_some(),
+                    && self.window_notify_tx.is_some(),
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
@@ -269,7 +268,7 @@ impl Reactor {
         if !expired && stack.authority.is_current() {
             for batch in stack.batches.by_ref() {
                 let Some(window) = batch.first() else { continue };
-                if let Some(app) = self.app_manager.apps.get(&window.pid)
+                if let Some(app) = self.apps.get(&window.pid)
                     && app
                         .handle
                         .send(Request::Stack(batch.clone(), stack.authority.clone()))
@@ -299,13 +298,13 @@ impl Reactor {
             FocusMode::Raise
         };
         if !intent.authority.is_current()
-            || self.app_manager.apps.get(&window.pid).is_none_or(|app| {
+            || self.apps.get(&window.pid).is_none_or(|app| {
                 app.handle.send(Request::Focus(window, intent.authority.clone(), mode)).is_err()
             })
         {
             self.cancel_focus();
         } else if let Some(point) = intent.warp.take()
-            && let Some(input) = &self.communication_manager.input_tx
+            && let Some(input) = &self.channels.input_tx
         {
             let authority = intent.authority.clone();
             self.focus.warp = Some(authority.clone());
@@ -342,7 +341,7 @@ impl Reactor {
     }
 
     pub(super) fn overview_focus_outcome(&self, stamp: Instant, focused: bool) {
-        if let Some(wm) = &self.communication_manager.wm_sender {
+        if let Some(wm) = &self.channels.wm_sender {
             wm.send(WmEvent::OverviewFocusOutcome(stamp, focused));
         }
     }
@@ -516,7 +515,7 @@ impl Reactor {
         if verify
             && !matches!(execution, FocusExecution::AxFallback(_))
             && let Some(space) = intent.space
-            && let Some(tx) = &self.notification_manager.window_notify_tx
+            && let Some(tx) = &self.window_notify_tx
             && tx
                 .try_send(window_notify::Request::VerifyFocus(
                     space,

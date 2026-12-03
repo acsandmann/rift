@@ -32,35 +32,32 @@ impl Reactor {
             active_spaces,
             focused_window,
         } = payload;
-        if self.state.windows.window_ids_for_pid(pid).next().is_none() {
+        if self.windows.window_ids_for_pid(pid).next().is_none() {
             return;
         }
 
         let native_visible = |wid| {
-            self.state
-                .windows
+            self.windows
                 .record(wid)
                 .and_then(|record| record.window_server_id())
-                .is_some_and(|id| self.state.windows.is_window_visible(id))
+                .is_some_and(|id| self.windows.is_window_visible(id))
         };
         let has_visible = self
-            .state
             .windows
             .window_ids_for_pid(pid)
-            .any(|wid| native_visible(wid) && self.state.windows.can_reconcile_admission(wid));
+            .any(|wid| native_visible(wid) && self.windows.can_reconcile_admission(wid));
         let known_visible: HashSet<_> = known_visible.iter().copied().collect();
         let mut observations: Vec<_> = self
-            .state
             .windows
             .window_ids_for_pid(pid)
             .filter_map(|wid| {
                 let (native, discovery) = *window_spaces.get(&wid)?;
-                let window = self.state.windows.window(wid)?;
+                let window = self.windows.window(wid)?;
                 // Minimized windows can still claim persisted slots before pruning.
-                if window.info.is_minimized && !self.state.windows.is_claimed(wid) {
+                if window.info.is_minimized && !self.windows.is_claimed(wid) {
                     return Some((native.or(discovery)?, wid));
                 }
-                if !self.state.windows.can_reconcile_admission(wid) {
+                if !self.windows.can_reconcile_admission(wid) {
                     return None;
                 }
                 let space = discovery?;

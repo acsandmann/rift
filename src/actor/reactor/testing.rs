@@ -60,15 +60,14 @@ impl Reactor {
         wid: WindowId,
     ) -> Option<crate::model::virtual_workspace::VirtualWorkspaceId> {
         self.layout_manager.layout_engine.workspaces().workspace_for_window(
-            &self.state.windows,
+            &self.windows,
             space,
             wid,
         )
     }
 
     pub fn test_window_server_id(&self, wid: WindowId) -> WindowServerId {
-        self.state
-            .windows
+        self.windows
             .window(wid)
             .and_then(|window| window.info.sys_id)
             .expect("test window should have a WindowServer identity")
@@ -78,7 +77,7 @@ impl Reactor {
         self.layout_manager
             .layout_engine
             .workspaces()
-            .windows_in_active_workspace(&self.state.windows, space)
+            .windows_in_active_workspace(&self.windows, space)
     }
 
     pub fn test_workspace_windows(
@@ -87,7 +86,7 @@ impl Reactor {
         workspace: crate::model::virtual_workspace::VirtualWorkspaceId,
     ) -> Vec<WindowId> {
         if self.layout_manager.layout_engine.workspaces()[workspace].space == space {
-            self.state.windows.workspace_windows(workspace)
+            self.windows.workspace_windows(workspace)
         } else {
             Vec::new()
         }
@@ -100,7 +99,7 @@ impl Reactor {
         workspace: crate::model::virtual_workspace::VirtualWorkspaceId,
     ) -> bool {
         self.layout_manager.layout_engine.workspaces_mut().assign_window_to_workspace(
-            &mut self.state.windows,
+            &mut self.windows,
             space,
             wid,
             workspace,
@@ -126,7 +125,7 @@ impl Reactor {
 
     pub fn handle_test_workspace_command(&mut self, space: SpaceId, command: &LayoutCommand) {
         let _ = self.layout_manager.layout_engine.handle_virtual_workspace_command(
-            &mut self.state.windows,
+            &mut self.windows,
             space,
             command,
         );
@@ -168,8 +167,8 @@ impl Reactor {
     }
 
     pub fn mark_test_window_visible_in_space(&mut self, wsid: WindowServerId, space: SpaceId) {
-        self.state.windows.set_window_server_space(wsid, Some(space));
-        self.state.windows.mark_window_visible(wsid);
+        self.windows.set_window_server_space(wsid, Some(space));
+        self.windows.mark_window_visible(wsid);
     }
 
     pub fn discover_test_windows(
@@ -205,7 +204,7 @@ impl Reactor {
 
     pub fn add_test_app_with_info(&mut self, pid: pid_t, bundle_id: &str, name: &str) {
         let (app_tx, _app_rx) = actor::channel();
-        self.app_manager.apps.insert(pid, super::AppState {
+        self.apps.insert(pid, super::AppState {
             info: AppInfo {
                 bundle_id: Some(bundle_id.to_string()),
                 localized_name: Some(name.to_string()),
@@ -233,7 +232,7 @@ impl Reactor {
         is_manageable: bool,
     ) {
         self.track_test_window_server_info(wsid, wid.pid, frame);
-        self.state.windows.mark_window_visible(wsid);
+        self.windows.mark_window_visible(wsid);
         self.insert_test_window(wid, wsid, space, frame, is_manageable);
     }
 
@@ -243,7 +242,7 @@ impl Reactor {
         pid: pid_t,
         frame: CGRect,
     ) {
-        self.state.windows.track_window_server_info(WindowServerInfo {
+        self.windows.track_window_server_info(WindowServerInfo {
             id: wsid,
             pid,
             layer: 0,
@@ -262,8 +261,8 @@ impl Reactor {
         frame: CGRect,
         is_manageable: bool,
     ) {
-        self.state.windows.track_window_server_id(wsid, wid);
-        self.state.windows.set_window_server_space(wsid, space);
+        self.windows.track_window_server_id(wsid, wid);
+        self.windows.set_window_server_space(wsid, space);
         self.insert_test_window_state(wid, frame, Some(wsid), is_manageable);
     }
 
@@ -274,7 +273,7 @@ impl Reactor {
         sys_id: Option<WindowServerId>,
         is_manageable: bool,
     ) {
-        self.state.windows.insert_window(wid, super::WindowState {
+        self.windows.insert_window(wid, super::WindowState {
             native_transient: false,
             info: WindowInfo {
                 has_native_tabs: false,

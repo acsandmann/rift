@@ -19,12 +19,11 @@ use tracing::{Span, debug, info, instrument, trace, warn};
 
 use crate::actor;
 use crate::actor::reactor::focus::{FocusAuthority, FocusExecution, FocusMode};
-use crate::actor::reactor::transaction_manager::TransactionId;
 use crate::actor::reactor::{self, Event, Requested};
 use crate::actor::wm_controller::{self, WmEvent};
 use crate::common::collections::{HashMap, HashSet};
 use crate::model::hidden_window_placement::ScrollingDisplayBounds;
-use crate::model::tx_store::WindowTxStore;
+use crate::model::tx_store::{TransactionId, WindowTxStore};
 pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
 use crate::sys::app::{AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity};
 use crate::sys::axuielement::{AXUIElement, Error as AxError};

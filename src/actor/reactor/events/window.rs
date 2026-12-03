@@ -1,7 +1,6 @@
 use objc2_core_foundation::CGRect;
 
 use super::super::*;
-use crate::actor::reactor::transaction_manager::TransactionManager;
 use crate::sys::event::MouseState;
 
 #[derive(Debug)]
@@ -20,19 +19,19 @@ pub struct WindowFrameChangedPayload {
 }
 
 pub fn frame_change_needs_layout(
-    state: &mut crate::model::RiftState,
-    transactions: &TransactionManager,
+    windows: &mut WindowStore,
+    transactions: &WindowTxStore,
     wid: WindowId,
     new_frame: CGRect,
     last_seen: Option<TransactionId>,
     requested: bool,
     mouse_state: &mut Option<MouseState>,
 ) -> bool {
-    let Some(window) = state.windows.window_mut(wid) else {
+    let Some(window) = windows.window_mut(wid) else {
         return false;
     };
     let server = window.info.sys_id;
-    let record = server.and_then(|server| transactions.store.get(&server));
+    let record = server.and_then(|server| transactions.get(&server));
 
     if requested {
         if let (Some(seen), Some(record)) = (last_seen, record)
@@ -42,9 +41,9 @@ pub fn frame_change_needs_layout(
         }
         if let Some(server) = server {
             if let Some(seen) = last_seen {
-                transactions.store.acknowledge(server, seen, new_frame);
+                transactions.acknowledge(server, seen, new_frame);
             } else {
-                transactions.clear_target_for_window(server);
+                transactions.clear_target(&server);
             }
         }
         window.frame_monotonic = new_frame;
@@ -74,7 +73,7 @@ pub fn frame_change_needs_layout(
         }
     }
     if let Some(server) = server {
-        transactions.clear_target_for_window(server);
+        transactions.clear_target(&server);
     }
     true
 }
@@ -98,7 +97,7 @@ impl Reactor {
             keep_assigned_for_scrolling,
             screens,
         } = payload;
-        let Some(window) = self.state.windows.window(wid) else {
+        let Some(window) = self.windows.window(wid) else {
             return;
         };
         let server_id = window.info.sys_id;
@@ -110,17 +109,17 @@ impl Reactor {
         if old_frame.same_as(new_frame) {
             return;
         }
-        if let Some(window) = self.state.windows.window_mut(wid) {
+        if let Some(window) = self.windows.window_mut(wid) {
             window.frame_monotonic = new_frame;
         }
         // The external owner has geometry authority; keep only native facts current.
-        if self.state.windows.is_claimed(wid) {
+        if self.windows.is_claimed(wid) {
             if old_space != new_space
                 && let Some(server) = server_id
             {
                 match new_space {
-                    Some(space) => _ = self.state.windows.observe_native_space(server, space, true),
-                    None => self.state.windows.set_window_server_space(server, None),
+                    Some(space) => _ = self.windows.observe_native_space(server, space, true),
+                    None => self.windows.set_window_server_space(server, None),
                 }
             }
             return;
@@ -133,7 +132,7 @@ impl Reactor {
         {
             return;
         }
-        self.state.windows.clear_floating_display_geometry(wid);
+        self.windows.clear_floating_display_geometry(wid);
         // External moves as well as resizes are authoritative for floating layouts.
         // Requested frame acknowledgements have already been filtered by the classifier.
         if let Some(space) = assigned_space.or(old_space)
@@ -142,7 +141,7 @@ impl Reactor {
                 .layout_manager
                 .layout_engine
                 .workspaces()
-                .workspace_for_window(&self.state.windows, space, wid)
+                .workspace_for_window(&self.windows, space, wid)
             && self.layout_manager.layout_engine.is_window_floating(wid)
         {
             self.layout_manager
@@ -175,9 +174,9 @@ impl Reactor {
             }
             if let Some(server) = server_id {
                 if let Some(space) = new_space {
-                    self.state.windows.observe_native_space(server, space, true);
+                    self.windows.observe_native_space(server, space, true);
                 } else {
-                    self.state.windows.set_window_server_space(server, None);
+                    self.windows.set_window_server_space(server, None);
                 }
             }
             if let Some(space) = new_space.filter(|_| new_space_active) {

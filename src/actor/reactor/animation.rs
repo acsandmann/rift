@@ -543,10 +543,10 @@ impl Reactor {
             frames.extend(tx.cancel(windows));
         }
         for (wid, frame) in frames {
-            if let Some(window) = self.state.windows.window_mut(wid) {
+            if let Some(window) = self.windows.window_mut(wid) {
                 window.frame_monotonic = frame;
                 if let Some(wsid) = window.info.sys_id {
-                    self.transaction_manager.clear_target_for_window(wsid);
+                    self.window_tx_store.clear_target(&wsid);
                 }
             }
         }
@@ -583,7 +583,7 @@ impl Reactor {
                         .map(|w| w.frame)
                 };
                 if let Some(frame) = frame
-                    && let Some(model) = self.state.windows.window_mut(wid)
+                    && let Some(model) = self.windows.window_mut(wid)
                 {
                     model.frame_monotonic = frame;
                 }
@@ -625,7 +625,7 @@ impl Reactor {
                 Vec::new()
             };
             for (wid, frame) in frames {
-                if let Some(window) = self.state.windows.window_mut(wid) {
+                if let Some(window) = self.windows.window_mut(wid) {
                     window.frame_monotonic = frame;
                 }
             }
@@ -643,7 +643,7 @@ impl Reactor {
                 && self.space_state.screen_by_space(*space).is_some()
                 && self.layout_manager.layout_engine.workspaces().workspaces.get(camera.identity.workspace)
                     .is_some_and(|ws| matches!(&ws.layout_system, LayoutSystemKind::Scrolling(system) if system.contains_layout(camera.identity.layout)))
-                && matches!(self.mission_control_manager.mission_control_state, super::MissionControlState::Inactive);
+                && matches!(self.mission_control_state, super::MissionControlState::Inactive);
             (!valid).then_some(*space)
         }).collect();
         for space in invalid {
@@ -695,10 +695,10 @@ impl Reactor {
                 if Some(wid) == skip {
                     return None;
                 }
-                let window = self.state.windows.window(wid)?;
+                let window = self.windows.window(wid)?;
                 if semantic
                     && let Some(wsid) = window.info.sys_id
-                    && let Some(write) = self.transaction_manager.store.get(&wsid)
+                    && let Some(write) = self.window_tx_store.get(&wsid)
                 {
                     if write.needs_full_retry() {
                         return None;
@@ -712,7 +712,7 @@ impl Reactor {
                         return None;
                     }
                 }
-                let app = self.app_manager.apps.get(&wid.pid)?;
+                let app = self.apps.get(&wid.pid)?;
                 let frame = control.as_ref().map_or(window.frame_monotonic, |control| {
                     control.frame(wid, window.frame_monotonic)
                 });
@@ -749,12 +749,12 @@ impl Reactor {
             gesture,
             active: true,
             identity: identity.clone(),
-            events: self.communication_manager.events_tx.clone(),
+            events: self.channels.events_tx.clone(),
             state: state.clone(),
             display,
             animate,
             scale,
-            store: self.transaction_manager.store.clone(),
+            store: self.window_tx_store.clone(),
             interval: animation_interval(self.config.settings.animation_fps),
             next_sample: None,
             bound,
@@ -1132,26 +1132,25 @@ impl AnimationManager {
             }
 
             let target_frame = target_frame.round();
-            let Some(window) = reactor.state.windows.window(wid) else {
+            let Some(window) = reactor.windows.window(wid) else {
                 continue;
             };
             let current_frame = window.frame_monotonic;
             let window_server_id = window.info.sys_id;
-            let transactions = &reactor.transaction_manager;
-            let write =
-                window_server_id.and_then(|id| transactions.store.get(&id)).unwrap_or_default();
+            let transactions = &reactor.window_tx_store;
+            let write = window_server_id.and_then(|id| transactions.get(&id)).unwrap_or_default();
             if write.covers(target_frame, current_frame) {
                 continue;
             }
-            let Some(app_state) = reactor.app_manager.apps.get(&wid.pid) else {
+            let Some(app_state) = reactor.apps.get(&wid.pid) else {
                 debug!(?wid, "Skipping for window - app no longer exists");
                 continue;
             };
             any_frame_changed = true;
             let txid = window_server_id
-                .map(|wsid| transactions.begin(wsid, target_frame))
+                .map(|wsid| transactions.begin(wsid, Some(target_frame)))
                 .unwrap_or_default();
-            let is_active = reactor.state.windows.workspace_for_window(wid) == Some(active_ws);
+            let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
 
             let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| {
                 is_active && !reactor.layout_manager.layout_engine.is_window_floating(wid)
@@ -1175,7 +1174,7 @@ impl AnimationManager {
                 }
             }
 
-            if let Some(window) = reactor.state.windows.window_mut(wid) {
+            if let Some(window) = reactor.windows.window_mut(wid) {
                 window.frame_monotonic = target_frame;
             }
         }
@@ -1232,9 +1231,9 @@ impl AnimationManager {
             }
 
             let constrained = bounds.is_some()
-                && reactor.state.windows.workspace_for_window(wid) == active
+                && reactor.windows.workspace_for_window(wid) == active
                 && !reactor.layout_manager.layout_engine.is_window_floating(wid);
-            let window_store = &mut reactor.state.windows;
+            let window_store = &mut reactor.windows;
             let Some(window) = window_store.window_mut(wid) else {
                 debug!(?wid, "Skipping layout - window no longer exists");
                 continue;
@@ -1244,7 +1243,7 @@ impl AnimationManager {
             let write = window
                 .info
                 .sys_id
-                .and_then(|id| reactor.transaction_manager.store.get(&id))
+                .and_then(|id| reactor.window_tx_store.get(&id))
                 .unwrap_or_default();
             if !force_frames && write.covers(target_frame, current_frame) {
                 trace!(?wid, ?target_frame, "Skipping redundant instant layout request");
@@ -1274,20 +1273,20 @@ impl AnimationManager {
         }
 
         for ((pid, constrained), (frames, positions)) in per_app {
-            let Some(app_state) = reactor.app_manager.apps.get(&pid) else {
+            let Some(app_state) = reactor.apps.get(&pid) else {
                 debug!(?pid, "Skipping layout update for app - app no longer exists");
                 continue;
             };
 
             let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| constrained));
 
-            let txid = reactor.transaction_manager.store.next_id();
+            let txid = reactor.window_tx_store.next_id();
             for wid in frames.iter().map(|(wid, _)| wid).chain(positions.iter().map(|(wid, _)| wid))
             {
-                if let Some(window) = reactor.state.windows.window(*wid)
+                if let Some(window) = reactor.windows.window(*wid)
                     && let Some(wsid) = window.info.sys_id
                 {
-                    reactor.transaction_manager.store_txid(wsid, txid, window.frame_monotonic);
+                    reactor.window_tx_store.insert(wsid, txid, window.frame_monotonic);
                 }
             }
             let requests = [
@@ -1864,7 +1863,7 @@ mod tests {
         let screen = rect(0., 0., 1000., 800.);
         apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
         let wid = WindowId::new(1, 1);
-        let from = reactor.state.windows.window(wid).unwrap().frame_monotonic;
+        let from = reactor.windows.window(wid).unwrap().frame_monotonic;
         let mut to = from;
         to.origin.x += 100.0;
         reactor.config.settings.animate = true;
@@ -2551,7 +2550,7 @@ mod tests {
         let wid = WindowId::new(1, 1);
         let (sender, mut receiver) = AnimationSender::channel();
         reactor.animation_tx = Some(sender);
-        let handle = reactor.app_manager.apps[&1].handle.clone();
+        let handle = reactor.apps[&1].handle.clone();
         for turn in 0..4 {
             let source = turn % 2;
             let target = 1 - source;
@@ -2625,7 +2624,7 @@ mod tests {
             );
             assert!(window.frame.origin.y >= screens[target].origin.y);
             assert!(window.frame.origin.y < screens[target].max().y);
-            let wsid = reactor.state.windows.window(wid).unwrap().info.sys_id.unwrap();
+            let wsid = reactor.windows.window(wid).unwrap().info.sys_id.unwrap();
             reactor.handle_event(Event::WindowServerAppeared(
                 wsid,
                 spaces[source],
@@ -2685,7 +2684,7 @@ mod tests {
             .control
             .lock()
             .frames
-            .insert(wid, (reactor.app_manager.apps[&1].handle.clone(), frame));
+            .insert(wid, (reactor.apps[&1].handle.clone(), frame));
         let control = Arc::clone(&sender.control);
         reactor.animation_tx = Some(sender);
         for revision in [snapshot.revision, snapshot.revision.saturating_sub(1)] {

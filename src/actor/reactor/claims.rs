@@ -21,12 +21,12 @@ impl Reactor {
         if !flags.is_supported() {
             return Err("Unsupported window claim flags");
         }
-        let wid = self.state.windows.resolve_claim_target(owner, wid).ok_or("Window not found")?;
-        match self.state.windows.claim(wid) {
+        let wid = self.windows.resolve_claim_target(owner, wid).ok_or("Window not found")?;
+        match self.windows.claim(wid) {
             Some(claim) if claim.owner != owner => return Err(OWNED_ELSEWHERE),
             // Flags only affect focus policy, never layout.
             Some(_) => {
-                self.with_claim_focus_policy(|r| r.state.windows.set_claim_flags(wid, flags));
+                self.with_claim_focus_policy(|r| r.windows.set_claim_flags(wid, flags));
                 return Ok(());
             }
             None => {}
@@ -34,15 +34,15 @@ impl Reactor {
         self.with_claim_focus_policy(|reactor| {
             // The owner takes over like a user drag: stop Rift's motion and pending writes.
             reactor.cancel_window_presentations(vec![wid]);
-            if let Some(wsid) = reactor.state.windows.window(wid).and_then(|w| w.info.sys_id) {
-                reactor.transaction_manager.clear_target_for_window(wsid);
+            if let Some(wsid) = reactor.windows.window(wid).and_then(|w| w.info.sys_id) {
+                reactor.window_tx_store.clear_target(&wsid);
             }
-            reactor.state.windows.cancel_transfer(wid);
+            reactor.windows.cancel_transfer(wid);
             // Leave the projection (keeping floating state and the layout slot) before the
             // claim takes the assignment, but arrange only after: no write may target it.
             let mut changes = Changes::default();
             reactor.reconcile_layout_event(&mut changes, LayoutEvent::WindowSuspended(wid));
-            reactor.state.windows.insert_claim(wid, owner, flags);
+            reactor.windows.insert_claim(wid, owner, flags);
             changes.refresh_menu = true;
             reactor.finish(changes, None, None);
         });
@@ -54,8 +54,8 @@ impl Reactor {
         wid: WindowId,
         owner: ClaimOwner,
     ) -> Result<(), &'static str> {
-        let wid = self.state.windows.resolve_claim_target(owner, wid).ok_or("Window not found")?;
-        match self.state.windows.claim(wid) {
+        let wid = self.windows.resolve_claim_target(owner, wid).ok_or("Window not found")?;
+        match self.windows.claim(wid) {
             None => Ok(()),
             Some(claim) if claim.owner != owner => Err(OWNED_ELSEWHERE),
             Some(_) => {
@@ -67,7 +67,7 @@ impl Reactor {
 
     /// The owner's session ended: return all of its windows, arranging each space once.
     pub(crate) fn release_claims(&mut self, owner: ClaimOwner) {
-        let windows = self.state.windows.owner_claims(owner).to_vec();
+        let windows = self.windows.owner_claims(owner).to_vec();
         if !windows.is_empty() {
             self.release_claims_of(windows);
         }
@@ -86,14 +86,14 @@ impl Reactor {
 
     /// Replays normal reconciliation for a released window.
     fn readmit(&mut self, changes: &mut Changes, wid: WindowId) {
-        let Some(claim) = self.state.windows.remove_claim(wid) else {
+        let Some(claim) = self.windows.remove_claim(wid) else {
             return;
         };
         let engine = &mut self.layout_manager.layout_engine;
         if let Some(workspace) =
             claim.workspace().filter(|id| engine.workspaces().workspaces.contains_key(*id))
         {
-            self.state.windows.assign_window_to_workspace(wid, workspace);
+            self.windows.assign_window_to_workspace(wid, workspace);
             // The owner may have changed the claim's destination. Reconcile only
             // at release; an ordinary return keeps its canonical slot untouched.
             for (id, current) in engine.workspaces_mut().workspaces.iter_mut() {
@@ -103,12 +103,12 @@ impl Reactor {
             }
             // Like any external move of a floating window, the owner's geometry is authoritative.
             if engine.is_window_floating(wid)
-                && let Some(window) = self.state.windows.window(wid)
+                && let Some(window) = self.windows.window(wid)
             {
                 engine.store_floating_position(workspace, wid, window.frame_monotonic);
             }
         }
-        if self.state.windows.native_fullscreen_record_for_window(wid).is_some() {
+        if self.windows.native_fullscreen_record_for_window(wid).is_some() {
             // Suspended windows return through native fullscreen recovery.
             self.restore_native_fullscreen(changes, None, wid, None);
             return;
@@ -120,9 +120,9 @@ impl Reactor {
 
     /// Recompute focus-follows-mouse only when the focused window's claim policy changed.
     fn with_claim_focus_policy(&mut self, change: impl FnOnce(&mut Self)) {
-        let suppressed = self.state.windows.suppresses_focus_follows_mouse(self.main_window());
+        let suppressed = self.windows.suppresses_focus_follows_mouse(self.main_window());
         change(self);
-        if suppressed != self.state.windows.suppresses_focus_follows_mouse(self.main_window()) {
+        if suppressed != self.windows.suppresses_focus_follows_mouse(self.main_window()) {
             self.update_focus_follows_mouse_state();
         }
     }

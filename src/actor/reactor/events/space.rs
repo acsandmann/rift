@@ -14,7 +14,6 @@ use crate::sys::window_server::WindowServerId;
 #[derive(Debug)]
 pub(crate) struct SpaceSnapshotAnalysis {
     pub(crate) spaces: Vec<Option<SpaceId>>,
-    pub(crate) authoritative_spaces: Vec<Option<SpaceId>>,
     pub(crate) command_space_only_update: bool,
     pub(crate) invalidates_pending_targets: bool,
 }
@@ -29,17 +28,8 @@ pub(crate) fn analyze_space_snapshot(
     let active_window_membership_changed =
         current.active_window_spaces != incoming.active_window_spaces;
     let spaces = incoming.screens.iter().map(|screen| screen.space).collect();
-    let display_uuids: Vec<Option<String>> =
-        incoming.screens.iter().map(|screen| screen.display_uuid_owned()).collect();
-    let authoritative_spaces: Vec<Option<SpaceId>> = incoming
-        .screens
-        .iter()
-        .map(|screen| screen.space.filter(|space| incoming.active_spaces.contains(space)))
-        .collect();
     let effective_active_spaces = activation_policy
-        .compute_active_spaces(activation_config, &authoritative_spaces, &display_uuids)
-        .into_iter()
-        .flatten()
+        .active_spaces_on_screens(activation_config, &incoming.screens, &incoming.active_spaces)
         .collect();
     let command_space_only_update = !incoming.display_set_changed
         && !incoming.should_force_refresh_layout
@@ -58,7 +48,6 @@ pub(crate) fn analyze_space_snapshot(
         || !incoming.resized_spaces.is_empty();
     SpaceSnapshotAnalysis {
         spaces,
-        authoritative_spaces,
         command_space_only_update,
         invalidates_pending_targets,
     }
@@ -115,11 +104,11 @@ impl Reactor {
         if matches!(kind, SpaceEventKind::Fullscreen) {
             // Departure alone cannot establish entry. Startup recovery uses positive
             // fullscreen appearance/discovery, even if this notification arrives late.
-            if let Some(wid) = self.state.windows.tracked_window_id(wsid) {
+            if let Some(wid) = self.windows.tracked_window_id(wsid) {
                 changes.inventory(wid.pid);
             }
         } else {
-            match self.state.windows.observe_native_departure(
+            match self.windows.observe_native_departure(
                 wsid,
                 sid,
                 resolved_space,
@@ -160,12 +149,12 @@ impl Reactor {
             && let Some(resolved_space) = resolved_space
         {
             if resolved_space != sid {
-                self.state.windows.observe_native_space(
+                self.windows.observe_native_space(
                     wsid,
                     resolved_space,
                     self.active_spaces.contains(&resolved_space),
                 );
-                if let Some(wid) = self.state.windows.tracked_window_id(wsid) {
+                if let Some(wid) = self.windows.tracked_window_id(wsid) {
                     self.reassign_window_to_authoritative_space(
                         changes,
                         wid,
@@ -182,14 +171,14 @@ impl Reactor {
                 return;
             }
 
-            self.state.windows.observe_native_space(wsid, resolved_space, true);
-            self.state.windows.note_window_server_fullscreen_exit(wsid, resolved_space);
+            self.windows.observe_native_space(wsid, resolved_space, true);
+            self.windows.note_window_server_fullscreen_exit(wsid, resolved_space);
         }
 
-        let tracked = self.state.windows.tracked_window_id(wsid);
+        let tracked = self.windows.tracked_window_id(wsid);
         let known = tracked.is_some()
-            || self.state.windows.knows_window_server_id(wsid)
-            || self.state.windows.is_window_server_observed(wsid);
+            || self.windows.knows_window_server_id(wsid)
+            || self.windows.is_window_server_observed(wsid);
         if known && self.is_mission_control_active() {
             return;
         }
@@ -198,11 +187,8 @@ impl Reactor {
                 let size = info.frame.size;
                 let tiny = size.width < 50.0 && size.height < 50.0;
                 let eligible = || {
-                    let app_id = self
-                        .app_manager
-                        .apps
-                        .get(&info.pid)
-                        .and_then(|app| app.info.bundle_id.as_deref());
+                    let app_id =
+                        self.apps.get(&info.pid).and_then(|app| app.info.bundle_id.as_deref());
                     self.layout_manager.layout_engine.app_rules().may_match_size(size, app_id)
                 };
                 if info.layer != 0
@@ -215,13 +201,12 @@ impl Reactor {
                     return;
                 }
             }
-            self.state.windows.mark_window_server_observed(wsid);
+            self.windows.mark_window_server_observed(wsid);
         }
 
         if matches!(kind, SpaceEventKind::Fullscreen) {
             let pid = tracked.map(|wid| wid.pid).or_else(|| {
-                self.state
-                    .windows
+                self.windows
                     .get_window_server_info(wsid)
                     .or(window_server_info)
                     .map(|info| info.pid)
@@ -230,9 +215,7 @@ impl Reactor {
                 return;
             }
             if let Some(wid) =
-                self.state
-                    .windows
-                    .observe_native_fullscreen(wsid, sid, last_known_user_space, pid)
+                self.windows.observe_native_fullscreen(wsid, sid, last_known_user_space, pid)
             {
                 self.reconcile_window_membership(changes, wid, None);
             }
@@ -244,22 +227,21 @@ impl Reactor {
             return;
         }
         if let Some(wid) = tracked {
-            if self.state.windows.native_fullscreen_record_for_window(wid).is_some() {
+            if self.windows.native_fullscreen_record_for_window(wid).is_some() {
                 changes.inventory(wid.pid);
             }
             self.reconcile_native_presence(changes, wsid, sid, wid);
         } else if known {
-            if let Some(pid) =
-                self.state.windows.pending_native_fullscreen_pid_for_window_server_id(wsid)
+            if let Some(pid) = self.windows.pending_native_fullscreen_pid_for_window_server_id(wsid)
             {
                 changes.inventory(pid);
             }
         } else if let Some(window_server_info) = window_server_info {
             self.update_partial_window_server_info(changes, [window_server_info]);
             let pid = window_server_info.pid;
-            if self.app_manager.apps.contains_key(&pid) {
+            if self.apps.contains_key(&pid) {
                 changes.inventory(pid);
-            } else if let Some(wm) = &self.communication_manager.wm_sender
+            } else if let Some(wm) = &self.channels.wm_sender
                 && let Some(app) =
                     objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
                         pid,

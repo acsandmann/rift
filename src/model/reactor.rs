@@ -8,12 +8,7 @@ use crate::model::WindowStore;
 use crate::sys::app::WindowInfo;
 use crate::sys::screen::SpaceId;
 
-/// All mutable domain state is owned by the reactor thread.
-///
-/// Workspace topology is still carried by the layout coordinator during this
-/// migration, but window identity, native-space observations, and workspace
-/// assignments have one explicit owner here. Cross-store operations receive
-/// this store by reference instead of retaining an alias to it.
+/// Compatibility container for Rust callers. Reactor owns its `WindowStore` directly.
 #[derive(Debug, Default)]
 pub struct RiftState {
     pub windows: WindowStore,

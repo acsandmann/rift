@@ -49,7 +49,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use tokio::sync::oneshot;
 use tracing::{debug, instrument, trace, warn};
-use transaction_manager::TransactionId;
 
 use super::input;
 use crate::actor::app::{
@@ -60,16 +59,16 @@ use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::WmEvent;
 use crate::actor::{self, menu_bar, stack_line};
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::Config;
+use crate::common::config::{Config, LayoutMode};
 pub(crate) use crate::layout_engine::WorkspaceDropRequest as OverviewDrop;
 use crate::layout_engine::{self as layout, Direction, LayoutEngine, LayoutEvent};
-use crate::model::RiftState;
+use crate::model::WindowStore;
 use crate::model::app_rules::{AppRuleFrame, AppRulePlacement, AppRuleResize};
 use crate::model::broadcast::{
     BroadcastEvent, BroadcastSender, protocol_window_id, protocol_workspace_id,
 };
 use crate::model::space_activation::{SpaceActivationConfig, SpaceActivationPolicy};
-use crate::model::tx_store::WindowTxStore;
+use crate::model::tx_store::{TransactionId, WindowTxStore};
 use crate::model::window_store::NativeFullscreenTransition;
 use crate::sys::event::MouseState;
 use crate::sys::executor::Executor;
@@ -385,9 +384,9 @@ pub struct Reactor {
     pub config: Config,
     pub one_space: bool,
     pub(crate) binding_mode: String,
-    app_manager: managers::AppManager,
+    apps: HashMap<pid_t, AppState>,
     layout_manager: managers::LayoutManager,
-    pub(crate) state: RiftState,
+    pub(crate) windows: WindowStore,
     space_state: ForwardedSpaceState,
     // Presentation geometry survives empty/dormant topology samples; it is not ownership evidence.
     last_screen_frames: HashMap<SpaceId, CGRect>,
@@ -401,16 +400,21 @@ pub struct Reactor {
     mouse_inventory_hit: Option<WindowServerId>,
     drag_manager: managers::DragManager,
     workspace_switch_manager: managers::WorkspaceSwitchManager,
-    recording_manager: managers::RecordingManager,
-    communication_manager: managers::CommunicationManager,
-    notification_manager: managers::NotificationManager,
-    transaction_manager: transaction_manager::TransactionManager,
-    menu_manager: managers::MenuManager,
-    mission_control_manager: managers::MissionControlManager,
+    record: Record,
+    channels: managers::Channels,
+    last_sls_notification_ids: Vec<u32>,
+    last_layout_modes_by_space: HashMap<SpaceId, LayoutMode>,
+    window_notify_tx: Option<crate::actor::window_notify::Sender>,
+    window_tx_store: WindowTxStore,
+    menu_state: MenuState,
+    menu_tx: Option<menu_bar::Sender>,
+    last_menu_projection_signature: Option<u64>,
+    mission_control_state: MissionControlState,
     window_inventory_manager: managers::WindowInventoryManager,
-    refocus_manager: managers::RefocusManager,
+    stale_cleanup_state: StaleCleanupState,
+    refocus_state: RefocusState,
     suppress_auto_workspace_switch_until_input: bool,
-    pending_space_change_manager: managers::PendingSpaceChangeManager,
+    pending_space_change: Option<ForwardedSpaceState>,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
     startup_ready: Option<oneshot::Sender<()>>,
@@ -451,10 +455,10 @@ impl Reactor {
         );
         reactor.startup_ready = Some(ready_tx);
         reactor.drag_manager.native_motion_active = native_motion_active;
-        reactor.communication_manager.input_tx = Some(input_tx);
-        reactor.menu_manager.menu_tx = Some(menu_tx);
-        reactor.communication_manager.stack_line_tx = Some(stack_line_tx);
-        reactor.communication_manager.events_tx = Some(events_tx_clone.clone());
+        reactor.channels.input_tx = Some(input_tx);
+        reactor.menu_tx = Some(menu_tx);
+        reactor.channels.stack_line_tx = Some(stack_line_tx);
+        reactor.channels.events_tx = Some(events_tx_clone.clone());
         let query_handle = ReactorQueryHandle::new(events_tx_clone.clone());
         thread::Builder::new()
             .name("reactor".to_string())
@@ -483,12 +487,12 @@ impl Reactor {
             config: config.clone(),
             one_space,
             binding_mode: "default".into(),
-            app_manager: managers::AppManager::new(),
+            apps: HashMap::default(),
             layout_manager: managers::LayoutManager {
                 layout_engine,
                 parking_occluders: Default::default(),
             },
-            state: RiftState::default(),
+            windows: WindowStore::default(),
             space_state: ForwardedSpaceState::default(),
             last_screen_frames: HashMap::default(),
             space_activation_policy: SpaceActivationPolicy::new(),
@@ -510,41 +514,31 @@ impl Reactor {
                 active_workspace_switch: None,
                 pending_workspace_switch_origin: None,
             },
-            recording_manager: managers::RecordingManager { record },
-            communication_manager: managers::CommunicationManager {
+            record,
+            channels: managers::Channels {
                 input_tx: None,
                 stack_line_tx: None,
                 event_broadcaster: broadcast_tx,
                 wm_sender: None,
                 events_tx: None,
             },
-            notification_manager: managers::NotificationManager {
-                last_sls_notification_ids: Vec::new(),
-                last_layout_modes_by_space: HashMap::default(),
-                window_notify_tx,
-            },
-            transaction_manager: transaction_manager::TransactionManager::new(window_tx_store),
-            menu_manager: managers::MenuManager {
-                menu_state: MenuState::Closed,
-                menu_tx: None,
-                last_projection_signature: None,
-            },
-            mission_control_manager: managers::MissionControlManager {
-                mission_control_state: MissionControlState::Inactive,
-            },
+            last_sls_notification_ids: Vec::new(),
+            last_layout_modes_by_space: HashMap::default(),
+            window_notify_tx,
+            window_tx_store,
+            menu_state: MenuState::Closed,
+            menu_tx: None,
+            last_menu_projection_signature: None,
+            mission_control_state: MissionControlState::Inactive,
             window_inventory_manager: managers::WindowInventoryManager {
                 next_request_id: 0,
                 in_flight: HashMap::default(),
                 pending: HashSet::default(),
             },
-            refocus_manager: managers::RefocusManager {
-                stale_cleanup_state: StaleCleanupState::Enabled,
-                refocus_state: RefocusState::None,
-            },
+            stale_cleanup_state: StaleCleanupState::Enabled,
+            refocus_state: RefocusState::None,
             suppress_auto_workspace_switch_until_input: false,
-            pending_space_change_manager: managers::PendingSpaceChangeManager {
-                pending_space_change: None,
-            },
+            pending_space_change: None,
             spaces_tx: None,
             topology_guard: Default::default(),
             transient_focus: Default::default(),
@@ -561,16 +555,6 @@ impl Reactor {
             native_tab_successor: None,
         };
         reactor
-    }
-
-    fn set_active_spaces(&mut self, spaces: &[Option<SpaceId>]) {
-        self.active_spaces.clear();
-        for space in spaces.iter().flatten().copied() {
-            self.active_spaces.insert(space);
-        }
-        self.layout_manager
-            .parking_occluders
-            .retire(&self.space_state.screens, &self.active_spaces);
     }
 
     fn is_space_active(&self, space: SpaceId) -> bool { self.active_spaces.contains(&space) }
@@ -604,26 +588,26 @@ impl Reactor {
     }
 
     fn window_needs_inventory(&self, wid: WindowId) -> bool {
-        self.state.windows.window(wid).is_none_or(|window| {
+        self.windows.window(wid).is_none_or(|window| {
             // A rejected window is stale only if it now passes the normal
             // eligibility checks. Minimized, rule-excluded, and heuristic-
             // excluded windows must not trigger an AX scan just for focus.
             !window.is_admitted()
                 && window.manage_override != Some(false)
                 && utils::compute_window_info_manageability(&window.info, |wsid| {
-                    self.state.windows.get_window_server_info(wsid)
+                    self.windows.get_window_server_info(wsid)
                 })
         })
     }
 
     fn app_needs_window_inventory(&self, pid: pid_t) -> bool {
-        let mut windows = self.state.windows.window_ids_for_pid(pid).peekable();
+        let mut windows = self.windows.window_ids_for_pid(pid).peekable();
         if windows.peek().is_none() {
             return true;
         }
         let mut has_stale_window = false;
         for wid in windows {
-            if self.state.windows.window(wid).is_some_and(WindowState::is_admitted) {
+            if self.windows.window(wid).is_some_and(WindowState::is_admitted) {
                 return false;
             }
             has_stale_window |= self.window_needs_inventory(wid);
@@ -633,14 +617,14 @@ impl Reactor {
 
     fn request_window_inventory(&mut self, pid: pid_t) {
         if self.refreshes_blocked()
-            || self.pending_space_change_manager.pending_space_change.is_some()
+            || self.pending_space_change.is_some()
             || self.window_inventory_manager.in_flight.contains_key(&pid)
         {
             self.window_inventory_manager.pending.insert(pid);
             return;
         }
 
-        let Some(app) = self.app_manager.apps.get(&pid) else {
+        let Some(app) = self.apps.get(&pid) else {
             self.window_inventory_manager.pending.remove(&pid);
             return;
         };
@@ -674,7 +658,7 @@ impl Reactor {
 
         let accepted = successful
             && !self.refreshes_blocked()
-            && self.pending_space_change_manager.pending_space_change.is_none()
+            && self.pending_space_change.is_none()
             && token.topology_revision == self.space_state.revision;
         if !accepted && successful {
             self.window_inventory_manager.pending.insert(pid);
@@ -694,14 +678,6 @@ impl Reactor {
             default_disable: self.config.settings.default_disable,
             one_space: self.one_space,
         }
-    }
-
-    fn display_uuids_for_current_screens(&self) -> Vec<Option<String>> {
-        self.space_state
-            .screens
-            .iter()
-            .map(|screen| screen.display_uuid_owned())
-            .collect()
     }
 
     #[cfg(test)]
@@ -724,16 +700,12 @@ impl Reactor {
         let _ = self
             .layout_manager
             .layout_engine
-            .handle_event(&mut self.state.windows, LayoutEvent::SpaceExposed(space, size));
+            .handle_event(&mut self.windows, LayoutEvent::SpaceExposed(space, size));
         self.layout_manager.layout_engine.update_space_display(space, display);
     }
 
-    fn recompute_and_set_active_spaces(
-        &mut self,
-        changes: &mut Changes,
-        spaces: &[Option<SpaceId>],
-    ) {
-        let previous = self.set_active_spaces_from_snapshot(spaces);
+    fn recompute_and_set_active_spaces_from_current_screens(&mut self, changes: &mut Changes) {
+        let previous = self.set_active_spaces_from_snapshot();
         if previous != self.active_spaces {
             self.handle_active_space_change(changes, &previous);
             self.reconcile_authoritative_active_window_snapshot(
@@ -746,29 +718,19 @@ impl Reactor {
         }
     }
 
-    fn set_active_spaces_from_snapshot(&mut self, spaces: &[Option<SpaceId>]) -> HashSet<SpaceId> {
+    fn set_active_spaces_from_snapshot(&mut self) -> HashSet<SpaceId> {
         let cfg = self.activation_cfg();
-        let display_uuids = self.display_uuids_for_current_screens();
-        let active_spaces =
-            self.space_activation_policy.compute_active_spaces(cfg, spaces, &display_uuids);
         let previous = self.active_spaces.clone();
-        self.set_active_spaces(&active_spaces);
+        self.active_spaces.clear();
+        self.active_spaces.extend(self.space_activation_policy.active_spaces_on_screens(
+            cfg,
+            &self.space_state.screens,
+            &self.space_state.active_spaces,
+        ));
+        self.layout_manager
+            .parking_occluders
+            .retire(&self.space_state.screens, &self.active_spaces);
         previous
-    }
-
-    fn recompute_and_set_active_spaces_from_current_screens(&mut self, changes: &mut Changes) {
-        let raw_spaces = self.authoritative_spaces_for_current_screens();
-        self.recompute_and_set_active_spaces(changes, &raw_spaces);
-    }
-
-    fn authoritative_spaces_for_current_screens(&self) -> Vec<Option<SpaceId>> {
-        self.space_state
-            .screens
-            .iter()
-            .map(|screen| {
-                screen.space.filter(|space| self.space_state.active_spaces.contains(space))
-            })
-            .collect()
     }
 
     fn handle_active_space_change(&mut self, changes: &mut Changes, previous: &HashSet<SpaceId>) {
@@ -793,17 +755,17 @@ impl Reactor {
             if !activated.contains(&space) {
                 continue;
             }
-            let Some(wid) = self.state.windows.tracked_window_id(wsid) else {
+            let Some(wid) = self.windows.tracked_window_id(wsid) else {
                 continue;
             };
-            if !self.state.windows.can_reconcile_admission(wid) {
+            if !self.windows.can_reconcile_admission(wid) {
                 continue;
             }
             windows_by_pid.entry(wid.pid).or_default().push(wid);
         }
 
         for (pid, window_ids) in windows_by_pid {
-            let Some(app_state) = self.app_manager.apps.get(&pid) else {
+            let Some(app_state) = self.apps.get(&pid) else {
                 continue;
             };
 
@@ -818,7 +780,7 @@ impl Reactor {
     }
 
     fn defer_native_space_move(&mut self, wsid: WindowServerId, space: SpaceId) -> bool {
-        let Some(wid) = self.state.windows.tracked_window_id(wsid) else {
+        let Some(wid) = self.windows.tracked_window_id(wsid) else {
             return false;
         };
         if self.is_known_fullscreen_window(wsid)
@@ -826,9 +788,7 @@ impl Reactor {
         {
             return false;
         }
-        self.state
-            .windows
-            .observe_native_space(wsid, space, self.is_space_active(space));
+        self.windows.observe_native_space(wsid, space, self.is_space_active(space));
         self.request_space_snapshot();
         true
     }
@@ -856,13 +816,13 @@ impl Reactor {
             return;
         }
         for &(wsid, observed) in &active_windows {
-            if let Some(window) = self.state.windows.tracked_window_id(wsid)
+            if let Some(window) = self.windows.tracked_window_id(wsid)
                 && let Some(operation) =
-                    self.state.windows.record(window).and_then(|record| record.pending_transfer())
+                    self.windows.record(window).and_then(|record| record.pending_transfer())
                 && self.space_state.membership_complete
                 && Some(operation.requested_space) == observed
             {
-                self.state.windows.confirm_transfer(
+                self.windows.confirm_transfer(
                     window,
                     operation.generation,
                     self.space_state.revision,
@@ -874,10 +834,9 @@ impl Reactor {
             .iter()
             .map(|&(wsid, observed)| {
                 let pending = self
-                    .state
                     .windows
                     .tracked_window_id(wsid)
-                    .and_then(|wid| self.state.windows.record(wid))
+                    .and_then(|wid| self.windows.record(wid))
                     .and_then(|record| record.pending_transfer())
                     .is_some();
                 (
@@ -890,17 +849,16 @@ impl Reactor {
                 )
             })
             .collect();
-        let missing = self.state.windows.reconcile_native_snapshot(
+        let missing = self.windows.reconcile_native_snapshot(
             self.layout_manager.layout_engine.workspaces(),
             &native,
             &self.active_spaces,
         );
         for wsid in missing {
             if self
-                .state
                 .windows
                 .tracked_window_id(wsid)
-                .and_then(|wid| self.state.windows.record(wid))
+                .and_then(|wid| self.windows.record(wid))
                 .and_then(|record| record.pending_transfer())
                 .is_some()
             {
@@ -915,12 +873,11 @@ impl Reactor {
             };
             if let Some(fullscreen) = resolved.filter(|space| self.is_fullscreen_space(*space)) {
                 let user = self
-                    .state
                     .windows
                     .tracked_window_id(wsid)
                     .and_then(|wid| self.assigned_space_for_window_id(wid));
                 if let Some(wid) =
-                    self.state.windows.observe_native_fullscreen(wsid, fullscreen, user, None)
+                    self.windows.observe_native_fullscreen(wsid, fullscreen, user, None)
                 {
                     self.reconcile_window_membership(changes, wid, None);
                 }
@@ -949,7 +906,7 @@ impl Reactor {
             if inactive_target.is_none() && !self.space_state.fullscreen_spaces.is_empty() {
                 continue;
             }
-            if let Some((wid, target)) = self.state.windows.reconcile_native_absence(
+            if let Some((wid, target)) = self.windows.reconcile_native_absence(
                 self.layout_manager.layout_engine.workspaces(),
                 wsid,
                 &self.active_spaces,
@@ -979,17 +936,17 @@ impl Reactor {
     }
 
     fn is_login_window_pid(&self, pid: pid_t) -> bool {
-        self.app_manager.apps.get(&pid).and_then(|a| a.info.bundle_id.as_deref())
+        self.apps.get(&pid).and_then(|a| a.info.bundle_id.as_deref())
             == Some("com.apple.loginwindow")
     }
 
     fn clear_pending_hidden_window_targets(&self) {
-        for (wid, window) in self.state.windows.iter_windows() {
+        for (wid, window) in self.windows.iter_windows() {
             if self.hidden_assigned_space_for_window_id(wid).is_none() {
                 continue;
             }
             if let Some(wsid) = window.info.sys_id {
-                self.transaction_manager.clear_target_for_window(wsid);
+                self.window_tx_store.clear_target(&wsid);
             }
         }
     }
@@ -1004,13 +961,13 @@ impl Reactor {
         !self.is_in_drag()
             && !self.is_mission_control_active()
             && !self.refreshes_blocked()
-            && self.state.windows.is_admitted(window)
-            && self.state.windows.can_place_window(window)
+            && self.windows.is_admitted(window)
+            && self.windows.can_place_window(window)
     }
 
     fn can_start_native_drag(&self, window: WindowId, frame: CGRect) -> bool {
         self.can_start_drag(window)
-            && (self.communication_manager.events_tx.is_none()
+            && (self.channels.events_tx.is_none()
                 || (crate::sys::event::get_mouse_state() == Some(MouseState::Down)
                     && window_server::current_cursor_location()
                         .is_ok_and(|point| super::drag::contains(frame, point, 12.0))))
@@ -1020,12 +977,12 @@ impl Reactor {
         self.cancel_window_presentations(vec![window]);
         self.layout_manager
             .layout_engine
-            .forget_native_layout_for_window(&self.state.windows, window);
-        self.state.windows.cancel_transfer(window);
-        if let Some(window) = self.state.windows.window_mut(window) {
+            .forget_native_layout_for_window(&self.windows, window);
+        self.windows.cancel_transfer(window);
+        if let Some(window) = self.windows.window_mut(window) {
             window.frame_monotonic = frame;
             if let Some(server) = window.info.sys_id {
-                self.transaction_manager.invalidate_for_window(server);
+                self.window_tx_store.begin(server, None);
             }
         }
     }
@@ -1053,10 +1010,7 @@ impl Reactor {
     }
 
     fn is_mission_control_active(&self) -> bool {
-        matches!(
-            self.mission_control_manager.mission_control_state,
-            MissionControlState::Active
-        )
+        matches!(self.mission_control_state, MissionControlState::Active)
     }
 
     async fn run(mut reactor: Reactor, events: Receiver) {
@@ -1161,11 +1115,11 @@ impl Reactor {
             Event::BindingModeChanged { mode } => {
                 if self.binding_mode != mode {
                     let previous_mode = std::mem::replace(&mut self.binding_mode, mode.clone());
-                    if let Some(tx) = &self.menu_manager.menu_tx {
+                    if let Some(tx) = &self.menu_tx {
                         tx.send(menu_bar::Event::BindingModeChanged(mode.clone()));
                     }
                     let _ = self
-                        .communication_manager
+                        .channels
                         .event_broadcaster
                         .send(BroadcastEvent::BindingModeChanged { previous_mode, mode });
                 }
@@ -1190,7 +1144,7 @@ impl Reactor {
             }
             Event::MouseMoved(wsid) => {
                 self.suppress_auto_workspace_switch_until_input = false;
-                if let Some(window) = self.state.windows.tracked_window_id(wsid)
+                if let Some(window) = self.windows.tracked_window_id(wsid)
                     && (self.main_window() == Some(window)
                         || crate::sys::app::is_own_window_focused(window))
                     && self.layout_manager.layout_engine.focused_window() == Some(window)
@@ -1215,7 +1169,7 @@ impl Reactor {
         self.handle_event(event);
         #[cfg(any(test, debug_assertions))]
         if !high_frequency {
-            self.state.windows.debug_assert_invariants();
+            self.windows.debug_assert_invariants();
         }
     }
 
@@ -1311,11 +1265,7 @@ impl Reactor {
     /// A sample older than the accepted model, a topology invalidation, or a held newer
     /// sample can no longer be committed.
     fn space_revision_superseded(&self, revision: u64) -> bool {
-        let held = self
-            .pending_space_change_manager
-            .pending_space_change
-            .as_ref()
-            .map_or(0, |pending| pending.revision);
+        let held = self.pending_space_change.as_ref().map_or(0, |pending| pending.revision);
         revision
             < self
                 .space_state
@@ -1328,7 +1278,7 @@ impl Reactor {
     /// sample dropped before commit would orphan the workspaces keyed by its old Space ids.
     /// Geometry and membership are not carried: the next admitted sample owns them.
     fn carry_superseded_space_deltas(&mut self, stale: ForwardedSpaceState) {
-        let slot = &mut self.pending_space_change_manager.pending_space_change;
+        let slot = &mut self.pending_space_change;
         *slot = Some(match slot.take() {
             None => stale,
             Some(held) if held.revision < stale.revision => {
@@ -1339,9 +1289,7 @@ impl Reactor {
     }
 
     fn defer_window_inventory_refresh(&mut self) {
-        self.window_inventory_manager
-            .pending
-            .extend(self.app_manager.apps.keys().copied());
+        self.window_inventory_manager.pending.extend(self.apps.keys().copied());
     }
 
     fn flush_deferred_window_inventory_refresh(&mut self) {
@@ -1367,7 +1315,7 @@ impl Reactor {
         self.expire_focus(Instant::now());
         if matches!(event, Event::KeyboardInput) {
             self.suppress_auto_workspace_switch_until_input = false;
-            self.recording_manager.record.on_event(&event);
+            self.record.on_event(&event);
             return;
         }
         if matches!(event, Event::DragMotion(..)) {
@@ -1386,13 +1334,13 @@ impl Reactor {
         let may_make_ready = matches!(&event, Event::SpaceStateChanged(_));
         let previously_focused_window = self.main_window();
         let claim_suppressed_ffm =
-            self.state.windows.suppresses_focus_follows_mouse(previously_focused_window);
+            self.windows.suppresses_focus_follows_mouse(previously_focused_window);
         let mut changes = Changes::default();
         let error = self.dispatch(event, &mut changes).err();
         changes.refresh_notifications |= transient_count != self.transient_focus.windows.len();
         let focused_window = self.main_window();
-        changes.refresh_ffm |= claim_suppressed_ffm
-            != self.state.windows.suppresses_focus_follows_mouse(focused_window);
+        changes.refresh_ffm |=
+            claim_suppressed_ffm != self.windows.suppresses_focus_follows_mouse(focused_window);
         let ready_space = if error.is_none() && may_make_ready && self.startup_ready.is_some() {
             self.default_query_space()
                 .filter(|space| self.space_state.screen_by_space(*space).is_some())
@@ -1417,14 +1365,14 @@ impl Reactor {
 
     fn dispatch(&mut self, mut event: Event, changes: &mut Changes) -> anyhow::Result<()> {
         if let Event::AppActorExited(pid, handle) = &event {
-            if !self.app_manager.apps.get(pid).is_some_and(|app| app.handle.same_actor(handle)) {
+            if !self.apps.get(pid).is_some_and(|app| app.handle.same_actor(handle)) {
                 return Ok(());
             }
             event = Event::ApplicationThreadTerminated(*pid);
         }
         match &event {
             Event::ApplicationTerminated(pid) => {
-                let windows = self.state.windows.window_ids_for_pid(*pid).collect();
+                let windows = self.windows.window_ids_for_pid(*pid).collect();
                 self.cancel_window_presentations(windows);
             }
             Event::SpaceStateChanged(snapshot)
@@ -1443,7 +1391,7 @@ impl Reactor {
                 if !matches!(event, Event::SpaceStateChanged(_)) {
                     self.focus_input();
                 }
-                let windows = self.state.windows.iter_windows().map(|(wid, _)| wid).collect();
+                let windows = self.windows.iter_windows().map(|(wid, _)| wid).collect();
                 self.cancel_window_presentations(windows);
             }
             _ => {}
@@ -1476,7 +1424,7 @@ impl Reactor {
             self.commit_presentations();
         }
         self.log_event(&event);
-        self.recording_manager.record.on_event(&event);
+        self.record.on_event(&event);
 
         // Wake/unlock produces synthetic activation notifications as loginwindow
         // yields focus back to the pre-sleep application. Only real input makes
@@ -1517,8 +1465,12 @@ impl Reactor {
 
         // Reject before updating focus or inventory state.
         if let Event::ApplicationLaunched { pid, handle, .. } = &event
-            && self.app_manager.reject_duplicate(*pid, handle)
+            && let Some(existing) = self.apps.get(pid)
         {
+            tracing::error!(pid, "Duplicate app actor registration; retaining original actor");
+            if !existing.handle.same_actor(handle) {
+                _ = handle.send(Request::Terminate);
+            }
             return Ok(());
         }
 
@@ -1541,9 +1493,9 @@ impl Reactor {
             } => {
                 let _ = (is_frontmost, main_window);
                 self.forget_window_inventory(pid);
-                self.app_manager.apps.insert(pid, AppState { info, handle });
+                self.apps.insert(pid, AppState { info, handle });
                 if self.spaces_tx.is_some()
-                    && let Some(app) = self.app_manager.apps.get_mut(&pid)
+                    && let Some(app) = self.apps.get_mut(&pid)
                 {
                     app.handle.set_topology_authority(
                         &self.topology_guard,
@@ -1574,7 +1526,7 @@ impl Reactor {
                 self.forget_window_inventory(pid);
                 self.clear_menu_state_for_pid(pid);
                 self.retire_app_windows(changes, pid);
-                changes.refresh_menu |= self.app_manager.apps.remove(&pid).is_some();
+                changes.refresh_menu |= self.apps.remove(&pid).is_some();
                 return Ok(());
             }
             Event::ApplicationMainWindowChanged(pid, window, _)
@@ -1593,12 +1545,12 @@ impl Reactor {
                     // AX admission can leave the previous main window cached.
                     // AXMainWindow can be missing or point to an unmanaged overlay.
                     // Only fall back when there is a single admitted window.
-                    let activation_window = if self.state.windows.has_pending_window_for_pid(pid) {
+                    let activation_window = if self.windows.has_pending_window_for_pid(pid) {
                         None
                     } else {
                         self.main_window_tracker
                             .app_main_window(pid)
-                            .filter(|wid| self.state.windows.is_admitted(*wid))
+                            .filter(|wid| self.windows.is_admitted(*wid))
                             .or_else(|| self.sole_admitted_window(pid))
                     };
                     if self.accept_resolved_activation(
@@ -1627,7 +1579,7 @@ impl Reactor {
                 }
                 self.clear_menu_state_for_non_owner(pid);
                 if !self.is_login_window_pid(pid) {
-                    if let Some(app) = self.app_manager.apps.get(&pid) {
+                    if let Some(app) = self.apps.get(&pid) {
                         let _ = app.handle.send(Request::ApplicationGloballyActivated(pid));
                     }
                     // Recover missing/stale inventory, but leave apps with only
@@ -1648,7 +1600,7 @@ impl Reactor {
                     // fast path as well, without rescanning excluded windows.
                     self.request_window_inventory(window.pid);
                 }
-                if self.state.windows.contains_window(window)
+                if self.windows.contains_window(window)
                     && self.is_space_active(reported_space)
                     && self.space_state.screen_by_space(reported_space).is_some()
                 {
@@ -1666,8 +1618,8 @@ impl Reactor {
                     if previous_native_focus.is_some_and(|previous| {
                         previous.pid == window.pid
                             && previous != window
-                            && self.state.windows.contains_window(previous)
-                            && !self.state.windows.is_temporarily_unavailable(previous)
+                            && self.windows.contains_window(previous)
+                            && !self.windows.is_temporarily_unavailable(previous)
                     }) {
                         if self.auto_switch_to_window_workspace(changes, Some(window)) {
                             return Ok(());
@@ -1676,12 +1628,12 @@ impl Reactor {
                 }
                 if self.layout_manager.layout_engine.focused_window() == Some(window) {
                     changes.space(reported_space).tabs_changed = true;
-                    if let Some(input_tx) = &self.communication_manager.input_tx {
+                    if let Some(input_tx) = &self.channels.input_tx {
                         _ = input_tx.send(crate::actor::input::Request::EnforceHidden);
                     }
                     return Ok(());
                 }
-                if selection != Some(Quiet::No) || !self.state.windows.contains_window(window) {
+                if selection != Some(Quiet::No) || !self.windows.contains_window(window) {
                     return Ok(());
                 }
                 if self.is_space_active(reported_space) {
@@ -1695,7 +1647,7 @@ impl Reactor {
             Event::RegisterSenders { wm, spaces, topology_guard } => {
                 self.spaces_tx = Some(spaces);
                 self.topology_guard = topology_guard;
-                for app in self.app_manager.apps.values_mut() {
+                for app in self.apps.values_mut() {
                     app.handle.set_topology_authority(
                         &self.topology_guard,
                         self.space_state
@@ -1703,7 +1655,7 @@ impl Reactor {
                             .saturating_sub(u64::from(!self.space_state.authoritative)),
                     );
                 }
-                self.communication_manager.wm_sender = Some(wm);
+                self.channels.wm_sender = Some(wm);
                 return Ok(());
             }
             Event::WindowInventoryRefreshRequested(pid) => {
@@ -1744,7 +1696,7 @@ impl Reactor {
                     return Ok(());
                 }
 
-                if self.state.windows.suspend_fullscreen_ax_identity(wid) {
+                if self.windows.suspend_fullscreen_ax_identity(wid) {
                     self.reconcile_window_membership(changes, wid, None);
                 } else {
                     self.close_window(changes, wid);
@@ -1753,8 +1705,8 @@ impl Reactor {
                 return Ok(());
             }
             Event::WindowClosed(wsid) => {
-                let Some(wid) = self.state.windows.tracked_window_id(wsid) else {
-                    self.state.windows.remove_window_server_state(wsid);
+                let Some(wid) = self.windows.tracked_window_id(wsid) else {
+                    self.windows.remove_window_server_state(wsid);
                     return Ok(());
                 };
                 if self.retain_native_tab_slot_on_departure(wid) {
@@ -1769,7 +1721,7 @@ impl Reactor {
                 // WindowServer hidden/unhidden means ordered out/in, not AX
                 // minimization or application hiding. Keep lifecycle suspension
                 // independent of this native visibility evidence.
-                if let Some(pid) = self.state.windows.observe_native_visibility(wsid, visible) {
+                if let Some(pid) = self.windows.observe_native_visibility(wsid, visible) {
                     self.request_window_inventory(pid);
                 }
                 return Ok(());
@@ -1790,7 +1742,7 @@ impl Reactor {
                 {
                     return Ok(());
                 }
-                let tracked_window = self.state.windows.tracked_window_id(wsid);
+                let tracked_window = self.windows.tracked_window_id(wsid);
                 if matches!(kind, SpaceEventKind::User)
                     && tracked_window
                         .is_some_and(|wid| self.retain_native_tab_slot_on_departure(wid))
@@ -1812,7 +1764,7 @@ impl Reactor {
             }
             Event::WindowServerAppeared(wsid, sid, kind) => {
                 let resolved = self.resolve_native_space(wsid, Some(sid));
-                let tracked_window = self.state.windows.tracked_window_id(wsid);
+                let tracked_window = self.windows.tracked_window_id(wsid);
                 let check_tiny = self.layout_manager.layout_engine.app_rules().has_size_rules();
                 let queried = window_server::get_window_appearance(wsid, check_tiny)
                     .filter(|(info, _, _)| tracked_window.is_none_or(|wid| wid.pid == info.pid));
@@ -1820,8 +1772,8 @@ impl Reactor {
                     let space = resolved.unwrap_or(sid);
                     self.transient_focus.native(info.id, info.pid, space, native);
                     if let Some(wid) = tracked_window {
-                        self.state.windows.track_window_server_info(info);
-                        if let Some(window) = self.state.windows.window_mut(wid) {
+                        self.windows.track_window_server_info(info);
+                        if let Some(window) = self.windows.window_mut(wid) {
                             window.info.ignores_mouse_events = info.attributes.ignores_events();
                             self.transient_focus.ax(wsid, info.pid, &window.info, space);
                         }
@@ -1861,8 +1813,8 @@ impl Reactor {
                 return Ok(());
             }
             Event::WindowFrameWriteFailed(wid, txid) => {
-                if let Some(server) = self.state.windows.window(wid).and_then(|w| w.info.sys_id) {
-                    self.transaction_manager.store.fail(server, txid);
+                if let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) {
+                    self.window_tx_store.fail(server, txid);
                 }
                 // Retry on the next arrange pass. A busy app must not drive its own retry loop.
                 return Ok(());
@@ -1877,18 +1829,18 @@ impl Reactor {
                 // target so the next layout can re-park the window.
                 if !requested.0
                     && mouse_state != Some(MouseState::Down)
-                    && let Some(window) = self.state.windows.window(wid)
+                    && let Some(window) = self.windows.window(wid)
                     && let Some(wsid) = window.info.sys_id
-                    && let Some(write) = self.transaction_manager.store.get(&wsid)
+                    && let Some(write) = self.window_tx_store.get(&wsid)
                     && last_seen == Some(write.txid)
                     && write.target().is_some_and(|target| !new_frame.same_as(target))
                     && self.hidden_assigned_space_for_window_id(wid).is_some()
                 {
-                    self.transaction_manager.clear_target_for_window(wsid);
+                    self.window_tx_store.clear_target(&wsid);
                 }
                 let needs_layout = window_workflow::frame_change_needs_layout(
-                    &mut self.state,
-                    &self.transaction_manager,
+                    &mut self.windows,
+                    &self.window_tx_store,
                     wid,
                     new_frame,
                     last_seen,
@@ -1909,7 +1861,6 @@ impl Reactor {
                     return Ok(());
                 }
                 let (server_id, old_frame) = self
-                    .state
                     .windows
                     .window(wid)
                     .map(|window| (window.info.sys_id, window.frame_monotonic))
@@ -1997,11 +1948,11 @@ impl Reactor {
             }
             Event::WindowTitleChanged(wid, new_title) => {
                 if self.config.settings.ui.stack_line.enabled
-                    && let Some(tx) = &self.communication_manager.stack_line_tx
+                    && let Some(tx) = &self.channels.stack_line_tx
                 {
                     tx.send(stack_line::Event::TitleChanged(wid, new_title.clone()));
                 }
-                if let Some(window) = self.state.windows.window_mut(wid)
+                if let Some(window) = self.windows.window_mut(wid)
                     && window.info.title != new_title
                 {
                     let old_title = std::mem::replace(&mut window.info.title, new_title.clone());
@@ -2063,7 +2014,7 @@ impl Reactor {
                     return Ok(());
                 }
                 let source = self.window_id_under_cursor().and_then(|window| {
-                    let state = self.state.windows.window(window)?;
+                    let state = self.windows.window(window)?;
                     self.can_start_drag(window).then_some((
                         window,
                         state.frame_monotonic,
@@ -2126,14 +2077,14 @@ impl Reactor {
                 }
                 self.store_current_floating_positions(space);
                 let mut response = self.layout_manager.layout_engine.activate_workspace(
-                    &mut self.state.windows,
+                    &mut self.windows,
                     space,
                     workspace,
                     window,
                 );
                 if window.is_some() {
                     self.layout_manager.layout_engine.commit_workspace_focus(
-                        &mut self.state.windows,
+                        &mut self.windows,
                         space,
                         response.focus_window,
                     );
@@ -2175,7 +2126,7 @@ impl Reactor {
                 return Ok(());
             }
             Event::OverviewDrop { intent, reply } => {
-                let source = self.state.windows.workspace_for_window(intent.window);
+                let source = self.windows.workspace_for_window(intent.window);
                 let destination = self
                     .layout_manager
                     .layout_engine
@@ -2183,8 +2134,8 @@ impl Reactor {
                     .workspaces
                     .get(intent.workspace)
                     .map(|ws| ws.space);
-                let valid = self.state.windows.window(intent.window).is_some_and(|window| {
-                    self.state.windows.is_admitted(intent.window)
+                let valid = self.windows.window(intent.window).is_some_and(|window| {
+                    self.windows.is_admitted(intent.window)
                         && window.info.is_standard
                         && !window.info.is_minimized
                 }) && source.zip(destination).is_some_and(|(source, destination)| {
@@ -2202,7 +2153,7 @@ impl Reactor {
                     && self
                         .layout_manager
                         .layout_engine
-                        .relocate_window_with_drop(&mut self.state.windows, &intent);
+                        .relocate_window_with_drop(&mut self.windows, &intent);
                 let _ = reply.send(changed);
                 if !changed {
                     return Ok(());
@@ -2227,8 +2178,7 @@ impl Reactor {
                             .find(|s| s.space == Some(source_space))
                             .map(|s| s.frame)
                             .unwrap_or(destination);
-                        let mut frame =
-                            self.state.windows.window(intent.window).unwrap().frame_monotonic;
+                        let mut frame = self.windows.window(intent.window).unwrap().frame_monotonic;
                         frame.origin.x += destination.origin.x - source.origin.x;
                         frame.origin.y += destination.origin.y - source.origin.y;
                         frame
@@ -2242,20 +2192,20 @@ impl Reactor {
                 return Ok(());
             }
             Event::MenuOpened(pid) => {
-                system_workflow::handle_menu_opened(&mut self.menu_manager, pid);
+                system_workflow::handle_menu_opened(&mut self.menu_state, pid);
                 changes.refresh_ffm = true;
                 return Ok(());
             }
             Event::MenuClosed(pid) => {
                 changes.refresh_ffm |=
-                    system_workflow::handle_menu_closed(&mut self.menu_manager, pid);
+                    system_workflow::handle_menu_closed(&mut self.menu_state, pid);
                 return Ok(());
             }
             Event::MouseMoved(wsid) => {
                 if self.transient_blocks_mouse_focus() {
                     return Ok(());
                 }
-                let window = self.state.windows.tracked_window_id(wsid);
+                let window = self.windows.tracked_window_id(wsid);
                 if self
                     .focus
                     .pending()
@@ -2270,7 +2220,6 @@ impl Reactor {
                     self.mouse_inventory_hit = Some(wsid);
                     trace!(?wsid, "Mouse hit window missing from inventory");
                     if let Some(info) = self
-                        .state
                         .windows
                         .get_window_server_info(wsid)
                         .or_else(|| window_server::get_window(wsid))
@@ -2283,7 +2232,7 @@ impl Reactor {
                 }
                 self.mouse_inventory_hit = None;
                 let active_space = window.and_then(|window| {
-                    self.state.windows.window(window).and_then(|state| {
+                    self.windows.window(window).and_then(|state| {
                         self.best_space_for_window(&state.frame_monotonic, state.info.sys_id)
                             .filter(|space| self.is_space_active(*space))
                             .or_else(|| {
@@ -2395,7 +2344,7 @@ impl Reactor {
                 return Ok(());
             }
             Event::Command(Command::Reactor(ReactorCommand::OpenSettings)) => {
-                if let Some(tx) = &self.menu_manager.menu_tx {
+                if let Some(tx) = &self.menu_tx {
                     tx.send(menu_bar::Event::OpenSettings);
                 }
             }
@@ -2408,7 +2357,7 @@ impl Reactor {
             Event::Command(Command::Reactor(ReactorCommand::SaveAndExit)) => {
                 if let Err(error) = self.layout_manager.layout_engine.save_current_layout(
                     crate::common::config::restore_file(),
-                    &self.state.windows,
+                    &self.windows,
                     self.active_display_space(),
                 ) {
                     tracing::error!("Could not save master file: {error}");
@@ -2422,7 +2371,7 @@ impl Reactor {
             Event::Command(Command::Reactor(ReactorCommand::SaveLayout { path })) => {
                 self.layout_manager.layout_engine.save_current_layout(
                     path.clone(),
-                    &self.state.windows,
+                    &self.windows,
                     self.active_display_space(),
                 )?;
                 tracing::info!(path = %path.display(), "Saved layout");
@@ -2444,7 +2393,7 @@ impl Reactor {
                     path,
                     request,
                     &visible,
-                    &mut self.state.windows,
+                    &mut self.windows,
                     &self.config.settings.layout,
                 );
                 match report {
@@ -2455,7 +2404,7 @@ impl Reactor {
                                 self.layout_manager.layout_engine.is_window_floating(window);
                             let source = if floating { to } else { from };
                             if floating {
-                                self.state.windows.clear_floating_display_geometry(window);
+                                self.windows.clear_floating_display_geometry(window);
                             }
                             let source = self.space_state.screen_by_space(source).map(|s| s.frame);
                             self.request_window_transfer(changes, window, to, source);
@@ -2485,7 +2434,7 @@ impl Reactor {
                 return Ok(());
             }
             Event::Command(Command::Reactor(ReactorCommand::BindingMode(mode))) => {
-                if let Some(input_tx) = &self.communication_manager.input_tx {
+                if let Some(input_tx) = &self.channels.input_tx {
                     input_tx.send(input::Request::SetBindingMode(mode));
                 }
             }
@@ -2509,10 +2458,8 @@ impl Reactor {
             }
             Event::Command(Command::Reactor(ReactorCommand::CloseWindow { window_server_id })) => {
                 let server = window_server_id.map(WindowServerId::new);
-                let target = server.map_or_else(
-                    || self.main_window(),
-                    |id| self.state.windows.tracked_window_id(id),
-                );
+                let target = server
+                    .map_or_else(|| self.main_window(), |id| self.windows.tracked_window_id(id));
                 if let Some(window) = target {
                     self.request_close_window(window.pid, server);
                 } else {
@@ -2527,7 +2474,7 @@ impl Reactor {
                 let window_id = WindowId::new(window_id.pid, window_id.idx);
                 let window_server_id = window_server_id.map(WindowServerId::new);
                 let resolved_space = self.best_space_for_window_id(window_id).or_else(|| {
-                    self.state.windows.window(window_id).and_then(|window| {
+                    self.windows.window(window_id).and_then(|window| {
                         self.best_space_for_window(&window.frame_monotonic, window.info.sys_id)
                     })
                 });
@@ -2555,7 +2502,7 @@ impl Reactor {
                     return Ok(());
                 }
                 let command_space = self.workspace_command_space();
-                let windows = &self.state.windows;
+                let windows = &self.windows;
                 let workspaces = self.layout_manager.layout_engine.workspaces();
                 let resolved_window = match window_id {
                     Some(index) => workspaces.resolve_window_index(
@@ -2667,7 +2614,7 @@ impl Reactor {
                     }
                     let response =
                         self.layout_manager.layout_engine.move_active_workspace_to_space(
-                            &mut self.state.windows,
+                            &mut self.windows,
                             source_space,
                             target_space,
                             target_screen.frame.size,
@@ -2678,7 +2625,7 @@ impl Reactor {
 
                 self.store_current_floating_positions(source_space);
                 let response = self.layout_manager.layout_engine.move_active_workspace_to_space(
-                    &mut self.state.windows,
+                    &mut self.windows,
                     source_space,
                     target_space,
                     target_screen.frame.size,
@@ -2717,7 +2664,7 @@ impl Reactor {
         let button = crate::actor::drag::MouseButton::Left;
         let event = Event::MouseUp(button);
         self.log_event(&event);
-        self.recording_manager.record.on_event(&event);
+        self.record.on_event(&event);
         self.suppress_auto_workspace_switch_until_input = false;
         self.reconcile_mouse_up(changes, button);
     }
@@ -2789,20 +2736,19 @@ impl Reactor {
         if self.refreshes_blocked()
             || (interactive && !self.is_in_drag())
             || (self.is_dragging_window(window) && !interactive)
-            || !self.state.windows.can_place_window(window)
+            || !self.windows.can_place_window(window)
         {
             return false;
         }
-        let Some(app) = self.app_manager.apps.get(&window.pid) else {
+        let Some(app) = self.apps.get(&window.pid) else {
             return false;
         };
         if !app.handle.can_write_frames() {
             return false;
         }
-        let window_server_id =
-            self.state.windows.window(window).and_then(|window| window.info.sys_id);
+        let window_server_id = self.windows.window(window).and_then(|window| window.info.sys_id);
         let transaction = if let Some(window_server_id) = window_server_id {
-            self.transaction_manager.begin(window_server_id, frame)
+            self.window_tx_store.begin(window_server_id, Some(frame))
         } else {
             TransactionId::default()
         };
@@ -2833,7 +2779,7 @@ impl Reactor {
     }
 
     fn send_app_request(&self, pid: pid_t, request: Request) {
-        if let Some(app) = self.app_manager.apps.get(&pid)
+        if let Some(app) = self.apps.get(&pid)
             && let Err(error) = app.handle.send(request)
         {
             warn!(pid, %error, "failed to send application request");
@@ -2842,18 +2788,18 @@ impl Reactor {
 
     fn update_service_config(&mut self) {
         let config = &self.config;
-        if let Some(tx) = &self.communication_manager.stack_line_tx
+        if let Some(tx) = &self.channels.stack_line_tx
             && let Err(error) = tx.try_send(stack_line::Event::ConfigUpdated(config.clone()))
         {
             warn!(%error, "failed to update stack line config");
         }
-        if let Some(tx) = &self.menu_manager.menu_tx
+        if let Some(tx) = &self.menu_tx
             && let Err(error) =
                 tx.try_send(menu_bar::Event::ConfigUpdated(Box::new(config.clone())))
         {
             warn!(%error, "failed to update menu bar config");
         }
-        if let Some(wm) = &self.communication_manager.wm_sender {
+        if let Some(wm) = &self.channels.wm_sender {
             wm.send(WmEvent::ConfigUpdated(config.clone()));
         }
     }
@@ -2866,9 +2812,9 @@ impl Reactor {
     ) {
         if self.focus.pending().is_some_and(|intent| {
             (intent.pointer && self.transient_blocks_mouse_focus())
-                || !self.state.windows.contains_window(intent.window)
-                || (intent.pointer && self.state.windows.is_temporarily_unavailable(intent.window))
-                || self.state.windows.is_window_native_fullscreen_suspended(intent.window)
+                || !self.windows.contains_window(intent.window)
+                || (intent.pointer && self.windows.is_temporarily_unavailable(intent.window))
+                || self.windows.is_window_native_fullscreen_suspended(intent.window)
                 || intent.space.is_some_and(|space| !self.is_space_active(space))
         }) {
             self.cancel_focus();
@@ -2943,7 +2889,7 @@ impl Reactor {
             let overview = changes.overview_activation.and_then(|(space, _, selected, stamp)| {
                 let (target, _) = focus.focus_window?;
                 (selected.is_none_or(|selected| selected == target)
-                    && self.app_manager.apps.contains_key(&target.pid))
+                    && self.apps.contains_key(&target.pid))
                 .then_some((space, stamp))
             });
             covered_focus = overview.is_some();
@@ -2960,15 +2906,14 @@ impl Reactor {
         }
 
         if let Some((_, workspace, window, stamp)) = changes.overview_activation
-            && let Some(wm) = &self.communication_manager.wm_sender
+            && let Some(wm) = &self.channels.wm_sender
         {
             let frames = self
-                .state
                 .windows
                 .workspace_windows(workspace)
                 .into_iter()
                 .filter_map(|id| {
-                    let state = self.state.windows.window(id)?;
+                    let state = self.windows.window(id)?;
                     (state.is_admitted() && !state.info.is_minimized && state.info.is_standard)
                         .then_some((id, state.frame_monotonic))
                 })
@@ -2991,7 +2936,7 @@ impl Reactor {
             || focused_window.is_some()
             || layout_changed)
             && self.config.settings.ui.mission_control.enabled
-            && let Some(wm) = &self.communication_manager.wm_sender
+            && let Some(wm) = &self.channels.wm_sender
         {
             wm.send(crate::actor::wm_controller::WmEvent::OverviewChanged);
         }
@@ -3012,10 +2957,10 @@ impl Reactor {
                 .or_else(|| self.space_state.screen_by_space(space).map(|screen| screen.frame));
             let from = self
                 .main_window()
-                .and_then(|wid| self.state.windows.window(wid))
+                .and_then(|wid| self.windows.window(wid))
                 .map(|window| window.frame_monotonic);
             if let Some(to) = to
-                && let Some(input_tx) = &self.communication_manager.input_tx
+                && let Some(input_tx) = &self.channels.input_tx
             {
                 _ = input_tx.send(crate::actor::input::Request::WarpRelative {
                     from,
@@ -3030,7 +2975,6 @@ impl Reactor {
 
         if changes.refresh_notifications {
             let mut ids: Vec<u32> = self
-                .state
                 .windows
                 .iter_tracked_window_server_ids()
                 .chain(self.transient_focus.windows.keys().copied())
@@ -3039,10 +2983,10 @@ impl Reactor {
             ids.sort_unstable();
             ids.dedup();
 
-            if ids != self.notification_manager.last_sls_notification_ids {
+            if ids != self.last_sls_notification_ids {
                 crate::sys::window_notify::update_window_notifications(&ids);
 
-                self.notification_manager.last_sls_notification_ids = ids;
+                self.last_sls_notification_ids = ids;
             }
         }
         if changes.refresh_ffm {
@@ -3051,7 +2995,7 @@ impl Reactor {
         if layout_modes_may_have_changed || arrange {
             self.update_event_tap_layout_mode();
         }
-        if changes.has_publications() && !self.communication_manager.event_broadcaster.is_closed() {
+        if changes.has_publications() && !self.channels.event_broadcaster.is_closed() {
             for screen in &self.space_state.screens {
                 let Some(space) = screen.space else { continue };
                 let change = changes.for_space(space);
@@ -3095,15 +3039,15 @@ impl Reactor {
     }
 
     fn create_window_data(&self, window_id: WindowId) -> Option<RuntimeWindowData> {
-        let window_state = self.state.windows.window(window_id)?;
-        let externally_managed = self.state.windows.is_claimed(window_id);
-        if (!self.state.windows.is_admitted(window_id)
-            || self.state.windows.is_temporarily_unavailable(window_id))
+        let window_state = self.windows.window(window_id)?;
+        let externally_managed = self.windows.is_claimed(window_id);
+        if (!self.windows.is_admitted(window_id)
+            || self.windows.is_temporarily_unavailable(window_id))
             && !externally_managed
         {
             return None;
         }
-        let app = self.app_manager.apps.get(&window_id.pid)?;
+        let app = self.apps.get(&window_id.pid)?;
 
         let app_name = app.info.localized_name.clone();
         let bundle_id = app.info.bundle_id.clone();
@@ -3130,7 +3074,7 @@ impl Reactor {
         changes: &mut Changes,
         ws_info: Vec<WindowServerInfo>,
     ) {
-        self.state.windows.clear_visible_windows();
+        self.windows.clear_visible_windows();
         self.update_partial_window_server_info(changes, ws_info);
     }
 
@@ -3140,9 +3084,8 @@ impl Reactor {
         ws_info: impl IntoIterator<Item = WindowServerInfo>,
     ) {
         for info in ws_info {
-            if let Some(wid) = self.state.windows.observe_native_window(info) {
+            if let Some(wid) = self.windows.observe_native_window(info) {
                 let presence = self
-                    .state
                     .windows
                     .native_space(wid)
                     .or_else(|| self.assigned_space_for_window_id(wid));
@@ -3160,7 +3103,7 @@ impl Reactor {
             return;
         }
 
-        let pids: Vec<_> = self.app_manager.apps.keys().copied().collect();
+        let pids: Vec<_> = self.apps.keys().copied().collect();
         for pid in pids {
             if !self
                 .window_inventory_manager
@@ -3176,7 +3119,6 @@ impl Reactor {
     /// Recover confirmed exits once, retaining the record while AX is unavailable.
     fn reconcile_native_fullscreen_exits(&mut self, changes: &mut Changes, query_membership: bool) {
         let exits: Vec<_> = self
-            .state
             .windows
             .iter_native_fullscreen_records()
             .filter(|record| {
@@ -3200,7 +3142,7 @@ impl Reactor {
                     {
                         // macOS can replace a fullscreen Space during display churn
                         // without the window ever returning to normal management.
-                        self.state.windows.observe_native_fullscreen(
+                        self.windows.observe_native_fullscreen(
                             wsid,
                             space,
                             record.last_known_user_space,
@@ -3219,9 +3161,7 @@ impl Reactor {
                         continue;
                     }
                     if membership.len() == 1 {
-                        self.state
-                            .windows
-                            .note_fullscreen_exit(record.current_window_id, membership[0]);
+                        self.windows.note_fullscreen_exit(record.current_window_id, membership[0]);
                     }
                 }
             }
@@ -3246,7 +3186,7 @@ impl Reactor {
         preserve_missing_assignments: bool,
         invalidated_spaces: &[SpaceId],
     ) {
-        self.refocus_manager.stale_cleanup_state = if spaces.iter().all(|space| space.is_none()) {
+        self.stale_cleanup_state = if spaces.iter().all(|space| space.is_none()) {
             StaleCleanupState::Suppressed
         } else {
             StaleCleanupState::Enabled
@@ -3280,7 +3220,7 @@ impl Reactor {
 
     fn publish_space_changes(&self, space: SpaceId, change: SpaceChange) {
         if (!change.workspace_changed && !change.windows_changed)
-            || self.communication_manager.event_broadcaster.is_closed()
+            || self.channels.event_broadcaster.is_closed()
         {
             return;
         }
@@ -3304,7 +3244,7 @@ impl Reactor {
         if change.windows_changed {
             let windows = engine
                 .workspaces()
-                .windows_in_active_workspace(&self.state.windows, space)
+                .windows_in_active_workspace(&self.windows, space)
                 .iter()
                 .map(WindowId::to_debug_string)
                 .collect();
@@ -3320,7 +3260,7 @@ impl Reactor {
 
     fn publish(&self, event: BroadcastEvent) {
         trace!(kind = ?event.kind(), "Publishing reactor state");
-        self.communication_manager.event_broadcaster.send(event);
+        self.channels.event_broadcaster.send(event);
     }
 
     fn broadcast_window_title_changed(
@@ -3393,7 +3333,7 @@ impl Reactor {
         kind: rift_protocol::EventKind,
         frames: Option<&[(WindowId, CGRect)]>,
     ) {
-        if !self.communication_manager.event_broadcaster.is_closed()
+        if !self.channels.event_broadcaster.is_closed()
             && self.is_space_active(space)
             && let Some(workspace_id) =
                 self.layout_manager.layout_engine.workspaces().active_workspace(space)
@@ -3438,7 +3378,7 @@ impl Reactor {
             return;
         }
 
-        let app_info = match self.app_manager.apps.get(&window_id.pid) {
+        let app_info = match self.apps.get(&window_id.pid) {
             Some(app_state) => app_state.info.clone(),
             None => return,
         };
@@ -3451,14 +3391,14 @@ impl Reactor {
         changes: &mut Changes,
         mut space_state: ForwardedSpaceState,
     ) {
-        if let Some(pending) = self.pending_space_change_manager.pending_space_change.take() {
+        if let Some(pending) = self.pending_space_change.take() {
             // Keep accepted display continuity while the virtual model is deferred.
             // Geometry and membership always come from the newest revision.
             space_state = topology_workflow::merge_space_deltas(pending, space_state);
         }
         if self.is_mission_control_active() {
             self.space_state.authoritative = false;
-            self.pending_space_change_manager.pending_space_change = Some(space_state);
+            self.pending_space_change = Some(space_state);
             return;
         }
         let analysis = topology_workflow::analyze_space_snapshot(
@@ -3504,14 +3444,14 @@ impl Reactor {
             // Retry exhaustion is not evidence of ownership. SpacesActor owns paced
             // resampling; retain the logical model until membership is observable.
             self.space_state.authoritative = false;
-            self.pending_space_change_manager.pending_space_change = Some(space_state);
+            self.pending_space_change = Some(space_state);
             return;
         }
         self.space_state.revision = space_state.revision;
-        self.state.windows.accept_topology_revision(space_state.revision);
+        self.windows.accept_topology_revision(space_state.revision);
         self.space_state.authoritative = true;
         if self.spaces_tx.is_some() {
-            for app in self.app_manager.apps.values_mut() {
+            for app in self.apps.values_mut() {
                 app.handle.set_topology_authority(&self.topology_guard, space_state.revision);
             }
         }
@@ -3536,7 +3476,6 @@ impl Reactor {
         let activation_config = self.activation_cfg();
         let topology_workflow::SpaceSnapshotAnalysis {
             spaces,
-            authoritative_spaces,
             command_space_only_update,
             invalidates_pending_targets,
         } = analysis;
@@ -3550,14 +3489,14 @@ impl Reactor {
             })
             .collect::<Vec<_>>();
         self.layout_manager.layout_engine.resolve_saved_spaces(
-            &mut self.state.windows,
+            &mut self.windows,
             &current_display_spaces,
             screens.len(),
             &display_space_ids,
         );
 
         let empty = HashMap::default();
-        self.state.windows.note_fullscreen_exits(
+        self.windows.note_fullscreen_exits(
             &fullscreen_spaces,
             &destroyed_spaces,
             if membership_complete {
@@ -3592,18 +3531,18 @@ impl Reactor {
         self.space_state.display_space_ids = display_space_ids;
 
         if screens.is_empty() {
-            self.refocus_manager.stale_cleanup_state = StaleCleanupState::Suppressed;
+            self.stale_cleanup_state = StaleCleanupState::Suppressed;
             if !self.space_state.screens.is_empty() {
                 self.space_state.screens.clear();
                 self.expose_all_spaces();
             }
-            self.recompute_and_set_active_spaces(changes, &[]);
+            self.recompute_and_set_active_spaces_from_current_screens(changes);
             self.update_complete_window_server_info(changes, Vec::new());
             self.try_apply_pending_space_change(changes);
             return;
         }
 
-        self.refocus_manager.stale_cleanup_state = StaleCleanupState::Enabled;
+        self.stale_cleanup_state = StaleCleanupState::Enabled;
         let previous_screens = std::mem::replace(&mut self.space_state.screens, screens);
         self.layout_manager
             .parking_occluders
@@ -3620,7 +3559,7 @@ impl Reactor {
             self.clear_pending_hidden_window_targets();
         }
         if display_set_changed || !space_remaps.is_empty() {
-            self.state.windows.resume_deferred_transfers();
+            self.windows.resume_deferred_transfers();
         }
         // Without structural change only a display whose Space changed is arranged,
         // and nothing for one now showing a fullscreen Space.
@@ -3655,11 +3594,9 @@ impl Reactor {
                 self.last_screen_frames.insert(space, frame);
             }
             self.space_activation_policy.on_space_remapped(previous_space, space);
-            self.layout_manager.layout_engine.remap_space(
-                &mut self.state.windows,
-                previous_space,
-                space,
-            );
+            self.layout_manager
+                .layout_engine
+                .remap_space(&mut self.windows, previous_space, space);
         }
         if display_count == 1 {
             self.layout_manager
@@ -3678,7 +3615,7 @@ impl Reactor {
         }
         self.space_activation_policy
             .on_spaces_updated(activation_config, &self.space_state.screens);
-        let previously_active = self.set_active_spaces_from_snapshot(&authoritative_spaces);
+        let previously_active = self.set_active_spaces_from_snapshot();
         let engine = &self.layout_manager.layout_engine;
         let mut refits = Vec::new();
         for screen in &self.space_state.screens {
@@ -3725,25 +3662,20 @@ impl Reactor {
             if engine.workspaces().workspace_space(workspace) != Some(space) {
                 continue;
             }
-            for window in self.state.windows.workspace_windows(workspace) {
+            for window in self.windows.workspace_windows(workspace) {
                 if !engine.is_window_floating(window)
-                    || self.state.windows.native_fullscreen_record_for_window(window).is_some()
+                    || self.windows.native_fullscreen_record_for_window(window).is_some()
                 {
                     continue;
                 }
                 if let Some(frame) = engine.get_floating_position(workspace, window).or_else(|| {
-                    self.state
-                        .windows
+                    self.windows
                         .can_place_window(window)
-                        .then(|| self.state.windows.record(window)?.frame())
+                        .then(|| self.windows.record(window)?.frame())
                         .flatten()
                 }) {
-                    let projected = self.state.windows.project_floating_frame(
-                        window,
-                        frame,
-                        Some(source),
-                        target,
-                    );
+                    let projected =
+                        self.windows.project_floating_frame(window, frame, Some(source), target);
                     if projected != frame {
                         engine.store_floating_position(workspace, window, projected);
                         changes.arrange(Some(space), Presentation::Animated);
@@ -3972,11 +3904,10 @@ impl Reactor {
         if preserve_membership {
             let engine = &self.layout_manager.layout_engine;
             let intents: Vec<_> = self
-                .state
                 .windows
                 .iter_workspace_assignments()
                 .filter_map(|(window, assignment)| {
-                    let record = self.state.windows.record(window)?;
+                    let record = self.windows.record(window)?;
                     let target = engine.workspaces().workspaces.get(assignment)?.space;
                     // Native membership will reassign windows from a lost local desktop.
                     if self.is_dragging_window(window) || lost_local_desktops.contains(&target) {
@@ -4001,7 +3932,7 @@ impl Reactor {
                 .collect();
             for (window, target, frame) in intents {
                 // Unknown membership preserves intent without issuing a speculative write.
-                self.state.windows.request_transfer(window, frame, target, false);
+                self.windows.request_transfer(window, frame, target, false);
             }
         }
     }
@@ -4048,7 +3979,7 @@ impl Reactor {
             .map(|screen| screen.frame)
             .or_else(|| self.last_screen_frames.get(&source).copied());
         let response = self.layout_manager.layout_engine.transfer_workspace(
-            &mut self.state.windows,
+            &mut self.windows,
             id,
             target,
             screen.frame.size,
@@ -4084,25 +4015,24 @@ impl Reactor {
             .map(|screen| screen.frame);
         let engine = &self.layout_manager.layout_engine;
         let frame = self
-            .state
             .windows
             .workspace_for_window(window)
             .filter(|_| engine.is_window_floating(window))
             .and_then(|workspace| engine.get_floating_position(workspace, window))
-            .or_else(|| self.state.windows.record(window)?.frame())
+            .or_else(|| self.windows.record(window)?.frame())
             .map(|frame| {
                 screen.map_or(frame, |screen| {
                     self.frame_on_display(window, frame, source_frame, screen)
                 })
             });
         let available = screen.is_some()
-            && self.state.windows.can_place_window(window)
+            && self.windows.can_place_window(window)
             && !self.refreshes_blocked()
             && !self.is_mission_control_active();
         if available
             && !self.is_in_drag()
             && self.layout_manager.layout_engine.workspaces().is_window_in_active_workspace(
-                &self.state.windows,
+                &self.windows,
                 target,
                 window,
             )
@@ -4111,7 +4041,7 @@ impl Reactor {
                 != crate::common::config::LayoutMode::Floating
         {
             // The destination tile is calculated once from the fully reconciled model.
-            self.state.windows.request_transfer(window, None, target, true);
+            self.windows.request_transfer(window, None, target, true);
             changes.arrange(Some(target), Presentation::Animated);
             changes.transfer_tile(window, target, frame);
         } else {
@@ -4127,12 +4057,12 @@ impl Reactor {
         available: bool,
         bounds: Option<managers::ScrollingDisplayBounds>,
     ) -> bool {
-        if self.state.windows.request_transfer(window, frame, target, available)
+        if self.windows.request_transfer(window, frame, target, available)
             && let Some(frame) = frame
         {
             self.cancel_window_presentations(vec![window]);
             self.layout_manager.layout_engine.prepare_window_placement(
-                &mut self.state.windows,
+                &mut self.windows,
                 window,
                 frame,
             );
@@ -4147,11 +4077,10 @@ impl Reactor {
         }
         if self.space_state.membership_complete {
             let pending: Vec<_> = self
-                .state
                 .windows
                 .iter_windows()
                 .filter_map(|(window, _)| {
-                    let record = self.state.windows.record(window)?;
+                    let record = self.windows.record(window)?;
                     let operation = record.pending_transfer()?;
                     let target = operation.requested_space;
                     Some((window, target, operation))
@@ -4160,7 +4089,6 @@ impl Reactor {
             for (window, target, operation) in pending {
                 let available = self.is_space_active(target);
                 let observed = self
-                    .state
                     .windows
                     .record(window)
                     .and_then(|record| record.window_server_id())
@@ -4168,7 +4096,7 @@ impl Reactor {
                 let was_unavailable =
                     operation.status == crate::model::window_store::TransferStatus::Unavailable;
                 if observed == Some(target) {
-                    self.state.windows.confirm_transfer(
+                    self.windows.confirm_transfer(
                         window,
                         operation.generation,
                         self.space_state.revision,
@@ -4177,11 +4105,8 @@ impl Reactor {
                 } else if !changes
                     .tiled_transfers()
                     .any(|(planned, space, _)| planned == window && space == target)
-                    && let Some(operation) = self.state.windows.advance_transfer(
-                        window,
-                        self.space_state.revision,
-                        available,
-                    )
+                    && let Some(operation) =
+                        self.windows.advance_transfer(window, self.space_state.revision, available)
                     && let Some(frame) = operation.requested_frame
                 {
                     if let Some(screen) = self.space_state.screen_by_space(target) {
@@ -4192,9 +4117,9 @@ impl Reactor {
                         } else {
                             frame
                         };
-                        self.state.windows.request_transfer(window, Some(frame), target, true);
+                        self.windows.request_transfer(window, Some(frame), target, true);
                         self.layout_manager.layout_engine.prepare_window_placement(
-                            &mut self.state.windows,
+                            &mut self.windows,
                             window,
                             frame,
                         );
@@ -4210,7 +4135,7 @@ impl Reactor {
         if self.is_mission_control_active() {
             return;
         }
-        if let Some(pending) = self.pending_space_change_manager.pending_space_change.take() {
+        if let Some(pending) = self.pending_space_change.take() {
             // Re-enter the same admission/commit path: valid pending snapshots can
             // release a hold, while superseded ones stay pending for their deltas.
             self.reconcile_space_snapshot(changes, pending);
@@ -4229,32 +4154,26 @@ impl Reactor {
         for (wid, info) in &mut new {
             self.replace_native_tab(*wid, info);
         }
-        let app_info =
-            app_info.or_else(|| self.app_manager.apps.get(&pid).map(|app| app.info.clone()));
+        let app_info = app_info.or_else(|| self.apps.get(&pid).map(|app| app.info.clone()));
         // AX can observe a native move before the display callback. It may refresh
         // window metadata, but existing workspace ownership comes from the snapshot.
         // Resolve each native identity once for this inventory observation.
         let mut native_spaces = HashMap::default();
         let mut fullscreen_observations = HashMap::default();
         for wsid in self
-            .state
             .windows
             .window_ids_for_pid(pid)
-            .filter_map(|wid| self.state.windows.record(wid)?.window_server_id())
+            .filter_map(|wid| self.windows.record(wid)?.window_server_id())
             .chain(new.iter().filter_map(|(_, info)| info.sys_id))
         {
             native_spaces.entry(wsid).or_insert_with(|| {
-                let recovering = self
-                    .state
-                    .windows
-                    .native_fullscreen_record_for_window_server_id(wsid)
-                    .is_some()
-                    || self
-                        .state
-                        .windows
-                        .pending_native_fullscreen_record_for_window_server_id(wsid)
-                        .is_some();
-                if recovering || self.state.windows.tracked_window_id(wsid).is_none() {
+                let recovering =
+                    self.windows.native_fullscreen_record_for_window_server_id(wsid).is_some()
+                        || self
+                            .windows
+                            .pending_native_fullscreen_record_for_window_server_id(wsid)
+                            .is_some();
+                if recovering || self.windows.tracked_window_id(wsid).is_none() {
                     // Multiple memberships are transitional, even if one is a
                     // user Space. Do not let the generic user-Space preference
                     // turn contradictory evidence into a completed exit.
@@ -4271,9 +4190,7 @@ impl Reactor {
                         fullscreen_observations.insert(wsid, space);
                     }
                     live.or_else(|| {
-                        (!recovering)
-                            .then(|| self.state.windows.window_server_space(wsid))
-                            .flatten()
+                        (!recovering).then(|| self.windows.window_server_space(wsid)).flatten()
                     })
                 } else {
                     self.resolve_native_space(
@@ -4283,10 +4200,9 @@ impl Reactor {
                 }
             });
         }
-        if self.state.windows.window_ids_for_pid(pid).any(|wid| {
+        if self.windows.window_ids_for_pid(pid).any(|wid| {
             let assigned = self.assigned_space_for_window_id(wid);
             let native = self
-                .state
                 .windows
                 .record(wid)
                 .and_then(|record| record.window_server_id())
@@ -4298,22 +4214,19 @@ impl Reactor {
         // A returned native identity protects its previous AX key until rekeying.
         let observed = known_visible.iter().copied().chain(new.iter().flat_map(|(wid, info)| {
             std::iter::once(*wid)
-                .chain(info.sys_id.and_then(|wsid| self.state.windows.tracked_window_id(wsid)))
+                .chain(info.sys_id.and_then(|wsid| self.windows.tracked_window_id(wsid)))
         }));
-        let retired = if matches!(
-            self.refocus_manager.stale_cleanup_state,
-            StaleCleanupState::Suppressed
-        ) || self.is_mission_control_active()
+        let retired = if matches!(self.stale_cleanup_state, StaleCleanupState::Suppressed)
+            || self.is_mission_control_active()
             || self.is_in_drag()
         {
             Vec::new()
         } else {
-            self.state.windows.inventory_retirements(
+            self.windows.inventory_retirements(
                 pid,
                 observed,
                 |wid| {
-                    self.state
-                        .windows
+                    self.windows
                         .record(wid)
                         .and_then(|record| record.window_server_id())
                         .and_then(|wsid| native_spaces[&wsid])
@@ -4351,35 +4264,30 @@ impl Reactor {
         for (wsid, space) in fullscreen_observations {
             if self.is_fullscreen_space(space) {
                 let user = self
-                    .state
                     .windows
                     .tracked_window_id(wsid)
                     .and_then(|window| self.assigned_space_for_window_id(window));
                 if let Some(window) =
-                    self.state.windows.observe_native_fullscreen(wsid, space, user, Some(pid))
+                    self.windows.observe_native_fullscreen(wsid, space, user, Some(pid))
                 {
                     self.reconcile_window_membership(changes, window, None);
                 }
-            } else if let Some(window) = self.state.windows.tracked_window_id(wsid) {
-                self.state
-                    .windows
-                    .observe_native_space(wsid, space, self.is_space_active(space));
+            } else if let Some(window) = self.windows.tracked_window_id(wsid) {
+                self.windows.observe_native_space(wsid, space, self.is_space_active(space));
                 self.restore_native_fullscreen(changes, Some(wsid), window, Some(space));
             }
         }
         self.reconcile_native_fullscreen_exits(changes, false);
         let has_admitted_windows = new_window_ids
             .iter()
-            .any(|wid| self.state.windows.window(*wid).is_some_and(WindowState::is_admitted));
+            .any(|wid| self.windows.window(*wid).is_some_and(WindowState::is_admitted));
 
         let window_spaces = self
-            .state
             .windows
             .window_ids_for_pid(pid)
-            .filter(|wid| self.state.windows.contains_window(*wid))
+            .filter(|wid| self.windows.contains_window(*wid))
             .map(|wid| {
                 let native = self
-                    .state
                     .windows
                     .record(wid)
                     .and_then(|record| record.window_server_id())
@@ -4388,7 +4296,7 @@ impl Reactor {
             })
             .collect();
         self.transient_focus.windows.retain(|id, t| {
-            t.native || t.pid != pid || self.state.windows.tracked_window_id(*id).is_some()
+            t.native || t.pid != pid || self.windows.tracked_window_id(*id).is_some()
         });
         let active_spaces = self
             .space_state
@@ -4453,7 +4361,12 @@ impl Reactor {
     }
 
     fn drag_scene(&self, source: WindowId, space: SpaceId) -> crate::actor::drag::DragScene {
-        interaction_workflow::build_drag_scene(&self.state, &self.layout_manager, source, space)
+        interaction_workflow::build_drag_scene(
+            &self.windows,
+            &self.layout_manager.layout_engine,
+            source,
+            space,
+        )
     }
 
     fn resolve_drag_preview(&mut self) {
@@ -4523,7 +4436,7 @@ impl Reactor {
     #[cfg(test)]
     fn ensure_active_drag(&mut self, wid: WindowId, frame: &CGRect) {
         if self.drag_manager.actor.source().is_none_or(|source| source.window != wid) {
-            let server_id = self.state.windows.window(wid).and_then(|window| window.info.sys_id);
+            let server_id = self.windows.window(wid).and_then(|window| window.info.sys_id);
             let origin_space = self.best_space_for_window(frame, server_id);
             self.drag_manager.actor.begin_native(
                 crate::actor::drag::DragSource {
@@ -4549,7 +4462,7 @@ impl Reactor {
         _frame: &CGRect,
     ) -> Option<SpaceId> {
         let wsid = window_server_id?;
-        let wid = self.state.windows.tracked_window_id(wsid)?;
+        let wid = self.windows.tracked_window_id(wsid)?;
         let assigned_space = self.assigned_space_for_window_id(wid)?;
         if !self.is_space_active(assigned_space)
             || !self.window_in_non_active_workspace(assigned_space, wid)
@@ -4561,7 +4474,7 @@ impl Reactor {
     }
 
     fn hidden_assigned_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
-        let window = self.state.windows.window(wid)?;
+        let window = self.windows.window(wid)?;
         self.hidden_assigned_space_for_frame(window.info.sys_id, &window.frame_monotonic)
     }
 
@@ -4569,13 +4482,12 @@ impl Reactor {
         self.layout_manager
             .layout_engine
             .workspaces()
-            .workspace_space(self.state.windows.workspace_for_window(wid)?)
+            .workspace_space(self.windows.workspace_for_window(wid)?)
     }
 
     fn pending_target_space_for_window_server_id(&self, wsid: WindowServerId) -> Option<SpaceId> {
-        let wid = self.state.windows.tracked_window_id(wsid)?;
+        let wid = self.windows.tracked_window_id(wsid)?;
         if let Some(space) = self
-            .state
             .windows
             .record(wid)
             .and_then(|record| record.pending_transfer())
@@ -4583,7 +4495,7 @@ impl Reactor {
         {
             return Some(space);
         }
-        let target_frame = self.transaction_manager.get_target_frame(wsid)?;
+        let target_frame = self.window_tx_store.get(&wsid).and_then(|record| record.target())?;
         let assigned_space = self.assigned_space_for_window_id(wid)?;
         let target_space = self
             .hidden_assigned_space_for_frame(Some(wsid), &target_frame)
@@ -4605,10 +4517,9 @@ impl Reactor {
         let windows: Vec<_> = active_windows
             .iter()
             .filter_map(|&(wsid, observed_space)| {
-                let wid = self.state.windows.tracked_window_id(wsid)?;
-                if self.state.windows.native_fullscreen_record_for_window(wid).is_some()
+                let wid = self.windows.tracked_window_id(wsid)?;
+                if self.windows.native_fullscreen_record_for_window(wid).is_some()
                     || self
-                        .state
                         .windows
                         .record(wid)
                         .and_then(|record| record.pending_transfer())
@@ -4617,13 +4528,13 @@ impl Reactor {
                     return None;
                 }
                 let authoritative_space =
-                    self.state.windows.window_server_space(wsid).or(observed_space)?;
+                    self.windows.window_server_space(wsid).or(observed_space)?;
                 Some((wid, authoritative_space))
             })
             .collect();
         self.layout_manager
             .layout_engine
-            .begin_native_reconcile(&self.state.windows, &windows);
+            .begin_native_reconcile(&self.windows, &windows);
         for (wid, authoritative_space) in windows {
             let preserve_ordinal = self
                 .assigned_space_for_window_id(wid)
@@ -4635,13 +4546,12 @@ impl Reactor {
                 preserve_ordinal,
             );
         }
-        self.layout_manager.layout_engine.finish_native_reconcile(&self.state.windows);
+        self.layout_manager.layout_engine.finish_native_reconcile(&self.windows);
     }
 
     #[cfg(test)]
     fn reconcile_windows_with_authoritative_spaces(&mut self) {
         let active_windows: Vec<_> = self
-            .state
             .windows
             .iter_windows()
             .filter_map(|(wid, state)| {
@@ -4655,8 +4565,7 @@ impl Reactor {
     }
 
     fn current_reported_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
-        self.state
-            .windows
+        self.windows
             .window(wid)
             .and_then(|window| window.info.sys_id)
             .and_then(|wsid| self.resolve_native_space(wsid, None))
@@ -4673,14 +4582,13 @@ impl Reactor {
         observation: Option<SpaceId>,
     ) -> Option<SpaceId> {
         let transferring = self
-            .state
             .windows
             .tracked_window_id(wsid)
-            .and_then(|wid| self.state.windows.record(wid))
+            .and_then(|wid| self.windows.record(wid))
             .and_then(|record| record.pending_transfer())
             .is_some();
         if transferring {
-            return observation.or_else(|| self.state.windows.window_server_space(wsid));
+            return observation.or_else(|| self.windows.window_server_space(wsid));
         }
         let pending = self.pending_target_space_for_window_server_id(wsid);
         let live =
@@ -4689,7 +4597,7 @@ impl Reactor {
             } else {
                 None
             };
-        let resolved = self.state.windows.resolve_native_space(wsid, observation, pending, live);
+        let resolved = self.windows.resolve_native_space(wsid, observation, pending, live);
         trace!(
             ?wsid,
             ?observation,
@@ -4703,8 +4611,7 @@ impl Reactor {
 
     fn best_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
         self.authoritative_space_for_window_id(wid).or_else(|| {
-            self.state
-                .windows
+            self.windows
                 .window(wid)
                 .and_then(|window| self.best_space_for_window_state(window))
         })
@@ -4716,11 +4623,11 @@ impl Reactor {
         native: Option<SpaceId>,
     ) -> (Option<SpaceId>, Option<SpaceId>) {
         let authoritative = native.or_else(|| self.assigned_space_for_window_id(wid));
-        if self.state.windows.native_fullscreen_record_for_window(wid).is_some() {
+        if self.windows.native_fullscreen_record_for_window(wid).is_some() {
             return (authoritative, None);
         }
         let discovery = self.assigned_space_for_window_id(wid).or(authoritative).or_else(|| {
-            let window = self.state.windows.window(wid)?;
+            let window = self.windows.window(wid)?;
             self.best_space_for_frame(&window.frame_monotonic).filter(|space| {
                 self.is_space_active(*space)
                     || !window.info.sys_id.is_some_and(|wsid| self.is_known_fullscreen_window(wsid))
@@ -4729,7 +4636,7 @@ impl Reactor {
         // A placeholder assignment supplies ownership but cannot admit an AX window.
         (
             authoritative,
-            discovery.filter(|_| self.state.windows.contains_window(wid)),
+            discovery.filter(|_| self.windows.contains_window(wid)),
         )
     }
 
@@ -4752,11 +4659,11 @@ impl Reactor {
     }
 
     fn is_known_fullscreen_window(&self, wsid: WindowServerId) -> bool {
-        self.state.windows.is_window_server_id_native_fullscreen_suspended(wsid)
+        self.windows.is_window_server_id_native_fullscreen_suspended(wsid)
     }
 
     fn window_frame_on_known_screen(&self, wid: WindowId) -> Option<CGRect> {
-        let frame = self.state.windows.window(wid)?.frame_monotonic;
+        let frame = self.windows.window(wid)?.frame_monotonic;
         self.screen_for_point(frame.mid()).map(|_| frame)
     }
 
@@ -4767,7 +4674,7 @@ impl Reactor {
     pub fn warp_mouse(&mut self, point: CGPoint) { self.queue_warp(point, None); }
 
     fn queue_warp(&self, point: CGPoint, authority: Option<focus::FocusAuthority>) {
-        if let Some(input_tx) = &self.communication_manager.input_tx {
+        if let Some(input_tx) = &self.channels.input_tx {
             _ = input_tx.send(crate::actor::input::Request::Warp(point, authority));
         }
     }
@@ -4794,7 +4701,7 @@ impl Reactor {
         }
     }
 
-    fn window_is_standard(&self, id: WindowId) -> bool { self.state.windows.is_admitted(id) }
+    fn window_is_standard(&self, id: WindowId) -> bool { self.windows.is_admitted(id) }
 
     fn visible_spaces_for_layout(&self) -> (Vec<SpaceId>, HashMap<SpaceId, CGRect>) {
         let visible = self.space_state.screens.iter().filter_map(|screen| {
@@ -4810,7 +4717,7 @@ impl Reactor {
     fn reconcile_layout_event(&mut self, changes: &mut Changes, event: LayoutEvent) {
         if let LayoutEvent::WindowFocused(space, window) = event
             && (!self.is_space_active(space)
-                || !self.state.windows.is_admitted(window)
+                || !self.windows.is_admitted(window)
                 || self.window_in_non_active_workspace(space, window))
         {
             return;
@@ -4826,9 +4733,8 @@ impl Reactor {
             let window = resolved.info.window_id;
             let target =
                 self.layout_manager.layout_engine.workspaces()[resolved.effects.workspace_id].space;
-            let native = self.state.windows.native_space(window).unwrap_or(*source);
-            let pending =
-                self.state.windows.record(window).and_then(|record| record.pending_transfer());
+            let native = self.windows.native_space(window).unwrap_or(*source);
+            let pending = self.windows.record(window).and_then(|record| record.pending_transfer());
             pending
                 .map_or(native != target, |operation| operation.requested_space != target)
                 .then_some((window, target))
@@ -4878,7 +4784,7 @@ impl Reactor {
             _ => None,
         };
         let removes_assignment =
-            removed.is_some_and(|window| self.state.windows.workspace_for_window(window).is_some());
+            removed.is_some_and(|window| self.windows.workspace_for_window(window).is_some());
         let focus_desktop = removed.is_some_and(|window| {
             self.layout_manager.layout_engine.focused_window() == Some(window)
         });
@@ -4889,16 +4795,16 @@ impl Reactor {
             _ => None,
         };
         let layout_outcome =
-            self.layout_manager.layout_engine.handle_event(&mut self.state.windows, event);
+            self.layout_manager.layout_engine.handle_event(&mut self.windows, event);
         let response = layout_outcome.response;
         if let Some(window) = suspended.filter(|_| response.changed) {
             // Preserve the viewport target set by the layout change.
             self.cancel_window_frame_writes(vec![window]);
         }
         let resumed_transfer = admitted.and_then(|window| {
-            let operation = self.state.windows.record(window)?.pending_transfer()?;
+            let operation = self.windows.record(window)?.pending_transfer()?;
             (operation.status == crate::model::window_store::TransferStatus::Unavailable
-                && self.state.windows.can_place_window(window))
+                && self.windows.can_place_window(window))
             .then_some((window, operation.requested_space))
         });
         if let Some((window, target)) = transfer.or(resumed_transfer) {
@@ -4913,7 +4819,7 @@ impl Reactor {
         }
         if previous_focus
             .is_some_and(|previous| previous != self.layout_manager.layout_engine.focused_window())
-            && let Some(input_tx) = &self.communication_manager.input_tx
+            && let Some(input_tx) = &self.channels.input_tx
         {
             _ = input_tx.send(crate::actor::input::Request::HideOnFocus);
         }
@@ -4937,7 +4843,7 @@ impl Reactor {
             changes.space(space).tabs_changed = true;
         }
         if let Some(window) = removed {
-            self.state.windows.cancel_transfer(window);
+            self.windows.cancel_transfer(window);
         }
         if removes_assignment && let Some(space) = event_space {
             changes.membership_for(Some(space));
@@ -4955,7 +4861,7 @@ impl Reactor {
             self.workspace_switch_manager
                 .start_workspace_switch(request.space, WorkspaceSwitchOrigin::Auto);
             let response = self.layout_manager.layout_engine.activate_workspace(
-                &mut self.state.windows,
+                &mut self.windows,
                 request.space,
                 request.workspace,
                 Some(request.window),
@@ -4973,11 +4879,11 @@ impl Reactor {
 
     fn apply_app_rule_placement(&mut self, placement: AppRulePlacement) {
         if self.is_dragging_window(placement.window)
-            || !self.state.windows.can_place_window(placement.window)
+            || !self.windows.can_place_window(placement.window)
         {
             return;
         }
-        let Some(window) = self.state.windows.window(placement.window) else {
+        let Some(window) = self.windows.window(placement.window) else {
             return;
         };
         let screen = if placement.position.is_some() {
@@ -4993,18 +4899,18 @@ impl Reactor {
         let current = window
             .info
             .sys_id
-            .and_then(|id| self.transaction_manager.get_target_frame(id))
+            .and_then(|id| self.window_tx_store.get(&id).and_then(|record| record.target()))
             .unwrap_or(window.frame_monotonic);
         if frame.same_as(current) {
             return;
         }
-        self.state.windows.clear_floating_display_geometry(placement.window);
+        self.windows.clear_floating_display_geometry(placement.window);
         self.layout_manager.layout_engine.prepare_window_placement(
-            &mut self.state.windows,
+            &mut self.windows,
             placement.window,
             frame,
         );
-        if let Some(workspace) = self.state.windows.workspace_for_window(placement.window)
+        if let Some(workspace) = self.windows.workspace_for_window(placement.window)
             && self.layout_manager.layout_engine.workspaces()[workspace].layout_mode()
                 == crate::common::config::LayoutMode::Floating
         {
@@ -5018,12 +4924,10 @@ impl Reactor {
     }
 
     fn apply_app_rule_resize(&mut self, resize: AppRuleResize) -> bool {
-        if self.is_dragging_window(resize.window)
-            || !self.state.windows.can_place_window(resize.window)
-        {
+        if self.is_dragging_window(resize.window) || !self.windows.can_place_window(resize.window) {
             return false;
         }
-        let Some(window) = self.state.windows.window(resize.window) else {
+        let Some(window) = self.windows.window(resize.window) else {
             return false;
         };
         let Some(screen) = self.space_state.screen_by_space(resize.space) else {
@@ -5050,7 +4954,7 @@ impl Reactor {
     fn observe_transient_lifecycle(&mut self, event: &Event) {
         match *event {
             Event::WindowDestroyed(wid) => {
-                let id = self.state.windows.record(wid).and_then(|w| w.window_server_id());
+                let id = self.windows.record(wid).and_then(|w| w.window_server_id());
                 if let Some(id) = id {
                     self.transient_focus.visibility(id, false);
                 }
@@ -5079,21 +4983,20 @@ impl Reactor {
                 // not disable focus-follows-mouse. Native transients always block.
                 && (t.native
                     || self
-                        .state
                         .windows
                         .tracked_window_id(*id)
-                        .is_none_or(|wid| !self.state.windows.is_admitted(wid)))
+                        .is_none_or(|wid| !self.windows.is_admitted(wid)))
         })
     }
 
     // Returns true if the window should be raised on mouse over considering
     // active workspace membership and potential occlusion of floating windows above it.
     pub(crate) fn should_raise_on_mouse_over(&self, wid: WindowId, space: Option<SpaceId>) -> bool {
-        let Some(window) = self.state.windows.window(wid) else {
+        let Some(window) = self.windows.window(wid) else {
             return false;
         };
 
-        if !self.state.windows.is_admitted(wid) || !self.state.windows.can_place_window(wid) {
+        if !self.windows.is_admitted(wid) || !self.windows.can_place_window(wid) {
             trace!(
                 ?wid,
                 "Skipping mouse focus for a window outside admission policy"
@@ -5103,7 +5006,7 @@ impl Reactor {
 
         let candidate_frame = window.frame_monotonic;
 
-        if matches!(self.menu_manager.menu_state, MenuState::Open(_)) {
+        if matches!(self.menu_state, MenuState::Open(_)) {
             trace!(?wid, "Skipping autoraise while menu open");
             return false;
         }
@@ -5118,7 +5021,7 @@ impl Reactor {
         }
 
         if !self.layout_manager.layout_engine.workspaces().is_window_in_active_workspace(
-            &self.state.windows,
+            &self.windows,
             space,
             wid,
         ) {
@@ -5132,7 +5035,7 @@ impl Reactor {
 
         // Native stacking order matters only if another tracked floating
         // window could be completely covered by this raise.
-        let could_occlude = self.state.windows.iter_windows().any(|(other, state)| {
+        let could_occlude = self.windows.iter_windows().any(|(other, state)| {
             other != wid
                 && state.info.sys_id.is_some()
                 && self.layout_manager.layout_engine.is_window_floating(other)
@@ -5155,7 +5058,7 @@ impl Reactor {
             }
 
             let above_wsid = WindowServerId::new(above_u32);
-            let Some(above_wid) = self.state.windows.tracked_window_id(above_wsid) else {
+            let Some(above_wid) = self.windows.tracked_window_id(above_wsid) else {
                 continue;
             };
 
@@ -5163,7 +5066,7 @@ impl Reactor {
                 continue;
             }
 
-            let Some(above_state) = self.state.windows.window(above_wid) else {
+            let Some(above_state) = self.windows.window(above_wid) else {
                 continue;
             };
             let above_frame = above_state.frame_monotonic;
@@ -5203,9 +5106,7 @@ impl Reactor {
                 == crate::common::config::WorkspaceMode::Global)
             .then(|| self.iter_active_spaces().collect::<Vec<_>>());
         for wid in window_ids {
-            if !self.state.windows.is_claimed(wid)
-                && !self.state.windows.can_reconcile_admission(wid)
-            {
+            if !self.windows.is_claimed(wid) && !self.windows.can_reconcile_admission(wid) {
                 continue;
             }
             let Some(space) = self
@@ -5231,7 +5132,7 @@ impl Reactor {
                 && (reapply_effects
                     || effects.source_workspace != Some(effects.workspace_id)
                     || was_floating != effects.should_float(was_floating)
-                    || self.state.windows.is_temporarily_unavailable(wid))
+                    || self.windows.is_temporarily_unavailable(wid))
             {
                 self.project_observed_window(changes, space, wid, effects);
             }
@@ -5240,10 +5141,9 @@ impl Reactor {
 
     fn sole_admitted_window(&self, pid: pid_t) -> Option<WindowId> {
         let mut windows = self
-            .state
             .windows
             .window_ids_for_pid(pid)
-            .filter(|wid| self.state.windows.is_admitted(*wid));
+            .filter(|wid| self.windows.is_admitted(*wid));
         let window = windows.next()?;
         windows.next().is_none().then_some(window)
     }
@@ -5259,7 +5159,7 @@ impl Reactor {
         let Some(window) = window.filter(|wid| self.window_is_standard(*wid)) else {
             return false;
         };
-        if self.state.windows.is_temporarily_unavailable(window) {
+        if self.windows.is_temporarily_unavailable(window) {
             return false;
         }
         let pid = window.pid;
@@ -5267,8 +5167,7 @@ impl Reactor {
             return false;
         };
         let workspaces = self.layout_manager.layout_engine.workspaces();
-        let Some(workspace) = workspaces.workspace_for_window(&self.state.windows, space, window)
-        else {
+        let Some(workspace) = workspaces.workspace_for_window(&self.windows, space, window) else {
             return false;
         };
         if workspaces.active_workspace(space).is_none_or(|active| active == workspace) {
@@ -5276,7 +5175,7 @@ impl Reactor {
         }
         // A newly appearing native window can leave focus temporarily pointing
         // at the app's old window until AX admission completes.
-        if self.state.windows.has_pending_window_for_pid(pid) {
+        if self.windows.has_pending_window_for_pid(pid) {
             return false;
         }
 
@@ -5323,8 +5222,7 @@ impl Reactor {
             return false;
         }
 
-        let Some(bundle_id_str) =
-            self.app_manager.apps.get(&pid).and_then(|app| app.info.bundle_id.as_ref())
+        let Some(bundle_id_str) = self.apps.get(&pid).and_then(|app| app.info.bundle_id.as_ref())
         else {
             return false;
         };
@@ -5342,7 +5240,7 @@ impl Reactor {
         self.workspace_switch_manager
             .start_workspace_switch(space, WorkspaceSwitchOrigin::Auto);
         let response = self.layout_manager.layout_engine.activate_workspace(
-            &mut self.state.windows,
+            &mut self.windows,
             space,
             workspace,
             Some(window),
@@ -5444,7 +5342,7 @@ impl Reactor {
         if let Some(window) = focus_window {
             if let Some(space) = workspace_switch_space {
                 self.layout_manager.layout_engine.commit_workspace_focus(
-                    &mut self.state.windows,
+                    &mut self.windows,
                     space,
                     Some(window),
                 );
@@ -5467,13 +5365,13 @@ impl Reactor {
 
     fn can_select_window(&self, space: SpaceId, window: WindowId) -> bool {
         self.is_space_active(space)
-            && self.state.windows.is_admitted(window)
-            && !self.state.windows.is_temporarily_unavailable(window)
+            && self.windows.is_admitted(window)
+            && !self.windows.is_temporarily_unavailable(window)
             && !self.window_in_non_active_workspace(space, window)
     }
 
     fn layout_focus_space(&self, window: WindowId) -> Option<SpaceId> {
-        if !self.state.windows.is_admitted(window) || !self.state.windows.can_place_window(window) {
+        if !self.windows.is_admitted(window) || !self.windows.can_place_window(window) {
             return None;
         }
         self.assigned_space_for_window_id(window)
@@ -5488,15 +5386,15 @@ impl Reactor {
         if changes.focus.as_ref().is_some_and(|plan| plan.focus_window.is_some())
             || self.focus.pending().is_some()
         {
-            self.refocus_manager.refocus_state = RefocusState::None;
+            self.refocus_state = RefocusState::None;
             return;
         }
         let (space, preferred, workspace_switch) =
             if let Some((space, window)) = changes.fallback_focus {
-                self.refocus_manager.refocus_state = RefocusState::None;
+                self.refocus_state = RefocusState::None;
                 (space, window, true)
-            } else if let RefocusState::Pending(space) = self.refocus_manager.refocus_state {
-                self.refocus_manager.refocus_state = RefocusState::None;
+            } else if let RefocusState::Pending(space) = self.refocus_state {
+                self.refocus_state = RefocusState::None;
                 (
                     space,
                     self.layout_manager.layout_engine.selected_window(space),
@@ -5518,7 +5416,7 @@ impl Reactor {
             }
             if let Some(under_cursor) = self.window_id_under_cursor() {
                 window = Some(under_cursor).filter(|&wid| {
-                    self.state.windows.can_place_window(wid)
+                    self.windows.can_place_window(wid)
                         && self.is_workspace_focus_candidate(space, wid)
                 });
             } else if !self.focus_untracked_window_under_cursor()
@@ -5531,7 +5429,7 @@ impl Reactor {
         if let Some(window) = window {
             if workspace_switch {
                 self.layout_manager.layout_engine.commit_workspace_focus(
-                    &mut self.state.windows,
+                    &mut self.windows,
                     space,
                     Some(window),
                 );
@@ -5621,26 +5519,25 @@ impl Reactor {
 
     fn tracked_window_under_cursor(&self) -> Option<(WindowServerId, WindowId)> {
         let wsid = self.window_server_id_under_cursor()?;
-        let wid = self.state.windows.tracked_window_id(wsid)?;
+        let wid = self.windows.tracked_window_id(wsid)?;
         Some((wsid, wid))
     }
 
     fn activation_from_unmanageable_window(&self, pid: pid_t) -> Option<WindowServerId> {
         let (wsid, wid) = self.tracked_window_under_cursor()?;
-        self.state.windows.window(wid)?;
-        (wid.pid == pid && !self.state.windows.is_admitted(wid)).then_some(wsid)
+        self.windows.window(wid)?;
+        (wid.pid == pid && !self.windows.is_admitted(wid)).then_some(wsid)
     }
 
     fn focus_untracked_window_under_cursor(&mut self) -> bool {
         let Some(wsid) = self.window_server_id_under_cursor() else {
             return false;
         };
-        if self.state.windows.tracked_window_id(wsid).is_some() {
+        if self.windows.tracked_window_id(wsid).is_some() {
             return false;
         }
 
         let window_info = self
-            .state
             .windows
             .get_window_server_info(wsid)
             .or_else(|| window_server::get_window(wsid));
@@ -5668,7 +5565,7 @@ impl Reactor {
                 .layout_manager
                 .layout_engine
                 .workspaces()
-                .windows_in_active_workspace(&self.state.windows, space)
+                .windows_in_active_workspace(&self.windows, space)
                 .is_empty()
         {
             return false;
@@ -5683,11 +5580,9 @@ impl Reactor {
         // This activates Finder, which may own a window on another workspace.
         self.suppress_auto_workspace_switch_until_input = true;
 
-        self.layout_manager.layout_engine.commit_workspace_focus(
-            &mut self.state.windows,
-            space,
-            None,
-        );
+        self.layout_manager
+            .layout_engine
+            .commit_workspace_focus(&mut self.windows, space, None);
         true
     }
 
@@ -5699,16 +5594,12 @@ impl Reactor {
             .layout_engine
             .workspaces()
             .last_focused_window(space, active_workspace)?;
-        let window = self.state.windows.window(wid)?;
+        let window = self.windows.window(wid)?;
 
         if self.best_space_for_window_id(wid)? != space {
             return None;
         }
-        if window
-            .info
-            .sys_id
-            .is_some_and(|wsid| !self.state.windows.is_window_visible(wsid))
-        {
+        if window.info.sys_id.is_some_and(|wsid| !self.windows.is_window_visible(wsid)) {
             return None;
         }
         Some(wid)
@@ -5720,8 +5611,7 @@ impl Reactor {
         preferred: Option<WindowId>,
     ) -> Option<WindowId> {
         let is_visible_in_space = |wid| {
-            self.state.windows.can_place_window(wid)
-                && self.is_workspace_focus_candidate(space, wid)
+            self.windows.can_place_window(wid) && self.is_workspace_focus_candidate(space, wid)
         };
 
         if let Some(wid) = preferred.filter(|wid| is_visible_in_space(*wid)) {
@@ -5737,13 +5627,13 @@ impl Reactor {
         self.layout_manager
             .layout_engine
             .workspaces()
-            .windows_in_active_workspace(&self.state.windows, space)
+            .windows_in_active_workspace(&self.windows, space)
             .into_iter()
             .find(|wid| is_visible_in_space(*wid))
     }
 
     fn is_workspace_focus_candidate(&self, space: SpaceId, wid: WindowId) -> bool {
-        let windows = &self.state.windows;
+        let windows = &self.windows;
         windows.window(wid).is_some_and(|window| window.info.sys_id.is_some())
             && windows.is_admitted(wid)
             && !windows.is_temporarily_unavailable(wid)
@@ -5765,7 +5655,7 @@ impl Reactor {
             || self.layout_manager.layout_engine.focused_window() == Some(window_id))
             && self.window_in_non_active_workspace(space, window_id)
         {
-            self.refocus_manager.refocus_state = RefocusState::Pending(space);
+            self.refocus_state = RefocusState::Pending(space);
         }
     }
 
@@ -5778,7 +5668,7 @@ impl Reactor {
         self.layout_manager
             .layout_engine
             .workspaces()
-            .workspace_for_window(&self.state.windows, space, window_id)
+            .workspace_for_window(&self.windows, space, window_id)
             .is_some_and(|window_workspace| window_workspace != active_workspace)
     }
 
@@ -5822,59 +5712,58 @@ impl Reactor {
                 && native != wid
             {
                 let successor = self
-                    .state
                     .windows
                     .tracked_window_id(WindowServerId::new(native.idx.get()))
                     .unwrap_or(native);
                 if successor != wid && !self.window_in_non_active_workspace(space, successor) {
-                    if !self.state.windows.contains_window(successor) {
+                    if !self.windows.contains_window(successor) {
                         self.request_window_inventory(successor.pid);
                     }
                     debug!(?wid, ?successor, "Preserving native focus during window removal");
                     return;
                 }
             }
-            self.refocus_manager.refocus_state = RefocusState::Pending(space);
+            self.refocus_state = RefocusState::Pending(space);
         }
     }
 
     #[instrument(skip(self))]
     fn clear_menu_state_for_pid(&mut self, pid: pid_t) {
-        if matches!(self.menu_manager.menu_state, MenuState::Open(owner) if owner == pid) {
+        if matches!(self.menu_state, MenuState::Open(owner) if owner == pid) {
             debug!(pid, "Clearing menu-open state for deactivated app");
-            self.menu_manager.menu_state = MenuState::Closed;
+            self.menu_state = MenuState::Closed;
             self.update_focus_follows_mouse_state();
         }
     }
 
     fn clear_menu_state_for_non_owner(&mut self, pid: pid_t) {
-        if matches!(self.menu_manager.menu_state, MenuState::Open(owner) if owner != pid) {
+        if matches!(self.menu_state, MenuState::Open(owner) if owner != pid) {
             debug!(pid, "Clearing stale menu-open state after app focus changed");
-            self.menu_manager.menu_state = MenuState::Closed;
+            self.menu_state = MenuState::Closed;
             self.update_focus_follows_mouse_state();
         }
     }
 
     fn set_focus_follows_mouse_enabled(&self, enabled: bool) {
-        if let Some(input_tx) = self.communication_manager.input_tx.as_ref() {
+        if let Some(input_tx) = self.channels.input_tx.as_ref() {
             input_tx.send(input::Request::SetFocusFollowsMouseEnabled(enabled));
         }
     }
 
     fn update_focus_follows_mouse_state(&mut self) {
         let should_enable = self.config.settings.focus_follows_mouse
-            && matches!(self.menu_manager.menu_state, MenuState::Closed)
+            && matches!(self.menu_state, MenuState::Closed)
             && !self.is_mission_control_active()
-            && !self.state.windows.suppresses_focus_follows_mouse(self.main_window());
+            && !self.windows.suppresses_focus_follows_mouse(self.main_window());
         self.set_focus_follows_mouse_enabled(should_enable);
     }
 
     fn update_event_tap_layout_mode(&mut self) {
-        let Some(input_tx) = self.communication_manager.input_tx.as_ref() else {
+        let Some(input_tx) = self.channels.input_tx.as_ref() else {
             return;
         };
 
-        let last_modes = &self.notification_manager.last_layout_modes_by_space;
+        let last_modes = &self.last_layout_modes_by_space;
         let mut modes: Vec<(SpaceId, crate::common::config::LayoutMode)> =
             Vec::with_capacity(self.space_state.screens.len());
         let mut changed = false;
@@ -5917,7 +5806,7 @@ impl Reactor {
         }
 
         let modes_by_space = modes.iter().copied().collect();
-        self.notification_manager.last_layout_modes_by_space = modes_by_space;
+        self.last_layout_modes_by_space = modes_by_space;
         input_tx.send(crate::actor::input::Request::LayoutModesChanged(modes));
     }
 
@@ -5933,7 +5822,7 @@ impl Reactor {
         if active {
             self.layout_manager.parking_occluders.clear();
         }
-        self.mission_control_manager.mission_control_state = new_state;
+        self.mission_control_state = new_state;
         self.update_focus_follows_mouse_state();
     }
 
@@ -5978,7 +5867,7 @@ impl Reactor {
 
     fn request_close_window(&mut self, pid: pid_t, window_server_id: Option<WindowServerId>) {
         self.focus_input();
-        if let Some(app) = self.app_manager.apps.get(&pid) {
+        if let Some(app) = self.apps.get(&pid) {
             if let Err(err) = app.handle.send(Request::CloseWindow(window_server_id)) {
                 warn!(
                     pid,
@@ -6011,7 +5900,7 @@ impl Reactor {
         let window = self.main_window().filter(|window| window.pid == pid)?;
         let &(authoritative, discovery) = spaces.get(&window)?;
         let space = authoritative.or_else(|| {
-            let wsid = self.state.windows.record(window)?.window_server_id();
+            let wsid = self.windows.record(window)?.window_server_id();
             (!wsid.is_some_and(|wsid| self.is_known_fullscreen_window(wsid)))
                 .then_some(discovery)
                 .flatten()
@@ -6212,7 +6101,7 @@ impl Reactor {
         target: CGRect,
     ) -> CGRect {
         if self.layout_manager.layout_engine.is_window_floating(window) {
-            self.state.windows.project_floating_frame(window, frame, source, target)
+            self.windows.project_floating_frame(window, frame, source, target)
         } else {
             crate::sys::geometry::frame_on_display(frame, source, target, Default::default())
         }
@@ -6238,7 +6127,7 @@ impl Reactor {
         else {
             return;
         };
-        if !self.state.windows.window(window).is_some_and(|state| state.info.is_standard) {
+        if !self.windows.window(window).is_some_and(|state| state.info.is_standard) {
             return;
         }
         self.move_window_to_display(changes, window, space, target_screen.space.unwrap());
@@ -6282,7 +6171,7 @@ impl Reactor {
             return;
         };
         let response = self.layout_manager.layout_engine.move_window_to_space(
-            &mut self.state.windows,
+            &mut self.windows,
             source,
             target,
             screen.frame.size,
@@ -6331,14 +6220,11 @@ impl Reactor {
             .layout_manager
             .layout_engine
             .workspaces()
-            .windows_in_active_workspace(&self.state.windows, space)
+            .windows_in_active_workspace(&self.windows, space)
             .into_iter()
             .filter(|&wid| self.layout_manager.layout_engine.is_window_floating(wid))
             .filter_map(|wid| {
-                self.state
-                    .windows
-                    .window(wid)
-                    .map(|window_state| (wid, window_state.frame_monotonic))
+                self.windows.window(wid).map(|window_state| (wid, window_state.frame_monotonic))
             })
             .collect::<Vec<_>>();
 

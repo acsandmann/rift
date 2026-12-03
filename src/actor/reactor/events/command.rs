@@ -110,7 +110,7 @@ impl Reactor {
             command_space
                 .map(|space| {
                     self.layout_manager.layout_engine.handle_virtual_workspace_command(
-                        &mut self.state.windows,
+                        &mut self.windows,
                         crate::model::virtual_workspace::WorkspaceContext {
                             space,
                             visible: visible_spaces,
@@ -125,7 +125,7 @@ impl Reactor {
                 return false;
             }
             self.layout_manager.layout_engine.handle_command(
-                &mut self.state.windows,
+                &mut self.windows,
                 command_space,
                 visible_spaces,
                 &visible_space_frames,
@@ -269,19 +269,15 @@ impl Reactor {
             .layout_engine
             .set_layout_settings(&self.config.settings.layout);
         self.layout_manager.layout_engine.update_virtual_workspace_settings(
-            &self.state.windows,
+            &self.windows,
             &self.config.virtual_workspaces,
             migration,
         );
         if rules_changed {
-            let apps: Vec<_> = self
-                .app_manager
-                .apps
-                .iter()
-                .map(|(&pid, app)| (pid, app.info.clone()))
-                .collect();
+            let apps: Vec<_> =
+                self.apps.iter().map(|(&pid, app)| (pid, app.info.clone())).collect();
             for (pid, info) in apps {
-                let windows: Vec<_> = self.state.windows.window_ids_for_pid(pid).collect();
+                let windows: Vec<_> = self.windows.window_ids_for_pid(pid).collect();
                 self.process_windows_for_app_rules(changes, windows, info, false);
             }
         }
@@ -306,7 +302,7 @@ impl Reactor {
     }
 
     pub(in crate::actor::reactor) fn mission_control_command(&mut self, command: WmCmd) {
-        if let Some(wm) = &self.communication_manager.wm_sender {
+        if let Some(wm) = &self.channels.wm_sender {
             wm.send(WmEvent::Command(WmCommand::Wm(command)));
         } else if matches!(command, WmCmd::DismissMissionControl) {
             self.set_mission_control_active(false);
@@ -320,7 +316,7 @@ impl Reactor {
         server: Option<WindowServerId>,
         space: Option<SpaceId>,
     ) {
-        if self.state.windows.contains_window(window) {
+        if self.windows.contains_window(window) {
             if let Some(space) = space.filter(|space| self.is_space_active(*space)) {
                 self.focus_window_in_space(changes, space, window);
             }
@@ -333,8 +329,8 @@ impl Reactor {
     }
 
     fn focus_window_in_space(&mut self, changes: &mut Changes, space: SpaceId, window: WindowId) {
-        if !self.state.windows.is_admitted(window)
-            || self.state.windows.is_temporarily_unavailable(window)
+        if !self.windows.is_admitted(window)
+            || self.windows.is_temporarily_unavailable(window)
             || self.window_in_non_active_workspace(space, window)
         {
             return;
@@ -370,18 +366,14 @@ impl Reactor {
                 self.layout_manager
                     .layout_engine
                     .workspaces()
-                    .windows_in_active_workspace(&self.state.windows, space)
+                    .windows_in_active_workspace(&self.windows, space)
                     .into_iter()
                     .next()
             });
             self.cancel_focus();
             if let Some(window) = target {
                 if !move_mouse {
-                    warp = self
-                        .state
-                        .windows
-                        .window(window)
-                        .map_or(center, |w| w.frame_monotonic.mid());
+                    warp = self.windows.window(window).map_or(center, |w| w.frame_monotonic.mid());
                 }
                 self.focus_window_in_space(changes, space, window);
             }

@@ -1,21 +1,20 @@
 use tracing::trace;
 
 use super::super::{Changes, Presentation, Reactor};
-use crate::actor::reactor::managers::LayoutManager;
-use crate::model::RiftState;
+use crate::layout_engine::LayoutEngine;
+use crate::model::WindowStore;
 use crate::sys::screen::SpaceId;
 
 pub fn build_drag_scene(
-    state: &RiftState,
-    layout: &LayoutManager,
+    windows: &WindowStore,
+    layout: &LayoutEngine,
     source: crate::actor::app::WindowId,
     space: SpaceId,
 ) -> crate::actor::drag::DragScene {
     crate::actor::drag::DragScene {
-        action_override: layout.layout_engine.drop_action_override(space),
-        source_neighbors: layout.layout_engine.source_move_neighbors(space, source),
+        action_override: layout.drop_action_override(space),
+        source_neighbors: layout.source_move_neighbors(space, source),
         targets: layout
-            .layout_engine
             .drop_scene_windows(space, source)
             .into_iter()
             .filter(|window| *window != source)
@@ -23,7 +22,7 @@ pub fn build_drag_scene(
                 Some(crate::actor::drag::DragSceneTarget {
                     window,
                     space,
-                    frame: state.windows.window(window)?.frame_monotonic,
+                    frame: windows.window(window)?.frame_monotonic,
                 })
             })
             .collect(),
@@ -64,7 +63,7 @@ impl Reactor {
         }
         let source = commit.source;
         let window = source.window;
-        let Some(workspace) = self.state.windows.workspace_for_window(window) else {
+        let Some(workspace) = self.windows.workspace_for_window(window) else {
             return;
         };
         let Some(owner) = self.assigned_space_for_window_id(window) else {
@@ -97,7 +96,7 @@ impl Reactor {
             {
                 return None;
             }
-            let wsid = self.state.windows.record(window)?.window_server_id()?;
+            let wsid = self.windows.record(window)?.window_server_id()?;
             let space = *self.space_state.active_window_spaces.get(&wsid)?;
             (Some(space) != start
                 && self.is_space_active(space)
@@ -120,7 +119,7 @@ impl Reactor {
         let target = commit.target.filter(|target| target.intent.space == space);
         let relocation_target = if space == owner {
             if let Some(target) = target
-                && self.state.windows.contains_window(target.intent.window)
+                && self.windows.contains_window(target.intent.window)
             {
                 trace!(source=?window, target=?target.intent.window, action=?target.intent.action, "performing window drop");
                 if self.layout_manager.layout_engine.apply_window_drop(
@@ -156,7 +155,7 @@ impl Reactor {
                     })
             });
             if self.layout_manager.layout_engine.relocate_window_with_drop(
-                &mut self.state.windows,
+                &mut self.windows,
                 &crate::layout_engine::WorkspaceDropRequest {
                     window,
                     workspace: destination,

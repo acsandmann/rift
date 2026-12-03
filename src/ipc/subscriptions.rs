@@ -251,7 +251,7 @@ impl ServerState {
             }
         };
         for subscription in relevant {
-            crate::ipc::cli_exec::execute_serialized_cli_subscription(
+            let _ = crate::ipc::cli_exec::execute_serialized_cli_subscription(
                 &event,
                 &event_json,
                 &subscription,

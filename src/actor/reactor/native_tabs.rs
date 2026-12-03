@@ -26,12 +26,11 @@ impl Reactor {
         }
         let native_frame = std::cell::OnceCell::<Option<CGRect>>::new();
         let candidates: Vec<_> = self
-            .state
             .windows
             .window_ids_for_pid(incoming.pid)
             .filter(|old| *old != incoming)
             .filter_map(|old| {
-                let window = self.state.windows.window(old)?;
+                let window = self.windows.window(old)?;
                 let wsid = window.info.sys_id?;
                 let space = self.layout_manager.layout_engine.space_with_window(old)?;
                 if Some(wsid) == info.sys_id
@@ -71,8 +70,8 @@ impl Reactor {
         info.frame = frame;
         let mut replacement = WindowState::from(info.clone());
         replacement.manage_override = manage_override;
-        self.state.windows.insert_window(incoming, replacement);
-        self.state.windows.replace_window_identity(old, incoming);
+        self.windows.insert_window(incoming, replacement);
+        self.windows.replace_window_identity(old, incoming);
         self.replace_window_identity(old, incoming, Some(old_wsid));
         debug!(?old, ?incoming, "Replaced native tab in existing layout slot");
     }
@@ -81,13 +80,13 @@ impl Reactor {
     /// tab. A failed/empty native match takes the normal window-close path, and
     /// a successful inventory without a matching tab retires the old slot normally.
     pub(super) fn retain_native_tab_slot_on_departure(&mut self, old: WindowId) -> bool {
-        let Some(window) = self.state.windows.window(old) else {
+        let Some(window) = self.windows.window(old) else {
             return false;
         };
         let Some(space) = self.layout_manager.layout_engine.space_with_window(old) else {
             return false;
         };
-        if self.state.windows.is_claimed(old)
+        if self.windows.is_claimed(old)
             || !self.is_space_active(space)
             || self.window_in_non_active_workspace(space, old)
         {
@@ -110,7 +109,7 @@ impl Reactor {
             if wsid.as_u32() == native.idx.get() {
                 return false;
             }
-            self.state.windows.mark_window_hidden(wsid);
+            self.windows.mark_window_hidden(wsid);
         }
         self.request_window_inventory(old.pid);
         debug!(?old, ?native, "Retaining native tab slot until AX inventory");

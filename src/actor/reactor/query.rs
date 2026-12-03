@@ -292,7 +292,7 @@ impl Reactor {
     }
 
     pub(super) fn maybe_send_menu_update(&mut self) {
-        let menu_tx = match self.menu_manager.menu_tx.as_ref() {
+        let menu_tx = match self.menu_tx.as_ref() {
             Some(tx) => tx.clone(),
             None => return,
         };
@@ -332,10 +332,10 @@ impl Reactor {
             displays,
         };
         let signature = menu_bar::sig(&update);
-        if self.menu_manager.last_projection_signature == Some(signature) {
+        if self.last_menu_projection_signature == Some(signature) {
             return;
         }
-        self.menu_manager.last_projection_signature = Some(signature);
+        self.last_menu_projection_signature = Some(signature);
         menu_tx.send(menu_bar::Event::Update(update));
     }
 
@@ -376,14 +376,10 @@ impl Reactor {
                         == Some(id);
                 let mut windows = Vec::new();
                 if !show_text || (show_fullscreen && is_active) {
-                    windows = self.state.windows.workspace_windows(id);
+                    windows = self.windows.workspace_windows(id);
                     windows.retain(|wid| {
-                        self.app_manager.apps.contains_key(&wid.pid)
-                            && self
-                                .state
-                                .windows
-                                .window(*wid)
-                                .is_some_and(|window| window.is_admitted())
+                        self.apps.contains_key(&wid.pid)
+                            && self.windows.window(*wid).is_some_and(|window| window.is_admitted())
                     });
                 }
                 let window_count = windows.len();
@@ -415,7 +411,7 @@ impl Reactor {
                                 self.layout_manager
                                     .layout_engine
                                     .calculate_layout_for_workspace(
-                                        &self.state.windows,
+                                        &self.windows,
                                         space,
                                         id,
                                         screen.frame,
@@ -432,9 +428,10 @@ impl Reactor {
                     frames = windows
                         .into_iter()
                         .filter_map(|wid| {
-                            predicted.get(&wid).copied().or_else(|| {
-                                self.state.windows.window(wid).map(|w| w.frame_monotonic)
-                            })
+                            predicted
+                                .get(&wid)
+                                .copied()
+                                .or_else(|| self.windows.window(wid).map(|w| w.frame_monotonic))
                         })
                         .collect();
                 }
@@ -496,7 +493,7 @@ impl Reactor {
             let index = *index;
             let is_active = self.layout_manager.layout_engine.workspaces().active_workspace(space)
                 == Some(*workspace_id);
-            let workspace_windows_ids = self.state.windows.workspace_windows(*workspace_id);
+            let workspace_windows_ids = self.windows.workspace_windows(*workspace_id);
             let predicted_positions = if is_active {
                 Vec::new()
             } else {
@@ -511,7 +508,7 @@ impl Reactor {
                             .gaps
                             .effective_for_display(screen.display_uuid_opt());
                         self.layout_manager.layout_engine.calculate_layout_for_workspace(
-                            &self.state.windows,
+                            &self.windows,
                             space,
                             *workspace_id,
                             screen.frame,
@@ -718,7 +715,7 @@ impl Reactor {
     /// else their saved workspace's, without asking WindowServer. Like other windows, one
     /// suspended in native fullscreen is on no user Space.
     fn claimed_window_space(&self, wid: WindowId) -> Option<SpaceId> {
-        let windows = &self.state.windows;
+        let windows = &self.windows;
         if windows.native_fullscreen_record_for_window(wid).is_some() {
             return None;
         }
@@ -736,10 +733,9 @@ impl Reactor {
                 .layout_manager
                 .layout_engine
                 .workspaces()
-                .windows_in_active_workspace(&self.state.windows, space);
+                .windows_in_active_workspace(&self.windows, space);
             let logical_positions = self.logical_window_positions_for(Some(space), None);
             let claimed = self
-                .state
                 .windows
                 .claimed_windows()
                 .filter(|wid| self.claimed_window_space(*wid) == Some(space));
@@ -758,8 +754,7 @@ impl Reactor {
             sort_by_layout_position(&mut windows);
             windows
         } else {
-            self.state
-                .windows
+            self.windows
                 .iter_windows()
                 .map(|(wid, _)| wid)
                 .filter_map(|wid| self.create_window_data(wid))
@@ -769,7 +764,7 @@ impl Reactor {
 
     pub fn query_window_info(&self, window_id: WindowId) -> Option<RuntimeWindowData> {
         let mut data = self.create_window_data(window_id)?;
-        if let Some(workspace) = self.state.windows.workspace_for_window(window_id) {
+        if let Some(workspace) = self.windows.workspace_for_window(window_id) {
             let engine = &self.layout_manager.layout_engine;
             let ws = &engine.workspaces()[workspace];
             if let crate::layout_engine::systems::LayoutSystemKind::Scrolling(system) =
@@ -788,11 +783,10 @@ impl Reactor {
     }
 
     pub fn query_applications(&self) -> Vec<ApplicationData> {
-        self.app_manager
-            .apps
+        self.apps
             .iter()
             .map(|(&pid, app)| {
-                let window_count = self.state.windows.window_ids_for_pid(pid).count();
+                let window_count = self.windows.window_ids_for_pid(pid).count();
 
                 let is_frontmost = self
                     .main_window_tracker
@@ -859,7 +853,7 @@ impl Reactor {
         attach_target_frames(&mut snapshot.container_tree, &target_frames);
         snapshot.container_tree.frame = protocol_rect(tiling_area);
         propagate_single_child_allocations(&mut snapshot.container_tree);
-        let workspace_windows = self.state.windows.workspace_windows(snapshot.workspace_id);
+        let workspace_windows = self.windows.workspace_windows(snapshot.workspace_id);
         let floating_windows: Vec<WindowId> = workspace_windows
             .iter()
             .filter(|&&wid| self.layout_manager.layout_engine.is_window_floating(wid))
@@ -890,13 +884,13 @@ impl Reactor {
     pub fn query_metrics(&self) -> serde_json::Value {
         let workspaces = self.layout_manager.layout_engine.workspaces();
         let workspace_stats: crate::common::collections::HashMap<String, usize> = workspaces
-            .window_counts(&self.state.windows)
+            .window_counts(&self.windows)
             .map(|(id, count)| (format!("{id:?}"), count))
             .collect();
         serde_json::json!({
-               "windows_managed": self.state.windows.tracked_window_count(),
+               "windows_managed": self.windows.tracked_window_count(),
             "workspaces": workspaces.workspaces.len(),
-            "applications": self.app_manager.apps.len(),
+            "applications": self.apps.len(),
             "screens": self.space_state.screens.len(),
             "workspace_stats": workspace_stats,
         })
@@ -904,15 +898,15 @@ impl Reactor {
 
     pub(crate) fn serialize_state(&mut self) -> Result<String, serde_json::Error> {
         let layout_engine_ron =
-            self.layout_manager.layout_engine.serialize_to_string(&self.state.windows);
+            self.layout_manager.layout_engine.serialize_to_string(&self.windows);
         let workspaces = self.layout_manager.layout_engine.workspaces();
         let totals = (
             workspaces.workspaces.len(),
-            self.state.windows.workspace_assignment_count(),
+            self.windows.workspace_assignment_count(),
             workspaces.active_workspace_per_space.len(),
         );
         let workspace_window_counts: serde_json::Map<_, _> = workspaces
-            .window_counts(&self.state.windows)
+            .window_counts(&self.windows)
             .map(|(id, count)| (format!("{id:?}"), serde_json::json!(count)))
             .collect();
 
@@ -938,7 +932,7 @@ impl Reactor {
                 let mut ws_entries = Vec::new();
                 for (workspace_id, workspace_name) in workspaces {
                     let window_ids: Vec<crate::actor::app::WindowId> =
-                        self.state.windows.workspace_windows(workspace_id);
+                        self.windows.workspace_windows(workspace_id);
 
                     let last_focused = self
                         .layout_manager
@@ -970,7 +964,7 @@ impl Reactor {
             crate::actor::app::WindowId,
             crate::model::VirtualWorkspaceId,
         )> = Vec::new();
-        for (window_id, assignment) in self.state.windows.iter_workspace_assignments() {
+        for (window_id, assignment) in self.windows.iter_workspace_assignments() {
             mapping_intermediate.push((
                 self.layout_manager.layout_engine.workspaces()[assignment].space.get(),
                 window_id,
@@ -1062,7 +1056,6 @@ impl Reactor {
         }
 
         let known_managed_windows: Vec<serde_json::Value> = self
-            .state
             .windows
             .iter_windows()
             .map(|(wid, _)| wid)
@@ -1078,10 +1071,10 @@ impl Reactor {
             .collect();
 
         let reactor_summary = serde_json::json!({
-            "apps": self.app_manager.apps.len(),
-            "managed_windows": self.state.windows.tracked_window_count(),
-            "window_server_info": self.state.windows.window_server_info_count(),
-            "visible_window_server_ids": self.state.windows.visible_window_server_count(),
+            "apps": self.apps.len(),
+            "managed_windows": self.windows.tracked_window_count(),
+            "window_server_info": self.windows.window_server_info_count(),
+            "visible_window_server_ids": self.windows.visible_window_server_count(),
             "screens": self.space_state.screens.len(),
             "known_managed_windows": known_managed_windows,
         });

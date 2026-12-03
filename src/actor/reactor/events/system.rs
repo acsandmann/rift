@@ -1,10 +1,9 @@
 use tracing::debug;
 
 use crate::actor::reactor::MenuState;
-use crate::actor::reactor::managers::MenuManager;
 
-pub fn handle_menu_opened(menu: &mut MenuManager, pid: i32) {
-    menu.menu_state = match menu.menu_state {
+pub fn handle_menu_opened(state: &mut MenuState, pid: i32) {
+    *state = match *state {
         MenuState::Closed => {
             debug!(pid, "menu opened");
             MenuState::Open(pid)
@@ -27,15 +26,15 @@ pub fn handle_menu_opened(menu: &mut MenuManager, pid: i32) {
     };
 }
 
-pub fn handle_menu_closed(menu: &mut MenuManager, pid: i32) -> bool {
-    match menu.menu_state {
+pub fn handle_menu_closed(state: &mut MenuState, pid: i32) -> bool {
+    match *state {
         MenuState::Closed => {
             debug!(pid, "menu closed while no menu was marked open");
             true
         }
         MenuState::Open(owner) if owner == pid => {
             debug!(pid, "menu closed; clearing menu-open state");
-            menu.menu_state = MenuState::Closed;
+            *state = MenuState::Closed;
             true
         }
         MenuState::Open(owner) => {

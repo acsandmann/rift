@@ -42,10 +42,7 @@ impl ViewportSession {
 impl Reactor {
     fn gesture_space_active(&self, space: crate::sys::screen::SpaceId) -> bool {
         self.is_space_active(space)
-            && matches!(
-                self.mission_control_manager.mission_control_state,
-                super::MissionControlState::Inactive
-            )
+            && matches!(self.mission_control_state, super::MissionControlState::Inactive)
     }
 
     pub(super) fn gesture_event(&mut self, event: Lifecycle) {
@@ -663,7 +660,7 @@ mod tests {
 
             apps.simulate_until_quiet(&mut r);
 
-            let initial = r.state.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
+            let initial = r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
 
             let mut config = Config::default();
             config.settings.layout.scrolling.gestures.enabled = true;
@@ -675,7 +672,7 @@ mod tests {
                 r.gesture_tick();
             }
 
-            let moved = r.state.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
+            let moved = r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
             assert!(
                 moved.origin.x < initial.origin.x,
                 "a display above must not pin horizontal viewport motion: external={external}, initial={initial:?}, moved={moved:?}"
@@ -700,13 +697,12 @@ mod tests {
             queue.drain_with(|wid, frame, set_size, _, source, _, _| {
                 assert_eq!(source, crate::actor::app::FrameSource::Viewport);
                 assert!(!set_size, "scrolling must only move windows");
-                assert!(frame.same_as(r.state.windows.window(wid).unwrap().frame_monotonic));
+                assert!(frame.same_as(r.windows.window(wid).unwrap().frame_monotonic));
                 written.insert(wid);
             });
             assert_eq!(written.len(), 4);
             assert!(
-                !initial
-                    .same_as(r.state.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic)
+                !initial.same_as(r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic)
             );
 
             // Reconcile the last interactive frame before the release snap (or
@@ -813,7 +809,7 @@ mod tests {
                     before
                 } else {
                     store.step_workspace(
-                        &r.state.windows,
+                        &r.windows,
                         ctx.space,
                         before.unwrap(),
                         Some(false),
@@ -897,8 +893,8 @@ mod tests {
             mode: LayoutMode::Scrolling,
         });
         let (tx, mut rx) = crate::actor::channel();
-        r.communication_manager.input_tx = Some(tx);
-        r.notification_manager.last_layout_modes_by_space.clear();
+        r.channels.input_tx = Some(tx);
+        r.last_layout_modes_by_space.clear();
         r.update_event_tap_layout_mode();
         let crate::actor::input::Request::LayoutModesChanged(modes) = rx.try_recv().unwrap().1
         else {
@@ -932,7 +928,7 @@ mod tests {
                     .collect();
             r.add_test_app(1);
             let (tx, mut rx) = crate::actor::channel();
-            r.app_manager.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(tx);
+            r.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(tx);
             for (wid, frame) in initial {
                 r.insert_test_window_state(wid, frame, None, true);
             }
@@ -996,7 +992,7 @@ mod tests {
                             }
                             assert_eq!(
                                 position.origin,
-                                r.state.windows.window(wid).unwrap().frame_monotonic.origin
+                                r.windows.window(wid).unwrap().frame_monotonic.origin
                             );
                             hidden.insert(wid);
                         }
@@ -1030,14 +1026,14 @@ mod tests {
                     .collect();
             r.add_test_app(1);
             let (app_tx, mut app_rx) = crate::actor::channel();
-            r.app_manager.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(app_tx);
+            r.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(app_tx);
             for (wid, frame) in initial {
                 r.insert_test_window_state(wid, frame, None, true);
             }
             r.start_gesture_presentation();
             motion.publish(sample(1, 300.0, 100));
             r.gesture_tick();
-            let before = r.state.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
+            let before = r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
             r.gesture_event(Lifecycle::End {
                 sample: sample(1, 300.0, 100),
                 cancelled: false,
@@ -1047,7 +1043,7 @@ mod tests {
                 "gesture override must animate even with global animation disabled"
             );
             assert_eq!(
-                r.state.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic,
+                r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic,
                 before
             );
             // Duplicate lift and late physical samples cannot retarget the release.
@@ -1089,9 +1085,7 @@ mod tests {
                         queue.drain_with(|wid, frame, set_size, _, source, _, _| {
                             assert_eq!(source, FrameSource::Viewport);
                             assert!(!set_size);
-                            assert!(
-                                frame.same_as(r.state.windows.window(wid).unwrap().frame_monotonic)
-                            );
+                            assert!(frame.same_as(r.windows.window(wid).unwrap().frame_monotonic));
                             moved += 1;
                         });
                     }
