@@ -663,9 +663,9 @@ fn overview_hotkey_release_setting_defaults_to_sticky_and_can_be_edited() {
 }
 
 #[test]
-fn default_document_is_the_canonical_template() {
-    let document =
-        ConfigDocument::from_source(ConfigDocument::default().source().unwrap()).unwrap();
+fn noop_config_edit_preserves_canonical_template() {
+    let mut document = ConfigDocument::default();
+    document.update(|_| {}).unwrap();
     assert_eq!(document.to_string(), include_str!("../../../rift.default.toml"));
 }
 

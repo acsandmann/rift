@@ -104,7 +104,7 @@ impl ReactorQueryHandle {
         if self.tx.try_send(Event::Query(build(tx))).is_err() {
             return Err(RecvError);
         }
-        rx.recv().map_err(|_| RecvError)
+        rx.recv()
     }
 
     pub fn query_workspaces(&self, space_id: Option<SpaceId>) -> Vec<RuntimeWorkspaceData> {
@@ -291,24 +291,24 @@ impl Reactor {
             .space_state
             .screens
             .iter()
-            .filter_map(|screen| {
-                screen.space.map(|space| (screen.frame, screen.display_uuid.clone(), space))
-            })
+            .filter_map(|screen| screen.space.map(|space| (screen, space)))
             .collect();
-        screens.sort_by(|a, b| {
-            a.0.origin
+        screens.sort_by(|(a, _), (b, _)| {
+            a.frame
+                .origin
                 .x
-                .total_cmp(&b.0.origin.x)
-                .then_with(|| a.0.origin.y.total_cmp(&b.0.origin.y))
-                .then_with(|| a.1.cmp(&b.1))
+                .total_cmp(&b.frame.origin.x)
+                .then_with(|| a.frame.origin.y.total_cmp(&b.frame.origin.y))
+                .then_with(|| a.display_uuid.cmp(&b.display_uuid))
         });
+        let visible: Vec<_> = self.iter_active_spaces().collect();
         let displays = screens
             .into_iter()
-            .map(|(_, display_uuid, space)| menu_bar::DisplayWorkspaces {
-                display_uuid,
+            .map(|(screen, space)| menu_bar::DisplayWorkspaces {
+                display_uuid: screen.display_uuid.clone(),
                 space,
                 is_active_context: Some(space) == active_space,
-                workspaces: self.menu_workspaces(space),
+                workspaces: self.menu_workspaces(space, &visible),
             })
             .collect();
 
@@ -325,24 +325,23 @@ impl Reactor {
     }
 
     /// Eligible workspaces with selection indices, optionally only those `owner` owns.
-    fn visible_workspace_view(
-        &self,
+    fn visible_workspace_view<'a>(
+        &'a self,
         space: SpaceId,
         owner: Option<SpaceId>,
-    ) -> Vec<(usize, VirtualWorkspaceId)> {
-        let visible: Vec<_> = self.iter_active_spaces().collect();
+        visible: &'a [SpaceId],
+    ) -> impl Iterator<Item = (usize, VirtualWorkspaceId)> + 'a {
         let store = self.layout_manager.layout_engine.workspaces();
-        let context =
-            crate::model::virtual_workspace::WorkspaceContext { space, visible: &visible };
-        let view = store.workspace_view(context);
-        view.filter(|(_, id)| owner.is_none_or(|owner| store[*id].space == owner))
-            .collect()
+        let context = crate::model::virtual_workspace::WorkspaceContext { space, visible };
+        store
+            .workspace_view(context)
+            .filter(move |(_, id)| owner.is_none_or(|owner| store[*id].space == owner))
     }
 
     /// The workspaces `space` owns. A global catalog view spans every visible display,
     /// but each display's menu entry lists only its own, or the others would repeat.
     /// Indices stay catalog positions, which is what switching resolves them against.
-    fn menu_workspaces(&mut self, space: SpaceId) -> Vec<menu_bar::Workspace> {
+    fn menu_workspaces(&self, space: SpaceId, visible: &[SpaceId]) -> Vec<menu_bar::Workspace> {
         use crate::common::config::{MenuBarDisplayMode, WorkspaceDisplayStyle};
         let settings = &self.config.settings.ui.menu_bar;
         let show_layout =
@@ -350,15 +349,12 @@ impl Reactor {
         let active_only = settings.mode == MenuBarDisplayMode::Active;
         let show_text = settings.display_style == WorkspaceDisplayStyle::Text;
         let show_fullscreen = settings.show_fullscreen_indicator;
-        let workspaces = self.visible_workspace_view(space, Some(space));
-        workspaces
-            .into_iter()
+        let engine = &self.layout_manager.layout_engine;
+        let store = engine.workspaces();
+        self.visible_workspace_view(space, Some(space), visible)
             .map(|(index, id)| {
-                let name = self.layout_manager.layout_engine.workspaces()[id].name.clone();
-                let space = self.layout_manager.layout_engine.workspaces()[id].space;
-                let is_active =
-                    self.layout_manager.layout_engine.workspaces().active_workspace(space)
-                        == Some(id);
+                let workspace = &store[id];
+                let is_active = store.active_workspace(space) == Some(id);
                 let mut windows = Vec::new();
                 if !show_text || (show_fullscreen && is_active) {
                     windows = self.windows.workspace_windows(id);
@@ -368,17 +364,15 @@ impl Reactor {
                     });
                 }
                 let window_count = windows.len();
-                let has_fullscreen =
-                    self.layout_manager.layout_engine.workspace_has_fullscreen(space, id, &windows);
+                let has_fullscreen = engine.workspace_has_fullscreen(space, id, &windows);
                 let mut frames = Vec::new();
                 if show_layout && (!active_only || is_active) && !windows.is_empty() {
                     let target = WorkspaceTarget { id, space };
                     let positions = self.logical_window_positions(target);
                     windows.sort_by_key(|wid| {
-                        let position =
-                            (!self.layout_manager.layout_engine.is_window_floating(*wid))
-                                .then(|| positions.get(wid))
-                                .flatten();
+                        let position = (!engine.is_window_floating(*wid))
+                            .then(|| positions.get(wid))
+                            .flatten();
                         position.map_or((1, usize::MAX, usize::MAX), |p| (0, p.column, p.row))
                     });
                     let predicted = self.predict_inactive_workspace_frames(
@@ -399,18 +393,12 @@ impl Reactor {
                 menu_bar::Workspace {
                     id: format!("{id:?}"),
                     index,
-                    name,
+                    name: workspace.name.clone(),
                     is_active,
                     window_count,
                     windows: frames,
                     has_fullscreen,
-                    layout_mode: self
-                        .layout_manager
-                        .layout_engine
-                        .workspaces()
-                        .workspace_info(space, id)
-                        .map(|ws| ws.layout_mode().to_string())
-                        .unwrap_or_else(|| "unknown".into()),
+                    layout_mode: workspace.layout_mode().to_string(),
                 }
             })
             .collect()
@@ -462,14 +450,14 @@ impl Reactor {
         let mut workspaces = Vec::new();
 
         let focused_space = self.default_query_space();
-        let space_id = space_id_param.or(focused_space);
-        let workspace_list = space_id
-            .map(|space| self.visible_workspace_view(space, space_id_param))
-            .unwrap_or_default();
+        let Some(space) = space_id_param.or(focused_space) else {
+            return workspaces;
+        };
 
+        let visible: Vec<_> = self.iter_active_spaces().collect();
         let engine = &self.layout_manager.layout_engine;
         let store = engine.workspaces();
-        for (index, id) in workspace_list {
+        for (index, id) in self.visible_workspace_view(space, space_id_param, &visible) {
             let workspace = &store[id];
             let space = workspace.space;
             let is_active = store.active_workspace(space) == Some(id);
@@ -545,8 +533,8 @@ impl Reactor {
             return Vec::new();
         };
 
-        self.visible_workspace_view(space, space_id_param)
-            .into_iter()
+        let visible: Vec<_> = self.iter_active_spaces().collect();
+        self.visible_workspace_view(space, space_id_param, &visible)
             .filter(|(index, _)| workspace_id.is_none_or(|target| target == *index))
             .map(|(index, id)| {
                 let workspaces = self.layout_manager.layout_engine.workspaces();
@@ -698,9 +686,8 @@ impl Reactor {
             if let crate::layout_engine::systems::LayoutSystemKind::Scrolling(system) =
                 &ws.layout_system
                 && let Some(layout) = engine.workspaces().active_layout(ws.space, workspace)
-                && let Some((camera, frames)) = system.presentation(layout)
-                && let Some((_, frame, fixed)) =
-                    frames.into_iter().find(|(id, _, _)| *id == window_id)
+                && let Some((camera, mut frames)) = system.presentation(layout)
+                && let Some((_, frame, fixed)) = frames.find(|(id, _, _)| *id == window_id)
             {
                 let scale =
                     self.space_state.screen_by_space(ws.space).map_or(1., |s| s.backing_scale);

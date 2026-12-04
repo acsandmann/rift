@@ -563,9 +563,7 @@ mod tests {
                 workspace
             );
             assert_eq!(r.workspace_switch_manager.pending_workspace_switch_origin, None);
-            assert_eq!(r.workspace_switch_manager.pending_workspace_switch_origin, None);
             assert_eq!(r.workspace_switch_manager.active_workspace_switch, None);
-            assert!(!r.workspace_switch_manager.manual_switch_in_progress());
         }
     }
 

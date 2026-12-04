@@ -1486,7 +1486,10 @@ impl ScrollingLayoutSystem {
     pub(crate) fn presentation(
         &self,
         layout: LayoutId,
-    ) -> Option<(ViewportPresentation, Vec<(WindowId, CGRect, bool)>)> {
+    ) -> Option<(
+        ViewportPresentation,
+        impl Iterator<Item = (WindowId, CGRect, bool)> + '_,
+    )> {
         let state = self.layouts.get(layout)?;
         let g = state.geometry.as_ref()?;
         let mut motion = state.camera.motion.clone();
@@ -1499,15 +1502,11 @@ impl ScrollingLayoutSystem {
             tiling: g.tiling,
             screen: g.screen,
         };
-        let frames = g
-            .frames
-            .iter()
-            .map(|&(wid, frame)| {
-                state
-                    .fullscreen_frame(g, wid)
-                    .map_or_else(|| (wid, frame.round(), false), |frame| (wid, frame, true))
-            })
-            .collect();
+        let frames = g.frames.iter().map(|&(wid, frame)| {
+            state
+                .fullscreen_frame(g, wid)
+                .map_or_else(|| (wid, frame.round(), false), |frame| (wid, frame, true))
+        });
         Some((camera, frames))
     }
 
@@ -2541,7 +2540,6 @@ pub(crate) mod tests {
             .presentation(layout)
             .map(|(camera, frames)| {
                 frames
-                    .into_iter()
                     .map(|(wid, frame, fixed)| {
                         (wid, camera.frame_at_offset(frame, fixed, 1.0, camera.offset()))
                     })

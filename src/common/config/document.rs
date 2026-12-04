@@ -51,14 +51,6 @@ impl ConfigDocument {
 
     pub fn runtime(&self) -> anyhow::Result<Config> { Config::parse_validated(&self.to_string()) }
 
-    /// Generate from typed source using the handwritten default as the style template.
-    #[cfg(test)]
-    pub fn from_source(source: ConfigSource) -> anyhow::Result<Self> {
-        let mut document = Self::default();
-        document.update(|current| *current = source)?;
-        Ok(document)
-    }
-
     /// Transactional typed edits, including map insertion/removal and ordered rule lists.
     /// Only semantic differences are patched; omitted defaults remain omitted.
     pub fn update(&mut self, edit: impl FnOnce(&mut ConfigSource)) -> anyhow::Result<Config> {

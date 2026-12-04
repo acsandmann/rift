@@ -575,13 +575,8 @@ impl Reactor {
         // reply. Keeping them in `in_flight` prevents the authoritative recovery
         // snapshot from requesting replacement AX elements, leaving every affected
         // window unusable until its application is activated manually.
-        let abandoned = self
-            .window_inventory_manager
-            .in_flight
-            .drain()
-            .map(|(pid, _)| pid)
-            .collect::<Vec<_>>();
-        self.window_inventory_manager.pending.extend(abandoned);
+        let inventory = &mut self.window_inventory_manager;
+        inventory.pending.extend(inventory.in_flight.drain().map(|(pid, _)| pid));
     }
 
     fn window_needs_inventory(&self, wid: WindowId) -> bool {
@@ -3005,9 +3000,6 @@ impl Reactor {
         }
         let app = self.apps.get(&window_id.pid)?;
 
-        let app_name = app.info.localized_name.clone();
-        let bundle_id = app.info.bundle_id.clone();
-
         Some(RuntimeWindowData {
             layout_frame: None,
             id: window_id,
@@ -3015,11 +3007,10 @@ impl Reactor {
             externally_managed,
             is_focused: self.main_window() == Some(window_id),
             layout_position: None,
-            app_name,
+            app_name: app.info.localized_name.clone(),
             info: WindowInfo {
-                title: window_state.info.title.clone(),
                 frame: window_state.frame_monotonic,
-                bundle_id,
+                bundle_id: app.info.bundle_id.clone(),
                 ..window_state.info.clone()
             },
         })

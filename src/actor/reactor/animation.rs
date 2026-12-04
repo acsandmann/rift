@@ -673,6 +673,8 @@ impl Reactor {
             return None;
         };
         let (mut presentation, frames) = system.presentation(layout)?;
+        // Project the geometry before taking the presenter lock.
+        let frames: Vec<_> = frames.collect();
         let previous = self.presentations.remove(&space).and_then(|p| p.headless);
         let gesture = gesture.or_else(|| {
             self.viewport_gesture
@@ -2051,7 +2053,6 @@ mod tests {
                 presentation,
                 movement: None,
                 windows: frames
-                    .into_iter()
                     .map(|(wid, world, fixed)| {
                         let frame =
                             control.frame(wid, native.iter().find(|(id, _)| *id == wid).unwrap().1);
@@ -2157,6 +2158,7 @@ mod tests {
                     .changed()
             );
             let (_, targets) = system.presentation(layout).unwrap();
+            let targets: Vec<_> = targets.collect();
             let moved = targets.iter().find(|(wid, _, _)| *wid == visible).unwrap().1;
             let neighbor = targets.iter().find(|(wid, _, _)| *wid == hidden).unwrap().1;
             assert_eq!(moved.origin.x < neighbor.origin.x, direction == Direction::Left);
@@ -2317,15 +2319,20 @@ mod tests {
         system.begin_viewport_gesture(layout, now);
         let store = WindowTxStore::new();
         let wsid = WindowServerId::new(1);
+        let (presentation, base_frame) = {
+            let (presentation, mut frames) = system.presentation(layout).unwrap();
+            (presentation, frames.next().unwrap().1)
+        };
+        let viewport = presentation.snapshot(now);
         let camera = CameraAnimation {
-            presentation: system.presentation(layout).unwrap().0,
+            presentation,
             movement: None,
             windows: vec![PresentedWindow {
                 handle: handle.clone(),
                 wid,
                 wsid: Some(wsid),
                 from: rect(0.0, 0.0, 10.0, 10.0),
-                to: system.presentation(layout).unwrap().1[0].1,
+                to: base_frame,
                 fixed: false,
                 announced: false,
                 leased: false,
@@ -2342,7 +2349,7 @@ mod tests {
             },
             events: None,
             state: Arc::new(Mutex::new(PresentedCamera {
-                viewport: system.presentation(layout).unwrap().0.snapshot(now),
+                viewport,
                 gesture: None,
                 active: true,
                 stopped: false,
@@ -2426,9 +2433,9 @@ mod tests {
         system.cancel_viewport_gesture(layout);
         {
             let c = camera_mut(&mut manager).unwrap();
-            let (presentation, frames) = system.presentation(layout).unwrap();
+            let (presentation, mut frames) = system.presentation(layout).unwrap();
             c.presentation = presentation;
-            let mut base_frame = frames[0].1;
+            let mut base_frame = frames.next().unwrap().1;
             base_frame.origin.x += 0.5;
             c.windows.push(PresentedWindow {
                 handle,
