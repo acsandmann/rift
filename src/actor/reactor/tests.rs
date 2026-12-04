@@ -8849,7 +8849,11 @@ fn native_tab_replacement_remains_eligible_for_workspace_navigation() {
     assert!(reactor.windows.is_window_visible(new_wsid));
     assert_eq!(
         reactor.layout_manager.layout_engine.workspaces().step_workspace(
-            &reactor.windows, space, other, Some(true), Direction::Left,
+            &reactor.windows,
+            space,
+            other,
+            Some(true),
+            Direction::Left,
         ),
         Some(workspace),
         "skip_empty must not skip a workspace containing a native tab group"
