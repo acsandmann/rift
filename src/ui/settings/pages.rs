@@ -739,8 +739,11 @@ fn aspect_ratio(f: &mut FormBuilder) -> SettingsRow {
     let ui = f.ui;
     let message = Rc::new(ValidationMessage::new(&ui));
     let ratio = |s: &ConfigSource| s.settings.layout.bsp.single_window_aspect_ratio;
-    let set = |s: &mut ConfigSource, v| s.settings.layout.bsp.single_window_aspect_ratio = v;
-    let change = f.assign(ratio, set, Rc::downgrade(&message));
+    let change = f.assign(
+        ratio,
+        |s, v| s.settings.layout.bsp.single_window_aspect_ratio = v,
+        Rc::downgrade(&message),
+    );
     let field = Rc::new(NumberField::new(&ui).range(0.1, 10.0).on_change({
         let change = change.clone();
         move |value| change(Some(value))

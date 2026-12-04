@@ -677,11 +677,6 @@ impl Reactor {
         }
     }
 
-    #[cfg(test)]
-    fn raw_spaces_for_current_screens(&self) -> Vec<Option<SpaceId>> {
-        self.space_state.screens.iter().map(|s| s.space).collect()
-    }
-
     fn display_uuid_for_space(&self, space: SpaceId) -> Option<String> {
         self.space_state
             .screen_by_space(space)
@@ -3146,16 +3141,16 @@ impl Reactor {
     fn finalize_space_change(
         &mut self,
         changes: &mut Changes,
-        spaces: &[Option<SpaceId>],
         active_windows: Vec<(WindowServerId, Option<SpaceId>)>,
         preserve_missing_assignments: bool,
         invalidated_spaces: &[SpaceId],
     ) {
-        self.stale_cleanup_state = if spaces.iter().all(|space| space.is_none()) {
-            StaleCleanupState::Suppressed
-        } else {
-            StaleCleanupState::Enabled
-        };
+        self.stale_cleanup_state =
+            if self.space_state.screens.iter().all(|screen| screen.space.is_none()) {
+                StaleCleanupState::Suppressed
+            } else {
+                StaleCleanupState::Enabled
+            };
         if let Some(main_window) = self.main_window() {
             if let Some(space) = self.main_window_space() {
                 self.reconcile_layout_event(
@@ -3172,13 +3167,17 @@ impl Reactor {
         );
         changes.inventory_all = true;
 
-        if let Some(space) = self.workspace_command_space() {
+        let command_space = self.workspace_command_space();
+        if let Some(space) = command_space {
             changes.desktop_focus = Some(space);
         }
-        if let Some(space) = self
-            .workspace_command_space()
-            .or_else(|| spaces.iter().copied().flatten().find(|space| self.is_space_active(*space)))
-        {
+        if let Some(space) = command_space.or_else(|| {
+            self.space_state
+                .screens
+                .iter()
+                .filter_map(|screen| screen.space)
+                .find(|space| self.is_space_active(*space))
+        }) {
             changes.space(space).workspace_changed = true;
         }
     }
@@ -3440,7 +3439,6 @@ impl Reactor {
         self.space_state.membership_complete = membership_complete;
         let activation_config = self.activation_cfg();
         let topology_workflow::SpaceSnapshotAnalysis {
-            spaces,
             command_space_only_update,
             invalidates_pending_targets,
         } = analysis;
@@ -3661,7 +3659,6 @@ impl Reactor {
         let active_windows = self.authoritative_active_space_windows();
         self.finalize_space_change(
             changes,
-            &spaces,
             active_windows,
             !membership_complete,
             &invalidated_spaces,
@@ -4297,7 +4294,7 @@ impl Reactor {
             return None;
         }
         native()
-            .or_else(|| self.hidden_assigned_space_for_frame(wsid, frame))
+            .or_else(|| self.hidden_assigned_space_for_server_id(wsid?))
             .or_else(|| self.best_space_for_frame(frame))
     }
 
@@ -4390,35 +4387,11 @@ impl Reactor {
         self.resolve_drag_preview();
     }
 
-    #[cfg(test)]
-    fn ensure_active_drag(&mut self, wid: WindowId, frame: &CGRect) {
-        if self.drag_manager.actor.source().is_none_or(|source| source.window != wid) {
-            let server_id = self.windows.window(wid).and_then(|window| window.info.sys_id);
-            let origin_space = self.best_space_for_window(frame, server_id);
-            self.drag_manager.actor.begin_native(
-                crate::actor::drag::DragSource {
-                    window: wid,
-                    origin_frame: *frame,
-                    last_frame: *frame,
-                    origin_space,
-                    current_space: origin_space,
-                    tiled: true,
-                },
-                crate::actor::drag::DragScene::default(),
-            );
-        }
-    }
-
     fn best_space_for_window_state(&self, window: &WindowState) -> Option<SpaceId> {
         self.best_space_for_window(&window.frame_monotonic, window.info.sys_id)
     }
 
-    fn hidden_assigned_space_for_frame(
-        &self,
-        window_server_id: Option<WindowServerId>,
-        _frame: &CGRect,
-    ) -> Option<SpaceId> {
-        let wsid = window_server_id?;
+    fn hidden_assigned_space_for_server_id(&self, wsid: WindowServerId) -> Option<SpaceId> {
         let wid = self.windows.tracked_window_id(wsid)?;
         let assigned_space = self.assigned_space_for_window_id(wid)?;
         if !self.is_space_active(assigned_space)
@@ -4431,8 +4404,7 @@ impl Reactor {
     }
 
     fn hidden_assigned_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
-        let window = self.windows.window(wid)?;
-        self.hidden_assigned_space_for_frame(window.info.sys_id, &window.frame_monotonic)
+        self.hidden_assigned_space_for_server_id(self.windows.window(wid)?.info.sys_id?)
     }
 
     fn assigned_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
@@ -4455,7 +4427,7 @@ impl Reactor {
         let target_frame = self.window_tx_store.get(&wsid).and_then(|record| record.target())?;
         let assigned_space = self.assigned_space_for_window_id(wid)?;
         let target_space = self
-            .hidden_assigned_space_for_frame(Some(wsid), &target_frame)
+            .hidden_assigned_space_for_server_id(wsid)
             .or_else(|| self.best_space_for_frame(&target_frame))?;
         (target_space == assigned_space).then_some(target_space)
     }
@@ -4504,21 +4476,6 @@ impl Reactor {
             );
         }
         self.layout_manager.layout_engine.finish_native_reconcile(&self.windows);
-    }
-
-    #[cfg(test)]
-    fn reconcile_windows_with_authoritative_spaces(&mut self) {
-        let active_windows: Vec<_> = self
-            .windows
-            .iter_windows()
-            .filter_map(|(wid, state)| {
-                let wsid = state.info.sys_id?;
-                Some((wsid, self.authoritative_space_for_window_id(wid)))
-            })
-            .collect();
-        let mut changes = Changes::default();
-        self.reconcile_windows_in_authoritative_active_snapshot(&mut changes, &active_windows, &[]);
-        self.finish(changes, None, None);
     }
 
     fn current_reported_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
@@ -4603,17 +4560,7 @@ impl Reactor {
         frame: &CGRect,
         window_server_id: Option<WindowServerId>,
     ) -> Option<SpaceId> {
-        if let Some(wsid) = window_server_id
-            && self.is_known_fullscreen_window(wsid)
-        {
-            return None;
-        }
-
-        if let Some(space) = self.hidden_assigned_space_for_frame(window_server_id, frame) {
-            return Some(space);
-        }
-
-        self.best_space_for_frame(frame)
+        self.space_for_window_observation(frame, window_server_id, || None)
     }
 
     fn is_known_fullscreen_window(&self, wsid: WindowServerId) -> bool {

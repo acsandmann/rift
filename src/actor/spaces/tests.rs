@@ -168,22 +168,23 @@ fn active_display_change_updates_command_context_once_without_a_layout_refresh()
 
 #[test]
 fn every_physical_reconfiguration_revokes_authority_but_begin_only_does_not() {
-    use DisplayReconfigFlags as F;
     for (flags, revokes) in [
-        (F::empty(), false),
-        (F::BEGIN_CONFIGURATION, false),
-        (F::ADD, true),
-        (F::REMOVE, true),
-        (F::MOVED, true),
-        (F::SET_MAIN, true),
-        (F::SET_MODE, true),
-        (F::ENABLED, true),
-        (F::DISABLED, true),
-        (F::MIRROR, true),
-        (F::UNMIRROR, true),
-        (F::DESKTOP_SHAPE_CHANGED, true),
+        (DisplayReconfigFlags::empty(), false),
+        (DisplayReconfigFlags::BEGIN_CONFIGURATION, false),
+        (DisplayReconfigFlags::ADD, true),
+        (DisplayReconfigFlags::REMOVE, true),
+        (DisplayReconfigFlags::MOVED, true),
+        (DisplayReconfigFlags::SET_MAIN, true),
+        (DisplayReconfigFlags::SET_MODE, true),
+        (DisplayReconfigFlags::ENABLED, true),
+        (DisplayReconfigFlags::DISABLED, true),
+        (DisplayReconfigFlags::MIRROR, true),
+        (DisplayReconfigFlags::UNMIRROR, true),
+        (DisplayReconfigFlags::DESKTOP_SHAPE_CHANGED, true),
         (
-            F::BEGIN_CONFIGURATION | F::SET_MAIN | F::DESKTOP_SHAPE_CHANGED,
+            DisplayReconfigFlags::BEGIN_CONFIGURATION
+                | DisplayReconfigFlags::SET_MAIN
+                | DisplayReconfigFlags::DESKTOP_SHAPE_CHANGED,
             true,
         ),
     ] {

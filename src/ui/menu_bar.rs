@@ -1,7 +1,5 @@
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
-#[cfg(test)]
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,11 +58,6 @@ const CORNER_RADIUS: f64 = 3.0;
 const BORDER_WIDTH: f64 = 1.0;
 const CONTENT_INSET: f64 = 2.0;
 const FONT_SIZE: f64 = 11.0;
-
-#[cfg(test)]
-thread_local! {
-    static LAYOUT_LIBRARY_SCANS: Cell<usize> = const { Cell::new(0) };
-}
 
 #[derive(Debug, Clone)]
 pub enum MenuAction {
@@ -129,26 +122,6 @@ struct WorkspaceMenuItem {
     index: usize,
     name: String,
     item: Retained<NSMenuItem>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WorkspaceTopology {
-    identity: String,
-    index: usize,
-    name: String,
-}
-
-#[cfg(test)]
-fn workspace_topology(workspaces: &[Workspace]) -> Vec<WorkspaceTopology> {
-    workspaces
-        .iter()
-        .map(|workspace| WorkspaceTopology {
-            identity: workspace.id.clone(),
-            index: workspace.index,
-            name: workspace.name.clone(),
-        })
-        .collect()
 }
 
 impl MenuIcon {
@@ -791,8 +764,6 @@ fn layout_file_title(path: &Path) -> Option<String> {
 }
 
 fn layout_library_files_in(directory: &Path) -> Vec<(String, PathBuf)> {
-    #[cfg(test)]
-    LAYOUT_LIBRARY_SCANS.with(|scans| scans.set(scans.get() + 1));
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -1366,49 +1337,6 @@ mod layout_library_tests {
         let names = layouts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
 
         assert_eq!(names, ["gaming", "Work"]);
-    }
-
-    #[test]
-    fn workspace_state_changes_do_not_invalidate_topology_or_scan_library() {
-        let before = vec![
-            workspace("one", 0, "main", true, "bsp"),
-            workspace("two", 1, "web", false, "stack"),
-        ];
-        let after_switch = vec![
-            workspace("one", 0, "main", false, "bsp"),
-            workspace("two", 1, "web", true, "master_stack"),
-        ];
-        let scans_before = LAYOUT_LIBRARY_SCANS.with(Cell::get);
-
-        assert_eq!(workspace_topology(&before), workspace_topology(&after_switch));
-        assert_eq!(LAYOUT_LIBRARY_SCANS.with(Cell::get), scans_before);
-    }
-
-    #[test]
-    fn workspace_topology_changes_for_create_rename_delete_and_reorder() {
-        let base = vec![
-            workspace("one", 0, "main", true, "bsp"),
-            workspace("two", 1, "web", false, "stack"),
-        ];
-        let created = vec![
-            workspace("one", 0, "main", true, "bsp"),
-            workspace("two", 1, "web", false, "stack"),
-            workspace("three", 2, "chat", false, "bsp"),
-        ];
-        let renamed = vec![
-            workspace("one", 0, "primary", true, "bsp"),
-            workspace("two", 1, "web", false, "stack"),
-        ];
-        let deleted = vec![workspace("one", 0, "main", true, "bsp")];
-        let reordered = vec![
-            workspace("two", 0, "web", false, "stack"),
-            workspace("one", 1, "main", true, "bsp"),
-        ];
-        let topology = workspace_topology(&base);
-
-        for changed in [&created, &renamed, &deleted, &reordered] {
-            assert_ne!(topology, workspace_topology(changed));
-        }
     }
 
     #[test]

@@ -2377,7 +2377,7 @@ mod tests {
                 "camera must use its cached 2x scale"
             );
         });
-        let presentation_txid = store.last_txid(&wsid);
+        let presentation_txid = store.get(&wsid).unwrap().txid;
         // Camera work remains eligible on consecutive 120Hz input refreshes.
         for tick in 1..=2 {
             let camera = camera_mut(&mut manager).unwrap();
@@ -2385,7 +2385,7 @@ mod tests {
             camera.sample(now + Duration::from_secs_f64(tick as f64 / 120.0));
             assert_eq!(collect_requests(&mut rx).len(), 1);
             assert_eq!(
-                store.last_txid(&wsid),
+                store.get(&wsid).unwrap().txid,
                 presentation_txid,
                 "display sampling cannot advance transactions"
             );

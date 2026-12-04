@@ -15,9 +15,6 @@ pub struct TransactionId(u32);
 
 impl TransactionId {
     pub(crate) fn new(id: u32) -> Self { Self(id) }
-
-    #[cfg(test)]
-    pub fn next(self) -> Self { Self(self.0.wrapping_add(1)) }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -144,16 +141,6 @@ impl WindowTxStore {
             record.write = FrameWrite::Settled { target, observed };
         }
     }
-
-    #[cfg(test)]
-    pub fn set_last_txid(&self, id: WindowServerId, txid: TransactionId) {
-        self.0.records.insert(id, TxRecord { txid, write: FrameWrite::Idle });
-    }
-
-    #[cfg(test)]
-    pub fn last_txid(&self, id: &WindowServerId) -> TransactionId {
-        self.get(id).map(|record| record.txid).unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -167,9 +154,8 @@ mod tests {
         let store = WindowTxStore::new();
         let wsid = WindowServerId::new(1);
         let target = CGRect::new(CGPoint::new(10.0, 20.0), CGSize::new(30.0, 40.0));
-        let txid = store.begin(wsid, None);
-        store.insert(wsid, txid, target);
-        assert_eq!(txid, TransactionId::default().next());
+        let txid = store.begin(wsid, Some(target));
+        assert_eq!(txid, TransactionId::new(1));
         assert_eq!(store.get(&wsid).unwrap().target(), Some(target));
 
         store.clear_target(&wsid);
@@ -178,8 +164,8 @@ mod tests {
         assert_eq!(record.txid, txid);
         assert_eq!(record.target(), None);
 
-        let newer = store.begin(wsid, None);
-        store.insert(wsid, newer, target);
+        let newer = store.begin(wsid, Some(target));
+        assert_eq!(newer, TransactionId::new(2));
         store.clear_target_if_current(&wsid, txid);
         assert_eq!(
             store.get(&wsid).unwrap().target(),
@@ -187,37 +173,23 @@ mod tests {
             "late retirement must preserve the new target"
         );
         store.clear_target_if_current(&wsid, newer);
-        assert_eq!(store.get(&wsid).unwrap().target(), None);
-        assert_eq!(store.last_txid(&wsid), newer);
+        let record = store.get(&wsid).unwrap();
+        assert_eq!(record.target(), None);
+        assert_eq!(record.txid, newer);
     }
 
     #[test]
-    fn next_txid_advances_after_clearing_target() {
-        let store = WindowTxStore::new();
-        let wsid = WindowServerId::new(2);
-
-        let txid_1 = store.begin(wsid, None);
-        let target = CGRect::new(CGPoint::new(1.0, 2.0), CGSize::new(3.0, 4.0));
-        store.insert(wsid, txid_1, target);
-        store.clear_target(&wsid);
-
-        let txid_2 = store.begin(wsid, None);
-        assert_eq!(txid_2, txid_1.next());
-    }
-
-    #[test]
-    fn set_last_txid_clears_any_stale_target() {
+    fn beginning_without_target_retires_the_pending_frame() {
         let store = WindowTxStore::new();
         let wsid = WindowServerId::new(3);
-        let txid_1 = store.begin(wsid, None);
         let target = CGRect::new(CGPoint::new(5.0, 6.0), CGSize::new(7.0, 8.0));
-        store.insert(wsid, txid_1, target);
+        let previous = store.begin(wsid, Some(target));
 
-        let txid_2 = txid_1.next();
-        store.set_last_txid(wsid, txid_2);
+        let fence = store.begin(wsid, None);
 
         let record = store.get(&wsid).expect("tx record should exist");
-        assert_eq!(record.txid, txid_2);
+        assert_ne!(fence, previous);
+        assert_eq!(record.txid, fence);
         assert_eq!(record.target(), None);
     }
 }

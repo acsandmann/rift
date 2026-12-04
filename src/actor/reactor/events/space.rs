@@ -13,7 +13,6 @@ use crate::sys::window_server::WindowServerId;
 
 #[derive(Debug)]
 pub(crate) struct SpaceSnapshotAnalysis {
-    pub(crate) spaces: Vec<Option<SpaceId>>,
     pub(crate) command_space_only_update: bool,
     pub(crate) invalidates_pending_targets: bool,
 }
@@ -25,29 +24,29 @@ pub(crate) fn analyze_space_snapshot(
     activation_config: SpaceActivationConfig,
     incoming: &ForwardedSpaceState,
 ) -> SpaceSnapshotAnalysis {
-    let active_window_membership_changed =
-        current.active_window_spaces != incoming.active_window_spaces;
-    let spaces = incoming.screens.iter().map(|screen| screen.space).collect();
-    let effective_active_spaces = activation_policy
-        .active_spaces_on_screens(activation_config, &incoming.screens, &incoming.active_spaces)
-        .collect();
     let command_space_only_update = !incoming.display_set_changed
         && !incoming.should_force_refresh_layout
         && incoming.space_remaps.is_empty()
         && incoming.resized_spaces.is_empty()
         && current.screens == incoming.screens
         && current.fullscreen_spaces == incoming.fullscreen_spaces
-        && current_effective_active_spaces == &effective_active_spaces
         && current.display_space_ids == incoming.display_space_ids
         && current.membership_complete == incoming.membership_complete
         && incoming.destroyed_spaces.is_empty()
-        && !active_window_membership_changed;
+        && current.active_window_spaces == incoming.active_window_spaces
+        && *current_effective_active_spaces
+            == activation_policy
+                .active_spaces_on_screens(
+                    activation_config,
+                    &incoming.screens,
+                    &incoming.active_spaces,
+                )
+                .collect();
     let invalidates_pending_targets = incoming.display_set_changed
         || incoming.should_force_refresh_layout
         || !incoming.space_remaps.is_empty()
         || !incoming.resized_spaces.is_empty();
     SpaceSnapshotAnalysis {
-        spaces,
         command_space_only_update,
         invalidates_pending_targets,
     }

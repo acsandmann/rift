@@ -292,6 +292,17 @@ mod tests {
     }
 
     #[test]
+    fn response_is_untagged() {
+        let response = RiftResponse::Success {
+            data: serde_json::json!({ "ok": true }),
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({ "data": { "ok": true } })
+        );
+    }
+
+    #[test]
     fn legacy_stringified_reactor_commands_still_decode() {
         let request: RiftRequest = serde_json::from_value(serde_json::json!({
             "execute_command": {

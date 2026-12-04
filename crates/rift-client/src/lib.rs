@@ -998,24 +998,4 @@ mod tests {
         let result = parse_json_payload::<RiftResponse>(b"{\"data\":true}", "response");
         assert!(matches!(result, Err(ClientError::MissingTerminator { .. })));
     }
-
-    #[test]
-    fn request_uses_the_existing_wire_format() {
-        let request = RiftRequest::GetWindows { space_id: Some(7) };
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::json!({ "get_windows": { "space_id": 7 } })
-        );
-    }
-
-    #[test]
-    fn response_is_untagged() {
-        let response = RiftResponse::Success {
-            data: serde_json::json!({ "ok": true }),
-        };
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            serde_json::json!({ "data": { "ok": true } })
-        );
-    }
 }

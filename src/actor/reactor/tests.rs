@@ -2159,7 +2159,8 @@ fn failed_frame_write_retries_full_geometry_on_next_arrange() {
                 bounds,
             )
         });
-        let txid = reactor.window_tx_store.last_txid(&reactor.test_window_server_id(wid));
+        let wsid = reactor.test_window_server_id(wid);
+        let txid = reactor.window_tx_store.get(&wsid).unwrap().txid;
         apps.requests();
 
         reactor.handle_event(Event::WindowFrameWriteFailed(wid, txid));
@@ -2231,7 +2232,7 @@ fn accepted_frame_settles_the_write_without_retrying_an_adjusted_size() {
     let target = CGRect::new(CGPoint::new(20., 20.), CGSize::new(620., 500.));
     let accepted = CGRect::new(target.origin, CGSize::new(700., 500.));
     assert!(arrange(&mut reactor, target));
-    let txid = reactor.window_tx_store.last_txid(&wsid);
+    let txid = reactor.window_tx_store.get(&wsid).unwrap().txid;
     apps.requests();
 
     let readback = |frame, txid| {
@@ -2248,7 +2249,7 @@ fn accepted_frame_settles_the_write_without_retrying_an_adjusted_size() {
     assert!(!arrange(&mut reactor, target));
     assert!(apps.requests().is_empty());
     assert!(arrange(&mut reactor, new_target));
-    let newer = reactor.window_tx_store.last_txid(&wsid);
+    let newer = reactor.window_tx_store.get(&wsid).unwrap().txid;
     reactor.handle_event(readback(accepted, txid));
     assert_eq!(
         reactor.window_tx_store.get(&wsid).and_then(|record| record.target()),
@@ -2661,11 +2662,10 @@ fn events_that_change_no_managed_layout_do_not_arrange() {
 
     // A stale transaction while a newer target is pending, duplicate minimize
     // edges, and events for unknown windows.
-    let current = reactor.window_tx_store.begin(wsid, None);
-    reactor.window_tx_store.insert(wsid, current, at(40.0));
+    reactor.window_tx_store.begin(wsid, Some(at(40.0)));
     let unknown = WindowId::new(wid.pid + 100, wid.idx.get());
     for (case, (event, checked)) in [
-        (moved(wid, at(60.0), Some(current.next()), false), true),
+        (moved(wid, at(60.0), Some(txid), false), true),
         (Event::WindowMinimized(wid), false),
         (Event::WindowMinimized(wid), true),
         (Event::WindowDeminiaturized(wid), false),
@@ -3191,7 +3191,10 @@ fn stale_user_space_disappearance_does_not_restore_old_display_assignment() {
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space2));
     assert!(reactor.windows.is_window_visible(wsid));
 
-    reactor.reconcile_windows_with_authoritative_spaces();
+    let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+    snapshot.active_window_spaces.insert(wsid, space2);
+    snapshot.membership_complete = true;
+    reactor.handle_event(Event::SpaceStateChanged(snapshot));
 
     assert_eq!(
         reactor.assigned_space_for_window_id(wid),
@@ -3211,7 +3214,10 @@ fn stale_user_space_appearance_does_not_restore_old_display_assignment() {
 
     assert!(reactor.windows.is_window_visible(wsid));
 
-    reactor.reconcile_windows_with_authoritative_spaces();
+    let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+    snapshot.active_window_spaces.insert(wsid, space2);
+    snapshot.membership_complete = true;
+    reactor.handle_event(Event::SpaceStateChanged(snapshot));
 
     assert_eq!(
         reactor.assigned_space_for_window_id(wid),
@@ -3902,18 +3908,19 @@ fn mission_control_refresh_known_visible_fallback_does_not_restore_window_moved_
 
 #[test]
 fn mission_control_enter_clears_active_drag_state() {
-    let mut reactor = test_reactor();
-    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-    let space = SpaceId::new(1);
-    let wid = WindowId::new(1, 1);
-    let frame = CGRect::new(CGPoint::new(50., 50.), CGSize::new(100., 100.));
-
-    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-    reactor.insert_test_window_state(wid, frame, Some(WindowServerId::new(1)), true);
-    reactor.ensure_active_drag(wid, &frame);
+    let (mut reactor, wid, _, space, _, _) = reactor_with_window_on_space1();
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(space, wid));
+    let mut frame = reactor.windows.window(wid).unwrap().frame_monotonic;
+    frame.origin.x += 30.0;
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        frame,
+        None,
+        Requested(false),
+        Some(MouseState::Down),
+    ));
 
     assert!(reactor.drag_manager.actor.is_active());
-    reactor.drag_manager.sync_motion_gate();
     assert!(
         reactor
             .drag_manager
@@ -4646,9 +4653,9 @@ fn app_rescue_after_clamped_hide_is_hidden_again() {
     assert!(reactor.assign_test_window_to_workspace(space, wid, workspaces[0]));
     let _ = apps.requests();
     assert!(reactor.arrange_test(true, None));
-    let hidden_target =
-        reactor.window_tx_store.get(&wsid).and_then(|record| record.target()).unwrap();
-    let txid = reactor.window_tx_store.last_txid(&wsid);
+    let write = reactor.window_tx_store.get(&wsid).unwrap();
+    let hidden_target = write.target().unwrap();
+    let txid = write.txid;
     let _ = apps.requests();
     let clamped = CGRect::new(
         CGPoint::new(hidden_target.origin.x, hidden_target.origin.y - 41.),
@@ -6833,7 +6840,7 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
     });
     manager.handle_message(rx.commands.try_recv().unwrap());
     let wsid = reactor.windows.window(right).unwrap().info.sys_id.unwrap();
-    let txid = reactor.window_tx_store.last_txid(&wsid);
+    let txid = reactor.window_tx_store.get(&wsid).unwrap().txid;
     // An intermediate AX frame can coincide with the next layout's target.
     reactor.handle_event(Event::WindowFrameChanged(
         right,
@@ -7184,7 +7191,12 @@ fn normal_macos_space_switch_does_not_arm_topology_relayout() {
         Some(SpaceId::new(222)),
     ]));
     assert_eq!(
-        reactor.raw_spaces_for_current_screens(),
+        reactor
+            .space_state
+            .screens
+            .iter()
+            .map(|screen| screen.space)
+            .collect::<Vec<_>>(),
         vec![Some(SpaceId::new(111)), Some(SpaceId::new(222))],
         "Screen state should still advance to the newly active macOS spaces"
     );
@@ -7263,7 +7275,12 @@ fn fullscreen_transition_preserves_other_display_space() {
     ]));
 
     assert_eq!(
-        reactor.raw_spaces_for_current_screens(),
+        reactor
+            .space_state
+            .screens
+            .iter()
+            .map(|screen| screen.space)
+            .collect::<Vec<_>>(),
         vec![Some(left_space_2), None],
         "fullscreen transitions on one display must not accept a transient user-space change on another display"
     );
@@ -7296,7 +7313,12 @@ fn user_space_switch_is_allowed_while_other_display_already_fullscreen() {
     ]));
 
     assert_eq!(
-        reactor.raw_spaces_for_current_screens(),
+        reactor
+            .space_state
+            .screens
+            .iter()
+            .map(|screen| screen.space)
+            .collect::<Vec<_>>(),
         vec![Some(left_space_1), None],
         "Once another display is already fullscreen, user space switches on this display should still be accepted"
     );
@@ -14465,7 +14487,12 @@ fn native_fullscreen_restores_middle_window_exactly_across_notification_ordering
                 reactor.handle_event(Event::WindowFrameChanged(
                     window,
                     CGRect::new(CGPoint::new(0., 1.), CGSize::new(1000., 999.)),
-                    Some(reactor.window_tx_store.last_txid(&wsid)),
+                    Some(
+                        reactor
+                            .window_tx_store
+                            .get(&wsid)
+                            .map_or_else(TransactionId::default, |write| write.txid),
+                    ),
                     Requested(false),
                     Some(if early == 7 {
                         MouseState::Down
