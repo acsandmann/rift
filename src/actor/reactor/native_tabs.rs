@@ -18,7 +18,8 @@ impl Reactor {
     /// Require AX tab evidence and one outgoing predecessor; same PID alone
     /// would incorrectly combine independent windows or separate tab groups.
     pub(super) fn replace_native_tab(&mut self, incoming: WindowId, info: &mut WindowInfo) {
-        if !info.is_standard || info.is_minimized || info.sys_id.is_none() {
+        let Some(incoming_wsid) = info.sys_id else { return };
+        if !info.is_standard || info.is_minimized {
             return;
         }
         if self.layout_manager.layout_engine.space_with_window(incoming).is_some() {
@@ -72,6 +73,9 @@ impl Reactor {
         replacement.manage_override = manage_override;
         self.windows.insert_window(incoming, replacement);
         self.windows.replace_window_identity(old, incoming);
+        // The outgoing tab may be ordered out; its visibility is not persistent
+        // group metadata. The newly discovered representative is visible.
+        self.windows.mark_window_visible(incoming_wsid);
         self.replace_window_identity(old, incoming, Some(old_wsid));
         debug!(?old, ?incoming, "Replaced native tab in existing layout slot");
     }

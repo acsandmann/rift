@@ -8817,6 +8817,46 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
 }
 
 #[test]
+fn native_tab_replacement_remains_eligible_for_workspace_navigation() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let old = WindowId::new(1, 1);
+    let new = WindowId::new(1, 2);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let workspace = reactor.test_workspace(space, 0);
+    let other = reactor.test_workspace(space, 1);
+    reactor.handle_event(Event::ApplicationGloballyActivated(old.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(old, space, None));
+
+    let mut info = reactor.windows.window(old).unwrap().info.clone();
+    let old_wsid = info.sys_id.unwrap();
+    let new_wsid = WindowServerId::new(10_002);
+    info.sys_id = Some(new_wsid);
+    info.has_native_tabs = true;
+    info.frame = reactor.windows.window(old).unwrap().frame_monotonic;
+    // The incoming tab can be visible before AX discovers it, while the old
+    // representative has already been ordered out.
+    reactor.mark_test_window_visible_in_space(new_wsid, space);
+    reactor.handle_event(Event::WindowServerHidden(old_wsid));
+    window_server::set_window_ordered_in_override(old_wsid, Some(false));
+    reactor.discover_test_windows(old.pid, vec![(new, info)], vec![new]);
+    window_server::set_window_ordered_in_override(old_wsid, None);
+
+    assert_eq!(reactor.test_workspace_for_window(space, new), Some(workspace));
+    assert_eq!(reactor.windows.workspace_windows(workspace), vec![new]);
+    assert!(reactor.windows.can_place_window(new));
+    assert!(reactor.windows.is_window_visible(new_wsid));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.workspaces().step_workspace(
+            &reactor.windows, space, other, Some(true), Direction::Left,
+        ),
+        Some(workspace),
+        "skip_empty must not skip a workspace containing a native tab group"
+    );
+}
+
+#[test]
 fn native_tab_switches_in_two_groups_preserve_each_groups_slot() {
     let (_apps, mut reactor, screen, space, first, second) = native_tab_layout_fixture();
     // Switch both groups, then return to their original tabs. Neither group
