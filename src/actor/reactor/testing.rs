@@ -37,13 +37,9 @@ impl Reactor {
         &mut self,
         space: crate::sys::screen::SpaceId,
     ) -> Vec<crate::model::virtual_workspace::VirtualWorkspaceId> {
-        self.layout_manager
-            .layout_engine
-            .workspaces_mut()
-            .list_workspaces(space)
-            .iter()
-            .map(|(id, _)| *id)
-            .collect()
+        let workspaces = self.layout_manager.layout_engine.workspaces_mut();
+        workspaces.ensure_space_initialized(space);
+        workspaces.workspace_ids(space)
     }
 
     pub fn test_workspace(
@@ -51,7 +47,11 @@ impl Reactor {
         space: crate::sys::screen::SpaceId,
         index: usize,
     ) -> crate::model::virtual_workspace::VirtualWorkspaceId {
-        self.test_workspace_ids(space)[index]
+        self.layout_manager
+            .layout_engine
+            .workspaces_mut()
+            .workspace_id_at(space, Some(index))
+            .expect("test workspace should exist")
     }
 
     pub fn test_workspace_for_window(

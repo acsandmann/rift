@@ -2451,6 +2451,20 @@ fn set_height_share(column: &mut Column, row: usize, share: f64, scale: f64) {
 }
 
 impl ScrollingLayoutSystem {
+    pub(crate) fn window_positions(
+        &self,
+        layout: LayoutId,
+    ) -> HashMap<WindowId, rift_protocol::WindowLayoutPosition> {
+        let state = self.layouts.get(layout).expect("unknown scrolling layout");
+        let mut positions = HashMap::default();
+        for (column, strip) in state.arrangement.columns.iter().enumerate() {
+            for (row, entry) in strip.rows.iter().enumerate() {
+                positions.insert(entry.window, rift_protocol::WindowLayoutPosition { column, row });
+            }
+        }
+        positions
+    }
+
     pub(crate) fn draw_tree(&self, layout: LayoutId) -> String {
         let Some(state) = self.layouts.get(layout) else {
             return String::new();

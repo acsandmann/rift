@@ -3204,6 +3204,20 @@ impl LayoutEngine {
         gaps: &crate::common::config::GapSettings,
         stack_line: crate::common::config::StackLineReserve,
     ) -> Vec<(WindowId, CGRect)> {
+        self.workspace_frames(window_store, space, workspace_id, screen, gaps, stack_line)
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn workspace_frames(
+        &self,
+        window_store: &WindowStore,
+        space: SpaceId,
+        workspace_id: VirtualWorkspaceId,
+        screen: CGRect,
+        gaps: &crate::common::config::GapSettings,
+        stack_line: crate::common::config::StackLineReserve,
+    ) -> HashMap<WindowId, CGRect> {
         let mut positions: HashMap<_, _> = self
             .calculate_workspace_layout(space, workspace_id, screen, gaps, stack_line)
             .into_iter()
@@ -3218,7 +3232,7 @@ impl LayoutEngine {
             }
         }
 
-        positions.into_iter().collect()
+        positions
     }
 
     pub(crate) fn selected_window(&mut self, space: SpaceId) -> Option<WindowId> {

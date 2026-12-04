@@ -666,10 +666,6 @@ impl Reactor {
         accepted
     }
 
-    fn active_space_ids(&self) -> Vec<u64> {
-        self.active_spaces.iter().map(|space| space.get()).collect()
-    }
-
     fn activation_cfg(&self) -> SpaceActivationConfig {
         SpaceActivationConfig {
             default_disable: self.config.settings.default_disable,

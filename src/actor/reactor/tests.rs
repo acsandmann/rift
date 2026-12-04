@@ -878,10 +878,20 @@ fn forwarded_space_snapshot_respects_toggled_space_activation_policy() {
     )));
     assert!(!reactor.is_space_active(space));
 
-    reactor.handle_event(space_state_event(vec![screen, other_screen], vec![
-        Some(space),
-        Some(other_space),
-    ]));
+    reactor.handle_event(space_state_event_with(
+        vec![screen, other_screen],
+        vec![Some(space), Some(other_space)],
+        |snapshot| {
+            snapshot
+                .display_space_ids
+                .insert(snapshot.screens[0].display_uuid.clone(), vec![
+                    SpaceId::new(4),
+                    space,
+                    SpaceId::new(3),
+                ]);
+            snapshot.display_space_ids.remove(&snapshot.screens[1].display_uuid);
+        },
+    ));
 
     assert!(
         !reactor.is_space_active(space),
@@ -895,15 +905,20 @@ fn forwarded_space_snapshot_respects_toggled_space_activation_policy() {
     assert_eq!(display["is_active_space"], false);
     assert_eq!(display["is_active_context"], true);
     assert_eq!(display["active_space_ids"], serde_json::json!([]));
-    assert_eq!(display["inactive_space_ids"], serde_json::json!([1]));
+    assert_eq!(display["inactive_space_ids"], serde_json::json!([4, 1, 3]));
     assert!(displays[1].is_visible_space);
     assert!(displays[1].is_active_space);
     assert!(!displays[1].is_active_context);
+    assert_eq!(displays[1].active_space_ids, [other_space.get()]);
+    assert!(displays[1].inactive_space_ids.is_empty());
 
     reactor.handle_event(Event::Command(Command::Reactor(
         ReactorCommand::ToggleSpaceActivated,
     )));
-    assert!(reactor.query_displays()[0].is_active_space);
+    let displays = reactor.query_displays();
+    assert!(displays[0].is_active_space);
+    assert_eq!(displays[0].active_space_ids, [space.get()]);
+    assert_eq!(displays[0].inactive_space_ids, [4, 3]);
 }
 
 #[test]
@@ -6284,9 +6299,9 @@ fn workspace_query_exposes_scrolling_order_for_inactive_workspace() {
     });
     apps.simulate_until_quiet(&mut reactor);
 
-    // The latest window is selected. Moving it left changes topology without changing
-    // workspace membership/insertion order.
-    reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Left));
+    // Join the first window to its right neighbor without changing membership order.
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, w1));
+    reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Right));
     apps.simulate_until_quiet(&mut reactor);
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, w2));
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
@@ -6302,7 +6317,7 @@ fn workspace_query_exposes_scrolling_order_for_inactive_workspace() {
     );
     assert_eq!(
         inactive.windows.iter().map(|window| window.id).collect::<Vec<_>>(),
-        vec![w1, w3, w2]
+        vec![w3, w1, w2]
     );
     assert_eq!(
         inactive
@@ -6310,7 +6325,7 @@ fn workspace_query_exposes_scrolling_order_for_inactive_workspace() {
             .iter()
             .map(|window| window.layout_position.map(|position| (position.column, position.row)))
             .collect::<Vec<_>>(),
-        vec![Some((0, 0)), Some((1, 0)), Some((2, 0))]
+        vec![Some((0, 0)), Some((0, 1)), Some((1, 0))]
     );
 }
 

@@ -1,5 +1,7 @@
+use objc2_core_foundation::CGRect;
 pub use rift_protocol::{DisplaySelector, ReactorCommand};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::actor::app::{AppInfo, AppThreadHandle, WindowId, pid_t};
 use crate::common::log::MetricsCommand;
@@ -129,8 +131,6 @@ impl WindowState {
     }
 }
 
-use thiserror::Error;
-
 #[derive(Debug, Error)]
 pub enum ReactorError {
     #[error("App communication failed: {0}")]
@@ -140,34 +140,3 @@ pub enum ReactorError {
         #[from] tokio::sync::mpsc::error::TrySendError<crate::actor::stack_line::Event>,
     ),
 }
-
-#[cfg(test)]
-mod tests {
-    use rift_protocol::{RestoreScope, RestoreSource};
-
-    use super::*;
-
-    #[test]
-    fn legacy_restore_command_defaults_to_portable_source_policy() {
-        let mut serialized = serde_json::to_value(ReactorCommand::RestoreLayout {
-            path: "layout.ron".into(),
-            scope: RestoreScope::Workspace,
-            source: RestoreSource::CurrentSpace,
-        })
-        .unwrap();
-        serialized
-            .get_mut("restore_layout")
-            .and_then(serde_json::Value::as_object_mut)
-            .unwrap()
-            .remove("source");
-
-        let restored: ReactorCommand = serde_json::from_value(serialized).unwrap();
-
-        assert_eq!(restored, ReactorCommand::RestoreLayout {
-            path: "layout.ron".into(),
-            scope: RestoreScope::Workspace,
-            source: RestoreSource::SavedActiveSpace,
-        });
-    }
-}
-use objc2_core_foundation::CGRect;
