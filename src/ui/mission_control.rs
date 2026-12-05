@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use cgs::compositor::preview::{DesktopSurfaceFrame, PreviewLayer, WarmPreviewSize};
 use cgs::compositor::{CgsWindow, LayerTransaction, WindowSurface, release_layer_tree};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -32,6 +33,7 @@ use crate::sys::screen::{NSScreenExt, ScreenInfo};
 const MIN_ZOOM: f64 = 0.08;
 const MAX_ZOOM: f64 = 2.0;
 const OVERVIEW_ZOOM: f64 = 0.34;
+const OFFSCREEN_PREVIEW_ZOOM: f64 = 0.20;
 const EXIT_MOTION: f64 = 0.28;
 const HANDOFF_RECOVERY: f64 = 1.5;
 // Just a few refresh intervals: soften texture/chrome differences without a
@@ -589,7 +591,7 @@ struct DisplayOverview {
     camera: Camera,
     home: Camera,
     motion: Option<Motion>,
-    background: Retained<CALayer>,
+    background: PreviewLayer,
     root: Retained<CALayer>,
     pictures: Retained<CALayer>,
     focus_ring: Retained<CALayer>,
@@ -620,7 +622,7 @@ impl DisplayOverview {
         info: ScreenInfo,
         workspaces: Vec<RuntimeWorkspaceData>,
         mtm: MainThreadMarker,
-        wallpaper: Option<&CGImage>,
+        wallpaper: Option<&DesktopSurfaceFrame>,
     ) -> Option<Self> {
         let screen =
             NSScreen::screens(mtm).iter().find(|s| s.get_number().ok() == Some(info.id))?;
@@ -636,25 +638,32 @@ impl DisplayOverview {
         let root = layer(CGRect::new(CGPoint::ZERO, bounds.size), scale);
         root.setGeometryFlipped(true);
         root.setMasksToBounds(true);
-        let background = layer(rect(0., -inset, full.size.width, full.size.height), scale);
+        let mut background = PreviewLayer::with_layer(layer(
+            rect(0., -inset, full.size.width, full.size.height),
+            scale,
+        ));
         if let Some(image) = wallpaper {
-            set_desktop_snapshot(&background, image);
+            set_desktop_snapshot(&mut background, image);
         } else if let Some(url) = NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&screen)
             && let Some(image) = NSImage::initWithContentsOfURL(NSImage::alloc(), &url)
             && let Some(image) = unsafe {
                 image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
             }
         {
-            image_contents(&background, &image);
+            image_contents(background.layer(), &image);
             unsafe {
-                background.setContentsGravity(objc2_quartz_core::kCAGravityResizeAspectFill);
+                background
+                    .layer()
+                    .setContentsGravity(objc2_quartz_core::kCAGravityResizeAspectFill);
             }
         } else {
             // No usable image file; retain a neutral background if snapshot capture also fails.
-            background.setBackgroundColor(Some(&NSColor::windowBackgroundColor().CGColor()));
+            background
+                .layer()
+                .setBackgroundColor(Some(&NSColor::windowBackgroundColor().CGColor()));
         }
-        background.setOpacity(0.);
-        root.addSublayer(&background);
+        background.layer().setOpacity(0.);
+        root.addSublayer(background.layer());
         let pictures = layer(CGRect::ZERO, scale);
         pictures.setZPosition(0.5);
         pictures.setAnchorPoint(CGPoint::ZERO);
@@ -1290,6 +1299,55 @@ impl DisplayOverview {
             .map(|(index, _)| index)
     }
 
+    fn warm_preview_sizes(&self, camera: Camera) -> impl Iterator<Item = WarmPreviewSize> + '_ {
+        let desktop = self.desktop_camera();
+        let viewport = self.bounds.size;
+        self.windows.iter().map(move |w| {
+            let start = desktop.frame(w.world);
+            let end = camera.frame(w.world);
+            // CA interpolates the projected edges. Intersect the four intervals
+            // in which a window overlaps the viewport to find its peak on-screen size.
+            let edges = |frame: CGRect| {
+                [
+                    frame.max().x,
+                    frame.max().y,
+                    viewport.width - frame.min().x,
+                    viewport.height - frame.min().y,
+                ]
+            };
+            let mut first: f64 = 0.;
+            let mut last: f64 = 1.;
+            for (a, b) in edges(start).into_iter().zip(edges(end)) {
+                if a <= 0. && b <= 0. {
+                    first = 2.;
+                    break;
+                }
+                if a < 0. {
+                    first = first.max(a / (a - b));
+                } else if b < 0. {
+                    last = last.min(a / (a - b));
+                }
+            }
+            let zoom = if first <= last {
+                let progress = if camera.zoom >= desktop.zoom {
+                    last
+                } else {
+                    first
+                };
+                (desktop.zoom + (camera.zoom - desktop.zoom) * progress).min(1.)
+            } else {
+                camera.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
+            };
+            let scale = self.scale * zoom;
+            WarmPreviewSize {
+                window_id: w.data.info.sys_id.unwrap().as_u32(),
+                process_id: w.data.id.pid,
+                width: (w.world.size.width * scale).ceil().max(1.) as usize,
+                height: (w.world.size.height * scale).ceil().max(1.) as usize,
+            }
+        })
+    }
+
     fn update_sources(&mut self, selected: Option<WindowId>, immediate: bool) {
         self.update_sources_at(selected, immediate, self.camera);
     }
@@ -1331,7 +1389,7 @@ impl DisplayOverview {
                 .as_ref()
                 .filter(|m| intersects(m.to.frame(w.world), viewport))
                 .map_or(camera.zoom, |m| m.to.zoom.max(camera.zoom));
-            let zoom = zoom.min(if visible { 1. } else { 0.20 });
+            let zoom = zoom.min(if visible { 1. } else { OFFSCREEN_PREVIEW_ZOOM });
             let width = (w.world.size.width * zoom * self.scale).ceil().max(1.) as usize;
             let height = (w.world.size.height * zoom * self.scale).ceil().max(1.) as usize;
             let pixels = (self.capture_pixels as f64 * weight(w) as f64 / total_weight as f64)
@@ -1382,12 +1440,12 @@ impl DisplayOverview {
     }
 }
 
-fn set_desktop_snapshot(background: &CALayer, image: &CGImage) {
+fn set_desktop_snapshot(background: &mut PreviewLayer, frame: &DesktopSurfaceFrame) {
     // A capture already contains the wallpaper sized and cropped for this display.
     unsafe {
-        background.setContentsGravity(objc2_quartz_core::kCAGravityResize);
+        background.layer().setContentsGravity(objc2_quartz_core::kCAGravityResize);
     }
-    image_contents(background, image);
+    background.set_desktop_frame(frame);
 }
 
 // Keep one capture per connected display and mode across overview sessions.
@@ -1406,7 +1464,7 @@ struct DesktopBackground {
     wallpaper: Option<Retained<objc2_foundation::NSURL>>,
     generation: u64,
     snapshot: Option<cgs::compositor::preview::DesktopSnapshot>,
-    image: Option<Retained<CGImage>>,
+    image: Option<DesktopSurfaceFrame>,
 }
 
 impl DesktopBackgrounds {
@@ -1488,15 +1546,19 @@ impl DesktopBackgrounds {
         }
     }
 
-    pub(crate) fn ready(&mut self, display_id: u32, generation: u64) -> Option<&CGImage> {
+    pub(crate) fn ready(
+        &mut self,
+        display_id: u32,
+        generation: u64,
+    ) -> Option<&DesktopSurfaceFrame> {
         let entry = self.entries.iter().find(|entry| entry.display_id == display_id)?;
         (entry.generation == generation).then(|| self.image(display_id)).flatten()
     }
 
-    pub(crate) fn image(&mut self, display_id: u32) -> Option<&CGImage> {
+    pub(crate) fn image(&mut self, display_id: u32) -> Option<&DesktopSurfaceFrame> {
         let entry = self.entries.iter_mut().find(|entry| entry.display_id == display_id)?;
         if let Some(pending) = &entry.snapshot {
-            match pending.take_image() {
+            match pending.take_frame() {
                 Ok(Some(captured)) => {
                     entry.image = Some(captured);
                     entry.snapshot = None;
@@ -1508,7 +1570,7 @@ impl DesktopBackgrounds {
                 Ok(None) => {}
             }
         }
-        entry.image.as_deref()
+        entry.image.as_ref()
     }
 }
 
@@ -1687,7 +1749,7 @@ fn start_display(
 
     if d.captures.is_none() {
         d.camera = d.home;
-        d.background.setOpacity(1.);
+        d.background.layer().setOpacity(1.);
         d.apply_camera(1.);
     }
 }
@@ -1837,10 +1899,10 @@ impl OverviewSession {
         self.displays.iter().map(|d| d.bounds).collect()
     }
 
-    pub(crate) fn set_desktop_background(&self, display: u32, image: &CGImage) {
-        if let Some(d) = self.displays.iter().find(|d| d.info.id.as_u32() == display) {
+    pub(crate) fn set_desktop_background(&mut self, display: u32, frame: &DesktopSurfaceFrame) {
+        if let Some(d) = self.displays.iter_mut().find(|d| d.info.id.as_u32() == display) {
             let _tx = LayerTransaction::disabled().flush_on_commit();
-            set_desktop_snapshot(&d.background, image);
+            set_desktop_snapshot(&mut d.background, frame);
         }
     }
 
@@ -1875,7 +1937,7 @@ impl OverviewSession {
         if self.displays.iter().all(|d| d.captures.is_none() || d.windows.is_empty()) {
             self.phase = Phase::Overview;
             for d in &mut self.displays {
-                d.background.setOpacity(1.);
+                d.background.layer().setOpacity(1.);
                 d.apply_camera(1.);
             }
         }
@@ -1897,12 +1959,12 @@ impl OverviewSession {
         for d in &mut self.displays {
             if let Some(mut m) = d.captures.take() {
                 tracing::debug!(display = %d.info.display_uuid, stats = ?m.stats(), "Spatial overview closed");
-                m.clear();
                 let camera = if matches!(self.phase, Phase::Overview) {
                     d.motion.as_ref().map_or(d.camera, |m| m.to)
                 } else {
                     d.home
                 };
+                m.park(d.warm_preview_sizes(camera));
                 let state = ViewState {
                     camera,
                     anchor: d.home_anchor,
@@ -2061,7 +2123,7 @@ impl OverviewSession {
                     d.update_sources_at(d.selection.window, true, d.home);
                 }
                 d.camera = d.home;
-                d.background.setOpacity(1.);
+                d.background.layer().setOpacity(1.);
                 d.apply_camera(1.);
                 self.displays.push(d);
             }
@@ -2467,7 +2529,7 @@ impl OverviewSession {
             d.sample(now);
             d.motion = None;
             d.applied = None;
-            d.background.setOpacity(1.);
+            d.background.layer().setOpacity(1.);
             for w in &mut d.windows {
                 if let Some(presentation) = unsafe { w.shadow.presentationLayer() } {
                     w.world = presentation.frame();
@@ -3296,7 +3358,7 @@ impl OverviewSession {
                     let motion = d.motion.as_mut().unwrap();
                     motion.start = now;
                     motion.curve = MotionCurve::Enter;
-                    d.background.setOpacity(1.);
+                    d.background.layer().setOpacity(1.);
                 }
             }
         }

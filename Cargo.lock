@@ -178,9 +178,9 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "cgs"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51dc8980d08be45ab70420ffb650ce56d7dd0f96a5d272780c6b77be7662c7cc"
+checksum = "7cbddaeeb346dedb8136f72c577b2cb7c8d95abfb70e66407e83988dcf9c7aca"
 dependencies = [
  "block2",
  "dispatch2",

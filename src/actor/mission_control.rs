@@ -361,7 +361,7 @@ impl MissionControlActor {
             }
             Event::DesktopBackgroundReady(display, generation) => {
                 if let Some(image) = self.backgrounds.ready(display, generation)
-                    && let Some(session) = &self.session
+                    && let Some(session) = &mut self.session
                 {
                     session.set_desktop_background(display, image);
                 }
