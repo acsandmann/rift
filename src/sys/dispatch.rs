@@ -1,18 +1,16 @@
 use std::ffi::{CStr, c_void};
 use std::ops::Deref;
+use std::ptr::NonNull;
 
 use dispatchr::data::dispatch_release;
 use dispatchr::queue::Unmanaged;
-use dispatchr::source::{Managed as DSource, dispatch_source_type_t as DSrcTy};
+use dispatchr::source::{Unmanaged as Source, dispatch_source_type_t as DSrcTy};
 use dispatchr::time::Time;
 use nix::errno::Errno;
 use nix::libc::pid_t;
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
 use once_cell::sync::OnceCell;
-use parking_lot::Mutex;
-
-use crate::common::collections::HashMap;
 
 const DISPATCH_PROC_EXIT: usize = 0x8000_0000;
 
@@ -54,11 +52,6 @@ fn reaper_queue() -> &'static Unmanaged {
     QUEUE.get_or_init(|| SerialQueue::new(c"rift.child-reaper", 0x11)) // Utility
 }
 
-static SOURCES: OnceCell<Mutex<HashMap<pid_t, DSource>>> = OnceCell::new();
-fn sources_map() -> &'static Mutex<HashMap<pid_t, DSource>> {
-    SOURCES.get_or_init(|| Mutex::new(HashMap::default()))
-}
-
 unsafe extern "C" {
     static _dispatch_source_type_proc: c_void;
 
@@ -70,6 +63,11 @@ unsafe extern "C" {
     );
 
     fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+
+    fn dispatch_source_set_cancel_handler_f(
+        source: *const Source,
+        handler: extern "C" fn(*mut c_void),
+    );
 
     fn dispatch_queue_attr_make_with_qos_class(
         attr: *mut c_void,
@@ -114,57 +112,109 @@ impl DispatchExt for Unmanaged {
     }
 }
 
-/// Runs `exited` once on the reaper queue when `pid` exits; the watch lasts for this process.
-pub fn on_proc_exit(pid: pid_t, exited: impl FnOnce() + Send + 'static) {
-    type Exited = Option<Box<dyn FnOnce() + Send>>;
-    extern "C" fn handler(ctx: *mut c_void) {
-        if let Some(exited) = unsafe { &mut *(ctx as *mut Exited) }.take() {
+/// Ownership of a kernel process-exit watch. Dropping it cancels the watch.
+#[must_use = "dropping the watch cancels process-exit notifications"]
+pub struct ProcessExitWatch(NonNull<Source>);
+
+impl Drop for ProcessExitWatch {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.as_ref().cancel();
+            dispatch_release(self.0.as_ptr().cast());
+        }
+    }
+}
+
+/// Runs `exited` once on the reaper queue, including when the process is already gone.
+pub fn on_proc_exit<F: FnOnce() + Send + 'static>(pid: pid_t, exited: F) -> ProcessExitWatch {
+    ProcessExitWatch(process_exit_source(pid, exited, false))
+}
+
+pub(crate) fn reap_on_exit_proc(pid: pid_t) {
+    process_exit_source(
+        pid,
+        move || loop {
+            match waitpid(Pid::from_raw(pid), None) {
+                Ok(_) | Err(Errno::ECHILD) => break,
+                Err(Errno::EINTR) => continue,
+                Err(error) => {
+                    tracing::warn!(pid, %error, "Could not reap child process");
+                    break;
+                }
+            }
+        },
+        true,
+    );
+}
+
+fn process_exit_source<F: FnOnce() + Send + 'static>(
+    pid: pid_t,
+    exited: F,
+    detached: bool,
+) -> NonNull<Source> {
+    struct Context<F> {
+        source: NonNull<Source>,
+        exited: Option<F>,
+        detached: bool,
+    }
+
+    extern "C" fn handle_exit<F: FnOnce()>(ctx: *mut c_void) {
+        let ctx = unsafe { &mut *ctx.cast::<Context<F>>() };
+        // GCD runs cancellation cleanup on the same queue after this handler returns.
+        unsafe { ctx.source.as_ref().cancel() };
+        if let Some(exited) = ctx.exited.take() {
             exited();
         }
     }
-    let src = DSource::create(
-        dispatch_source_type_proc(),
-        pid as _,
-        DISPATCH_PROC_EXIT as _,
-        reaper_queue(),
-    );
-    let ctx = Box::into_raw(Box::new(Some(Box::new(exited) as Box<dyn FnOnce() + Send>)));
-    unsafe { dispatch_set_context(src.deref() as *const _ as *mut c_void, ctx.cast()) };
-    src.set_event_handler_f(handler);
-    src.resume();
-    std::mem::forget(src);
-}
 
-pub fn reap_on_exit_proc(pid: pid_t) {
-    if pid <= 0 {
-        return;
-    }
-    let q = reaper_queue();
-    let tipe = dispatch_source_type_proc();
-
-    let src = DSource::create(tipe, pid as _, DISPATCH_PROC_EXIT as _, q);
-    let ctx = Box::into_raw(Box::new(pid)) as *mut c_void;
-    extern "C" fn proc_event_handler(ctx: *mut c_void) {
-        let pid = unsafe { *(ctx as *mut pid_t) };
-        let status = match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) => waitpid(Pid::from_raw(pid), None),
-            other => other,
-        };
-        match status {
-            Ok(WaitStatus::Exited(p, _)) | Ok(WaitStatus::Signaled(p, _, _)) => {
-                let raw = p.as_raw();
-                if let Some(_src) = sources_map().lock().remove(&raw) {
-                    // drop -> dispatch_release; source is gone
-                }
-                let _ = unsafe { Box::from_raw(ctx as *mut pid_t) };
-            }
-            Ok(_) | Err(Errno::ECHILD) | Err(_) => {}
+    extern "C" fn release_context<F>(ctx: *mut c_void) {
+        let ctx = unsafe { Box::from_raw(ctx.cast::<Context<F>>()) };
+        if ctx.detached {
+            // Detached child reapers give the cancel handler the source's creation reference.
+            unsafe { dispatch_release(ctx.source.as_ptr().cast()) };
         }
     }
 
-    unsafe { dispatch_set_context(src.deref() as *const _ as *mut c_void, ctx) };
-    src.set_event_handler_f(proc_event_handler);
-    let mut sources = sources_map().lock();
-    sources.insert(pid, src);
-    sources[&pid].resume();
+    assert!(pid > 0);
+    let source = NonNull::new(Source::create(
+        dispatch_source_type_proc(),
+        pid as _,
+        DISPATCH_PROC_EXIT,
+        reaper_queue(),
+    ))
+    .expect("create process exit source");
+    let ctx = Box::into_raw(Box::new(Context {
+        source,
+        exited: Some(exited),
+        detached,
+    }))
+    .cast();
+    unsafe {
+        dispatch_set_context(source.as_ptr().cast(), ctx);
+        dispatch_source_set_cancel_handler_f(source.as_ptr(), release_context::<F>);
+        source.as_ref().set_event_handler_f(handle_exit::<F>);
+        source.as_ref().resume();
+    }
+    source
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn cancelling_process_exit_watch_releases_callback() {
+        let (exited, events) = mpsc::channel();
+        let watch = on_proc_exit(std::process::id() as pid_t, move || {
+            _ = exited.send(());
+        });
+        drop(watch);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
 }

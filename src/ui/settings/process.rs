@@ -118,7 +118,7 @@ pub fn run(config_path: PathBuf) -> ! {
     // The daemon launches Settings; once it exits, nothing can save the configuration.
     let lost = messages.clone();
     let daemon = std::os::unix::process::parent_id();
-    crate::sys::dispatch::on_proc_exit(daemon as i32, move || {
+    let _daemon_exit = crate::sys::dispatch::on_proc_exit(daemon as i32, move || {
         let _ = lost.send(Message::Lost("Rift quit.".into()));
     });
     if std::os::unix::process::parent_id() != daemon {

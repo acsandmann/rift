@@ -1,10 +1,6 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub use nix::libc::pid_t;
 use objc2::rc::Retained;
@@ -13,10 +9,7 @@ use objc2::{AnyThread, DefinedClass, define_class, exception, msg_send};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
-use once_cell::sync::Lazy;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tracing::trace;
 
 use super::geometry::CGRectDef;
 use super::window_server::{WindowServerId, WindowServerInfo, window_snapshot};
@@ -24,21 +17,36 @@ use crate::sys::axuielement::{
     AX_STANDARD_WINDOW_SUBROLE, AX_WINDOW_ROLE, AXUIElement, Error as AxError,
 };
 
-const NS_KEY_VALUE_OBSERVING_OPTION_NEW: usize = 1 << 0;
 const NS_KEY_VALUE_OBSERVING_OPTION_INITIAL: usize = 1 << 2;
 
-type ApplicationCallback = Arc<dyn Fn(pid_t, AppInfo) + Send + Sync + 'static>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchProperty {
+    ActivationPolicy,
+    FinishedLaunching,
+}
+
+impl LaunchProperty {
+    fn key(self) -> &'static NSString {
+        match self {
+            Self::ActivationPolicy => ns_string!("activationPolicy"),
+            Self::FinishedLaunching => ns_string!("finishedLaunching"),
+        }
+    }
+
+    fn is_ready(self, app: &NSRunningApplication) -> bool {
+        match self {
+            Self::ActivationPolicy => {
+                app.activationPolicy() == NSApplicationActivationPolicy::Regular
+            }
+            Self::FinishedLaunching => app.isFinishedLaunching(),
+        }
+    }
+}
 
 struct ApplicationObserverIvars {
     app: Retained<NSRunningApplication>,
-    handler: ApplicationCallback,
-    finished_handler: RefCell<Option<ApplicationCallback>>,
-    info: AppInfo,
-    pid: pid_t,
-    observing_activation_policy: Cell<bool>,
-    observing_finished_launching: Cell<bool>,
-    activation_policy_notified: Cell<bool>,
-    finished_launching_notified: Cell<bool>,
+    property: LaunchProperty,
+    ready: Box<dyn Fn() + Send + Sync>,
 }
 
 define_class!(
@@ -50,18 +58,14 @@ define_class!(
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe_value(
             &self,
-            key_path: Option<&NSString>,
+            _key_path: Option<&NSString>,
             _object: Option<&AnyObject>,
             _change: Option<&AnyObject>,
             _context: *mut c_void,
         ) {
-            let Some(key_path) = key_path else {
-                return;
-            };
-            if key_path.isEqualToString(ns_string!("activationPolicy")) {
-                self.handle_activation_policy();
-            } else if key_path.isEqualToString(ns_string!("finishedLaunching")) {
-                self.handle_finished_launching();
+            let ivars = self.ivars();
+            if ivars.property.is_ready(&ivars.app) {
+                (ivars.ready)();
             }
         }
     }
@@ -69,287 +73,69 @@ define_class!(
     unsafe impl NSObjectProtocol for ApplicationObserver {}
 );
 
-impl ApplicationObserver {
-    fn new(
-        pid: pid_t,
+/// Observes one launch prerequisite until the controller advances or discards the launch.
+pub(crate) struct ApplicationObservation(Retained<ApplicationObserver>);
+
+impl ApplicationObservation {
+    pub(crate) fn new(
         app: Retained<NSRunningApplication>,
-        info: AppInfo,
-        handler: ApplicationCallback,
-    ) -> Retained<Self> {
-        let observer = Self::alloc().set_ivars(ApplicationObserverIvars {
+        property: LaunchProperty,
+        ready: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let observer = ApplicationObserver::alloc().set_ivars(ApplicationObserverIvars {
             app,
-            handler,
-            finished_handler: RefCell::new(None),
-            info,
-            pid,
-            observing_activation_policy: Cell::new(false),
-            observing_finished_launching: Cell::new(false),
-            activation_policy_notified: Cell::new(false),
-            finished_launching_notified: Cell::new(false),
+            property,
+            ready: Box::new(ready),
         });
-        unsafe { msg_send![super(observer), init] }
-    }
-
-    fn observe_activation_policy(&self) {
-        let ivars = self.ivars();
-        if ivars.observing_activation_policy.get() || ivars.activation_policy_notified.get() {
-            return;
-        }
-        ivars.observing_activation_policy.set(true);
-        trace!(
-            pid = ivars.pid,
-            policy = ?ivars.app.activationPolicy(),
-            "Installing application activation-policy KVO observer"
-        );
+        let observer: Retained<ApplicationObserver> = unsafe { msg_send![super(observer), init] };
+        let ivars = observer.ivars();
         unsafe {
             let _: () = msg_send![
                 &*ivars.app,
-                addObserver: self,
-                forKeyPath: ns_string!("activationPolicy"),
-                options: (NS_KEY_VALUE_OBSERVING_OPTION_NEW | NS_KEY_VALUE_OBSERVING_OPTION_INITIAL),
+                addObserver: &*observer,
+                forKeyPath: property.key(),
+                options: NS_KEY_VALUE_OBSERVING_OPTION_INITIAL,
                 context: std::ptr::null_mut::<c_void>()
             ];
         }
-    }
-
-    fn observe_finished_launching(&self, handler: Option<ApplicationCallback>) {
-        let ivars = self.ivars();
-        if let Some(handler) = handler {
-            *ivars.finished_handler.borrow_mut() = Some(handler);
-        }
-        if ivars.observing_finished_launching.get() || ivars.finished_launching_notified.get() {
-            return;
-        }
-        ivars.observing_finished_launching.set(true);
-        trace!(
-            pid = ivars.pid,
-            finished = ivars.app.isFinishedLaunching(),
-            "Installing application finished-launching KVO observer"
-        );
-        unsafe {
-            let _: () = msg_send![
-                &*ivars.app,
-                addObserver: self,
-                forKeyPath: ns_string!("finishedLaunching"),
-                options: (NS_KEY_VALUE_OBSERVING_OPTION_NEW | NS_KEY_VALUE_OBSERVING_OPTION_INITIAL),
-                context: std::ptr::null_mut::<c_void>()
-            ];
-        }
-    }
-
-    fn handle_activation_policy(&self) {
-        trace!(
-            pid = self.ivars().pid,
-            policy = ?self.ivars().app.activationPolicy(),
-            "Received application activation-policy KVO callback"
-        );
-        let (callback, info, pid) = {
-            let ivars = self.ivars();
-            if ivars.activation_policy_notified.get() {
-                return;
-            }
-            if ivars.app.activationPolicy() != NSApplicationActivationPolicy::Regular {
-                return;
-            }
-            ivars.activation_policy_notified.set(true);
-            (ivars.handler.clone(), ivars.info.clone(), ivars.pid)
-        };
-
-        self.unobserve_activation_policy();
-        callback(pid, info);
-    }
-
-    fn handle_finished_launching(&self) {
-        trace!(
-            pid = self.ivars().pid,
-            finished = self.ivars().app.isFinishedLaunching(),
-            "Received application finished-launching KVO callback"
-        );
-        let (callback, info, pid) = {
-            let ivars = self.ivars();
-            if ivars.finished_launching_notified.get() {
-                return;
-            }
-            if !ivars.app.isFinishedLaunching() {
-                return;
-            }
-            ivars.finished_launching_notified.set(true);
-            (
-                ivars.finished_handler.borrow().clone().unwrap_or_else(|| ivars.handler.clone()),
-                ivars.info.clone(),
-                ivars.pid,
-            )
-        };
-
-        self.unobserve_finished_launching();
-        callback(pid, info);
-    }
-
-    fn unobserve_activation_policy(&self) {
-        let ivars = self.ivars();
-        if !ivars.observing_activation_policy.replace(false) {
-            return;
-        }
-        trace!(
-            pid = ivars.pid,
-            "Removing application activation-policy KVO observer"
-        );
-        let _ = exception::catch(AssertUnwindSafe(|| unsafe {
-            let _: () = msg_send![
-                &*ivars.app,
-                removeObserver: self,
-                forKeyPath: ns_string!("activationPolicy"),
-                context: std::ptr::null_mut::<c_void>()
-            ];
-        }));
-    }
-
-    fn unobserve_finished_launching(&self) {
-        let ivars = self.ivars();
-        if !ivars.observing_finished_launching.replace(false) {
-            return;
-        }
-        trace!(
-            pid = ivars.pid,
-            "Removing application finished-launching KVO observer"
-        );
-        let _ = exception::catch(AssertUnwindSafe(|| unsafe {
-            let _: () = msg_send![
-                &*ivars.app,
-                removeObserver: self,
-                forKeyPath: ns_string!("finishedLaunching"),
-                context: std::ptr::null_mut::<c_void>()
-            ];
-        }));
+        Self(observer)
     }
 }
 
-impl Drop for ApplicationObserver {
+impl Drop for ApplicationObservation {
     fn drop(&mut self) {
-        self.unobserve_activation_policy();
-        self.unobserve_finished_launching();
+        let ivars = self.0.ivars();
+        let _ = exception::catch(AssertUnwindSafe(|| unsafe {
+            let _: () = msg_send![
+                &*ivars.app,
+                removeObserver: &*self.0,
+                forKeyPath: ivars.property.key(),
+                context: std::ptr::null_mut::<c_void>()
+            ];
+        }));
     }
-}
-
-static APPLICATION_CALLBACK: Lazy<Mutex<Option<ApplicationCallback>>> =
-    Lazy::new(|| Mutex::new(None));
-
-static APPLICATION_OBSERVERS: Lazy<Mutex<HashMap<pid_t, usize>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-pub fn set_application_callback<F>(callback: F)
-where F: Fn(pid_t, AppInfo) + Send + Sync + 'static {
-    *APPLICATION_CALLBACK.lock() = Some(Arc::new(callback));
-}
-
-pub fn ensure_activation_policy_observer(
-    pid: pid_t,
-    app: Retained<NSRunningApplication>,
-    info: AppInfo,
-) {
-    let callback = APPLICATION_CALLBACK.lock().clone();
-    let Some(callback) = callback else {
-        return;
-    };
-    observe_application(pid, app, info, callback, |observer| {
-        observer.observe_activation_policy()
-    });
-}
-
-pub fn ensure_finished_launching_observer(
-    pid: pid_t,
-    app: Retained<NSRunningApplication>,
-    info: AppInfo,
-    override_handler: Option<Arc<dyn Fn(pid_t, AppInfo) + Send + Sync + 'static>>,
-) {
-    let callback = APPLICATION_CALLBACK.lock().clone();
-    let Some(callback) = callback else {
-        return;
-    };
-    if app.isFinishedLaunching() {
-        override_handler.unwrap_or(callback)(pid, info);
-        return;
-    };
-    observe_application(pid, app, info, callback, |observer| {
-        observer.observe_finished_launching(override_handler)
-    });
-}
-
-pub fn remove_activation_policy_observer(pid: pid_t) {
-    with_application_observer(pid, |observer| observer.unobserve_activation_policy());
-}
-
-pub fn remove_finished_launching_observer(pid: pid_t) {
-    with_application_observer(pid, |observer| observer.unobserve_finished_launching());
-}
-
-pub fn remove_application_observer(pid: pid_t) {
-    let observer = APPLICATION_OBSERVERS.lock().remove(&pid);
-    if let Some(observer) = observer {
-        unsafe {
-            let _ = Retained::from_raw(observer as *mut ApplicationObserver);
-        }
-    }
-}
-
-fn with_application_observer(pid: pid_t, f: impl FnOnce(&ApplicationObserver)) {
-    let observers = APPLICATION_OBSERVERS.lock();
-    if let Some(&observer) = observers.get(&pid) {
-        f(unsafe { &*(observer as *const ApplicationObserver) });
-    }
-}
-
-fn observe_application(
-    pid: pid_t,
-    app: Retained<NSRunningApplication>,
-    info: AppInfo,
-    callback: ApplicationCallback,
-    observe: impl FnOnce(&ApplicationObserver),
-) {
-    let mut observers = APPLICATION_OBSERVERS.lock();
-    let raw = match observers.entry(pid) {
-        Entry::Occupied(entry) => *entry.get(),
-        Entry::Vacant(entry) => {
-            let observer = ApplicationObserver::new(pid, app, info, callback);
-            *entry.insert(Retained::into_raw(observer) as usize)
-        }
-    };
-    observe(unsafe { &*(raw as *const ApplicationObserver) });
 }
 
 pub fn running_apps(bundle: Option<String>) -> impl Iterator<Item = (pid_t, AppInfo)> {
-    let callback = APPLICATION_CALLBACK.lock().clone();
     NSWorkspace::sharedWorkspace()
         .runningApplications()
         .into_iter()
         .filter_map(move |app| {
-            let bundle_id_opt = app.bundle_id();
-
-            let bundle_id = bundle_id_opt.as_ref().map(|b| b.to_string());
-            if let Some(filter) = &bundle {
-                if let Some(ref bid) = bundle_id {
-                    if !bid.contains(filter) {
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
-            }
-
-            let info = AppInfo::from(&*app);
             let pid = app.pid();
-
-            if app.activationPolicy() != NSApplicationActivationPolicy::Regular
-                && bundle_id.as_deref() != Some("com.apple.loginwindow")
-            {
-                if let Some(cb) = callback.clone() {
-                    observe_application(pid, app, info, cb, |observer| {
-                        observer.observe_activation_policy()
-                    });
-                }
+            if pid <= 0 {
                 return None;
             }
-
+            let info = AppInfo::from(&*app);
+            if let Some(filter) = &bundle
+                && !info.bundle_id.as_deref().is_some_and(|id| id.contains(filter))
+            {
+                return None;
+            }
+            if app.activationPolicy() != NSApplicationActivationPolicy::Regular
+                && info.bundle_id.as_deref() != Some("com.apple.loginwindow")
+            {
+                return None;
+            }
             Some((pid, info))
         })
 }

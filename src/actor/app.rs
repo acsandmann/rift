@@ -699,6 +699,10 @@ pub fn spawn_app_thread(
         .name(format!("{}({pid})", info.bundle_id.as_deref().unwrap_or("")))
         .spawn(move || {
             let _guard = guard; // Also reports early initialization failures and panics.
+            let actor = handle.clone();
+            let _exit_watch = crate::sys::dispatch::on_proc_exit(pid, move || {
+                wm_tx.send(WmEvent::AppTerminated(pid, actor));
+            });
             Executor::run(run_app(pid, info, events_tx, tx_store, handle, requests_rx));
         })
     {

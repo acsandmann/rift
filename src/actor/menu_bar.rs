@@ -1,14 +1,18 @@
 use std::path::Path;
+use std::process::Child;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cgs::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSMenu, NSRunningApplication};
 use objc2_core_foundation::CGRect;
+use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actor::{config, reactor};
 use crate::common::config::{Config, ConfigCommand};
 use crate::layout_engine::LayoutCommand;
+use crate::sys::dispatch::{ProcessExitWatch, on_proc_exit};
 use crate::sys::screen::SpaceId;
 use crate::sys::timer::Timer;
 use crate::ui::menu_bar::{MenuAction, MenuIcon};
@@ -70,13 +74,17 @@ pub struct Menu {
     action_tx: UnboundedSender<MenuAction>,
     action_rx: tokio::sync::mpsc::UnboundedReceiver<MenuAction>,
     icon: Option<MenuIcon>,
-    /// The `rift --settings` process; checked only when Settings is requested.
-    settings: Option<std::process::Child>,
+    settings: Option<SettingsChild>,
     mtm: MainThreadMarker,
     config_path: std::path::PathBuf,
     last_signature: Option<u64>,
     last_update: Option<Update>,
     binding_mode: String,
+}
+
+struct SettingsChild {
+    child: Arc<Mutex<Child>>,
+    _exit_watch: ProcessExitWatch,
 }
 
 pub type Sender = actor::Sender<Event>;
@@ -193,18 +201,21 @@ impl Menu {
 
     /// Focus the running Settings process, or start one. Its exit is noticed here, lazily.
     fn open_settings(&mut self) {
-        if let Some(child) = &mut self.settings {
+        if let Some(settings) = &self.settings {
+            let mut child = settings.child.lock();
             if let Ok(None) = child.try_wait() {
                 // A child still starting has no application yet; it activates itself when ready.
+                let pid = child.id() as i32;
+                drop(child);
                 if let Some(app) =
-                    NSRunningApplication::runningApplicationWithProcessIdentifier(child.id() as i32)
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                 {
                     app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
                 }
                 return;
             }
-            self.settings = None;
         }
+        self.settings = None;
         let timing = crate::ui::settings::timing::start();
         let child = std::env::current_exe().and_then(|exe| {
             let mut command = std::process::Command::new(exe);
@@ -220,8 +231,15 @@ impl Menu {
         match child {
             Ok(child) => {
                 // Reap on exit so a closed Settings leaves no zombie behind.
-                crate::sys::dispatch::reap_on_exit_proc(child.id() as i32);
-                self.settings = Some(child);
+                let pid = child.id() as i32;
+                let child = Arc::new(Mutex::new(child));
+                let reaped = child.clone();
+                let exit_watch = on_proc_exit(pid, move || {
+                    if let Err(error) = reaped.lock().wait() {
+                        tracing::warn!(pid, %error, "Could not reap Settings");
+                    }
+                });
+                self.settings = Some(SettingsChild { child, _exit_watch: exit_watch });
             }
             Err(error) => tracing::error!(%error, "Could not start Settings"),
         }
