@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::os::raw::c_char;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use crossbeam_channel::{Sender, TrySendError, bounded};
@@ -29,7 +29,7 @@ pub struct ServerState {
     subscriptions_by_client: Arc<DashMap<ClientPort, Vec<String>>>,
     subscriptions_by_event: Arc<DashMap<String, Vec<ClientPort>>>,
     cli_subscriptions: Arc<Mutex<HashMap<String, Vec<CliSubscription>>>>,
-    event_dispatch_tx: Sender<DispatchBatch>,
+    event_dispatch_tx: OnceLock<Sender<DispatchBatch>>,
     /// Independent reasons to keep each client's send right and its one dead-name watch.
     leases: Mutex<HashMap<ClientPort, u8>>,
 }
@@ -60,14 +60,11 @@ impl ServerState {
         let subscriptions_by_client = Arc::new(DashMap::new());
         let subscriptions_by_event = Arc::new(DashMap::new());
         let cli_subscriptions = Arc::new(Mutex::new(HashMap::default()));
-        let (event_dispatch_tx, event_dispatch_rx) = bounded(EVENT_DISPATCH_QUEUE_CAPACITY);
-        thread::spawn(move || Self::run_event_dispatch_worker(event_dispatch_rx));
-
         Self {
             subscriptions_by_client,
             subscriptions_by_event,
             cli_subscriptions,
-            event_dispatch_tx,
+            event_dispatch_tx: OnceLock::new(),
             leases: Mutex::default(),
         }
     }
@@ -266,7 +263,12 @@ impl ServerState {
             targets: targets.into_iter().collect(),
         };
 
-        if let Err(err) = self.event_dispatch_tx.try_send(batch) {
+        let dispatcher = self.event_dispatch_tx.get_or_init(|| {
+            let (tx, rx) = bounded(EVENT_DISPATCH_QUEUE_CAPACITY);
+            thread::spawn(move || Self::run_event_dispatch_worker(rx));
+            tx
+        });
+        if let Err(err) = dispatcher.try_send(batch) {
             match err {
                 TrySendError::Full(_) => {
                     warn!(
