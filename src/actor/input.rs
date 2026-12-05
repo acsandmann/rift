@@ -54,7 +54,7 @@ pub enum Request {
     EnableHotkeys,
     SetBindingMode(String),
     KeyboardLayoutChanged(MissionControlSettings),
-    ConfigUpdated(Config),
+    ConfigUpdated(Arc<Config>),
     /// Complete gesture routes for visible spaces with Rift management enabled.
     LayoutModesChanged(Vec<(SpaceId, crate::common::config::LayoutMode)>),
     SetLowPowerMode(bool),
@@ -2313,7 +2313,7 @@ mod tests {
         let section = "[settings.ui.mission_control.keys]\n";
         let initial = config(true, &format!("{section}F2 = \"fit_workspace\""));
         let overview_settings = initial.settings.ui.mission_control.clone();
-        input.on_request(Request::ConfigUpdated(initial), &recovery);
+        input.on_request(Request::ConfigUpdated(Arc::new(initial)), &recovery);
         input.on_request(Request::EnableHotkeys, &recovery);
         let key = |code| {
             let event = CGEvent::new_keyboard_event(None, code, true).unwrap();
@@ -2339,7 +2339,10 @@ mod tests {
         assert!(wm_rx.try_recv().is_err());
 
         input.on_request(
-            Request::ConfigUpdated(config(true, &format!("{section}F3 = \"fit_all_workspaces\""))),
+            Request::ConfigUpdated(Arc::new(config(
+                true,
+                &format!("{section}F3 = \"fit_all_workspaces\""),
+            ))),
             &recovery,
         );
         assert!(!key(99));
@@ -2351,13 +2354,19 @@ mod tests {
         global(wm_rx.try_recv().unwrap().1);
         assert!(rx.try_recv().is_err());
 
-        input.on_request(Request::ConfigUpdated(config(true, section)), &recovery);
+        input.on_request(
+            Request::ConfigUpdated(Arc::new(config(true, section))),
+            &recovery,
+        );
         assert!(key(99));
         assert!(key(24), "an empty map disables the former built-in zoom key");
         assert!(rx.try_recv().is_err());
 
         input.on_request(
-            Request::ConfigUpdated(config(false, &format!("{section}F3 = \"fit_all_workspaces\""))),
+            Request::ConfigUpdated(Arc::new(config(
+                false,
+                &format!("{section}F3 = \"fit_all_workspaces\""),
+            ))),
             &recovery,
         );
         assert!(key(99));

@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use dispatchr::queue;
 use dispatchr::time::Time;
@@ -64,7 +65,7 @@ pub enum WmEvent {
     OverviewChanged,
     OverviewActivationTarget(reactor::OverviewTarget),
     OverviewFocusOutcome(std::time::Instant, bool),
-    ConfigUpdated(crate::common::config::Config),
+    ConfigUpdated(Arc<crate::common::config::Config>),
     Command(WmCommand),
 }
 
@@ -188,7 +189,7 @@ impl WmCmd {
 
 pub struct Config {
     pub restore_file: PathBuf,
-    pub config: crate::common::config::Config,
+    pub config: Arc<crate::common::config::Config>,
 }
 
 pub struct WmController {

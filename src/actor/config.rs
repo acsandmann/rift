@@ -191,7 +191,8 @@ impl ConfigActor {
 
     fn publish(&mut self) {
         self.source_revision += 1;
-        self.reactor_tx.send(reactor::Event::ConfigUpdated(self.config.clone()));
+        self.reactor_tx
+            .send(reactor::Event::ConfigUpdated(Box::new(self.config.clone())));
         self.events
             .send(BroadcastEvent::ConfigChanged { revision: self.source_revision });
     }

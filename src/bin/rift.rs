@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use objc2::MainThreadMarker;
@@ -289,9 +290,10 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         }
     });
 
+    let actor_config = Arc::new(config.clone());
     let wm_config = wm_controller::Config {
         restore_file: restore_file(),
-        config: config.clone(),
+        config: actor_config.clone(),
     };
     let mc_channel =
         rift_wm::actor::mission_control::channel_if_enabled(&config.settings.ui.mission_control);
@@ -349,7 +351,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     let process_actor = ProcessActor::new(wm_controller_sender.clone(), spaces_tx);
 
     let menu = Menu::new(
-        config.clone(),
+        actor_config,
         menu_rx,
         events_tx.clone(),
         config_tx.clone(),
@@ -357,7 +359,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         config_path.clone(),
     );
     let stack_line = StackLine::new(
-        config.clone(),
+        config.settings.ui.stack_line.clone(),
         stack_line_rx,
         stack_line_tx.clone(),
         mtm,

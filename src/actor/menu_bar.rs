@@ -61,13 +61,13 @@ pub enum Event {
     OpenSettings,
     BindingModeChanged(String),
     Update(Update),
-    ConfigUpdated(Box<Config>),
+    ConfigUpdated(Arc<Config>),
 }
 
 const LAYOUT_REFRESH_DELAY: Duration = Duration::from_millis(150);
 
 pub struct Menu {
-    config: Config,
+    config: Arc<Config>,
     rx: Receiver,
     reactor_tx: reactor::Sender,
     config_tx: config::Sender,
@@ -92,7 +92,7 @@ pub type Receiver = actor::Receiver<Event>;
 
 impl Menu {
     pub fn new(
-        config: Config,
+        config: Arc<Config>,
         rx: Receiver,
         reactor_tx: reactor::Sender,
         config_tx: config::Sender,
@@ -183,7 +183,7 @@ impl Menu {
                                         );
                                     }
                                 }
-                                Event::ConfigUpdated(cfg) => self.handle_config_updated(*cfg),
+                                Event::ConfigUpdated(cfg) => self.handle_config_updated(cfg),
                                 Event::OpenSettings => self.open_settings(),
                             }
                         }
@@ -268,7 +268,7 @@ impl Menu {
         );
     }
 
-    fn handle_config_updated(&mut self, new_config: Config) {
+    fn handle_config_updated(&mut self, new_config: Arc<Config>) {
         let should_enable = new_config.settings.ui.menu_bar.enabled;
 
         self.config = new_config;

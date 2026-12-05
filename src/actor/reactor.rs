@@ -365,7 +365,7 @@ pub enum Event {
     },
 
     #[serde(skip)]
-    ConfigUpdated(Config),
+    ConfigUpdated(Box<Config>),
 }
 
 /// The AX-side observation that caused an app actor to discard its handle.
@@ -2255,7 +2255,7 @@ impl Reactor {
                     pins.map(|(id, display)| (id, display.to_owned())).collect()
                 };
                 let before = pins(&self.layout_manager.layout_engine);
-                self.apply_config(changes, new_cfg)?;
+                self.apply_config(changes, *new_cfg)?;
                 let after = pins(&self.layout_manager.layout_engine);
                 if before != after {
                     let workspaces = self.layout_manager.layout_engine.workspaces();
@@ -2740,18 +2740,24 @@ impl Reactor {
     fn update_service_config(&mut self) {
         let config = &self.config;
         if let Some(tx) = &self.channels.stack_line_tx
-            && let Err(error) = tx.try_send(stack_line::Event::ConfigUpdated(config.clone()))
+            && let Err(error) = tx.try_send(stack_line::Event::ConfigUpdated(
+                config.settings.ui.stack_line.clone(),
+            ))
         {
             warn!(%error, "failed to update stack line config");
         }
-        if let Some(tx) = &self.menu_tx
-            && let Err(error) =
-                tx.try_send(menu_bar::Event::ConfigUpdated(Box::new(config.clone())))
+        let (menu, wm) = (&self.menu_tx, &self.channels.wm_sender);
+        if menu.is_none() && wm.is_none() {
+            return;
+        }
+        let config = Arc::new(config.clone());
+        if let Some(menu) = menu
+            && let Err(error) = menu.try_send(menu_bar::Event::ConfigUpdated(config.clone()))
         {
             warn!(%error, "failed to update menu bar config");
         }
-        if let Some(wm) = &self.channels.wm_sender {
-            wm.send(WmEvent::ConfigUpdated(config.clone()));
+        if let Some(wm) = wm {
+            wm.send(WmEvent::ConfigUpdated(config));
         }
     }
 

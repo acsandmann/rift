@@ -160,7 +160,7 @@ fn pinning_a_dormant_workspace_publishes_the_source_replacement() {
     let (tx, mut broadcasts) = actor::channel();
     reactor.channels.event_broadcaster = tx;
 
-    reactor.handle_event(Event::ConfigUpdated(config));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
 
     let workspaces = reactor.layout_manager.layout_engine.workspaces();
     assert_eq!(workspaces[moved].space, a);
@@ -255,7 +255,9 @@ fn a_reconciliation_error_still_finishes_applied_membership() {
     let before = reactor.layout_calculations.len();
 
     reactor.reconcile_layout_event(&mut changes, LayoutEvent::WindowAdded(space, window));
-    let error = reactor.dispatch(Event::ConfigUpdated(invalid), &mut changes).unwrap_err();
+    let error = reactor
+        .dispatch(Event::ConfigUpdated(Box::new(invalid)), &mut changes)
+        .unwrap_err();
     reactor.finish(changes, None, Some(error));
 
     assert_eq!(&reactor.layout_calculations[before..], &[space]);
@@ -556,7 +558,7 @@ fn config_reload_propagates_non_keybinding_changes_to_wm_controller() {
     updated.settings.mouse_follows_focus = !updated.settings.mouse_follows_focus;
     updated.settings.mouse_hides_on_focus = !updated.settings.mouse_hides_on_focus;
 
-    reactor.handle_event(Event::ConfigUpdated(updated.clone()));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(updated.clone())));
 
     let (_, event) = wm_rx.try_recv().expect("config update should reach wm controller");
     let WmEvent::ConfigUpdated(actual) = event else {
@@ -3158,7 +3160,7 @@ fn cancelling_tiled_modifier_move_reconciles_layout() {
     let mut config = reactor.config.clone();
     config.settings.drag_drop.enabled = false;
     let before = reactor.layout_calculations.len();
-    reactor.handle_event(Event::ConfigUpdated(config));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     assert!(!reactor.drag_manager.actor.is_active());
     assert_eq!(&reactor.layout_calculations[before..], &[space, SpaceId::new(2)]);
 }
@@ -5631,7 +5633,7 @@ fn tiny_window_discovery_respects_native_eligibility_and_size_rules() {
                 toml::from_str(&format!("size = {{ w = '{threshold}' }}\nfloating = true"))
                     .unwrap(),
             ];
-            reactor.handle_event(Event::ConfigUpdated(config));
+            reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
         }
         info.frame.size = CGSize::new(40.0, 40.0);
         info.layer = layer;
@@ -6461,14 +6463,14 @@ fn reloading_management_rules_rejects_and_readmits_an_existing_window() {
                 .claim_window(window, owner, rift_protocol::WindowClaimFlags::empty())
                 .unwrap();
         }
-        reactor.handle_event(Event::ConfigUpdated(excluded));
+        reactor.handle_event(Event::ConfigUpdated(Box::new(excluded)));
         if claimed {
             reactor.release_window(window, owner).unwrap();
         }
         assert!(reactor.windows.workspace_for_window(window).is_none());
         assert!(!has_window_in_layout(&mut reactor, space, screen, window));
 
-        reactor.handle_event(Event::ConfigUpdated(config));
+        reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
         assert!(has_window_in_layout(&mut reactor, space, screen, window));
     }
 }
@@ -9628,7 +9630,7 @@ fn directional_focus_exits_floating_fullscreen_only_when_enabled_and_focus_moves
             if enabled {
                 let mut config = reactor.config.clone();
                 config.settings.layout.exit_fullscreen_on_move_focus = true;
-                reactor.handle_event(Event::ConfigUpdated(config));
+                reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
             }
             reactor.handle_test_layout_command(command);
             let fullscreen = laid_out_frame(&mut reactor, space, screen, wid).unwrap();
@@ -9672,7 +9674,7 @@ fn directional_focus_arranges_the_fullscreen_source_display() {
     let mut config = reactor.config.clone();
     config.settings.layout.exit_fullscreen_on_move_focus = true;
     config.settings.layout.gaps.outer.left = 30.;
-    reactor.handle_event(Event::ConfigUpdated(config));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, source));
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, source));
     let normal = laid_out_frame(&mut reactor, left, left_screen, source).unwrap();
@@ -10662,7 +10664,7 @@ fn toggling_stack_tabs_reserves_and_publishes_only_while_enabled() {
         while events.try_recv().is_ok() {}
         let mut config = reactor.config.clone();
         config.settings.ui.stack_line.enabled = enabled;
-        reactor.handle_event(Event::ConfigUpdated(config));
+        reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
         reactor.handle_event(Event::WindowServerFocusChanged(
             WindowId::new(1, 2),
             SpaceId::new(1),
@@ -11457,7 +11459,7 @@ fn rejected_config_preserves_live_graph_and_mode_migration_preserves_dormant_mem
     let mut invalid = reactor.config.clone();
     invalid.virtual_workspaces.default_workspace_count = 0;
     let mut changes = Changes::default();
-    assert!(reactor.dispatch(Event::ConfigUpdated(invalid), &mut changes).is_err());
+    assert!(reactor.dispatch(Event::ConfigUpdated(Box::new(invalid)), &mut changes).is_err());
     reactor.finish(changes, None, None);
     assert_eq!(
         reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows),
@@ -11466,7 +11468,7 @@ fn rejected_config_preserves_live_graph_and_mode_migration_preserves_dormant_mem
     let mut invalid = reactor.config.clone();
     invalid.virtual_workspaces.workspace_names = vec!["Main".into(); 3];
     let mut changes = Changes::default();
-    assert!(reactor.dispatch(Event::ConfigUpdated(invalid), &mut changes).is_err());
+    assert!(reactor.dispatch(Event::ConfigUpdated(Box::new(invalid)), &mut changes).is_err());
     reactor.finish(changes, None, None);
     assert_eq!(
         reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows),
@@ -11480,7 +11482,7 @@ fn rejected_config_preserves_live_graph_and_mode_migration_preserves_dormant_mem
     ] {
         let mut config = reactor.config.clone();
         config.virtual_workspaces.mode = mode;
-        reactor.handle_event(Event::ConfigUpdated(config));
+        reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
         assert_eq!(reactor.test_workspace_ids(b), dormant);
         let workspaces = reactor.layout_manager.layout_engine.workspaces();
         if mode == crate::common::config::WorkspaceMode::Global {
@@ -11715,7 +11717,7 @@ fn shared_destroyed_desktop_evacuates_even_when_its_display_stays_connected() {
         layout: None,
         display: Some(vec!["test-display-1".into()]),
     }];
-    reactor.handle_event(Event::ConfigUpdated(config));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     let balanced = reactor.layout_manager.layout_engine.workspaces();
     assert_eq!(balanced.workspace_ids(a), [ids[1], ids[3]]);
     assert_eq!(balanced.workspace_ids(b), [ids[0], ids[2]]);
@@ -11934,7 +11936,7 @@ fn shared_fullscreen_exit_needs_native_evidence_and_follows_its_workspace() {
         layout: None,
         display: Some(vec!["test-display-0".into()]),
     }];
-    reactor.handle_event(Event::ConfigUpdated(config));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     apps.simulate_until_quiet(&mut reactor);
     assert_eq!(
         reactor.layout_manager.layout_engine.workspaces()[ids[0]].space,
@@ -12741,7 +12743,7 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
             wrap_around: false,
         },
     )));
-    reactor.handle_event(Event::ConfigUpdated(reactor.config.clone()));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(reactor.config.clone())));
     let mut snapshot =
         forwarded_space_state(make_screen_snapshots(vec![shared_left(), shared_right()], vec![
             Some(a),
@@ -12776,7 +12778,7 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
     ] {
         let mut config = reactor.config.clone();
         config.virtual_workspaces.workspace_rules = rules;
-        reactor.handle_event(Event::ConfigUpdated(config));
+        reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
         let workspace = &reactor.layout_manager.layout_engine.workspaces()[id];
         assert_eq!(
             (workspace.space, workspace.rule_overridden),
@@ -12788,7 +12790,7 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
     let mut config = reactor.config.clone();
     config.virtual_workspaces.workspace_rules.last_mut().unwrap().display =
         Some(vec!["test-display-1".into(), "offline-pin".into()]);
-    reactor.handle_event(Event::ConfigUpdated(config));
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     let workspace = &reactor.layout_manager.layout_engine.workspaces()[id];
     assert_eq!((workspace.space, workspace.rule_overridden), (b, false));
 }
@@ -12949,7 +12951,7 @@ fn display_rules_balance_an_existing_eight_to_two_split() {
             reactor.layout_manager.layout_engine =
                 LayoutEngine::deserialize_from_str(&saved).unwrap();
         }
-        reactor.handle_event(Event::ConfigUpdated(config));
+        reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
         reactor.handle_event(topology());
         let store = reactor.layout_manager.layout_engine.workspaces();
         assert_eq!(store.catalog().collect::<Vec<_>>(), original);
@@ -13043,7 +13045,7 @@ fn named_pin_reload_moves_immediately_without_creating_workspaces() {
         for (display, target) in [("test-display-0", a), ("test-display-1", b)] {
             let mut config = reactor.config.clone();
             config.virtual_workspaces.workspace_rules[0].display = Some(vec![display.into()]);
-            reactor.handle_event(Event::ConfigUpdated(config));
+            reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
             let screen = if target == a {
                 shared_left()
             } else {
@@ -13085,7 +13087,7 @@ fn named_pin_reload_moves_immediately_without_creating_workspaces() {
                     );
                 reactor.layout_manager.layout_engine =
                     LayoutEngine::deserialize_from_str(&snapshot).unwrap();
-                reactor.handle_event(Event::ConfigUpdated(reactor.config.clone()));
+                reactor.handle_event(Event::ConfigUpdated(Box::new(reactor.config.clone())));
             }
         }
         let catalog: Vec<_> = reactor.layout_manager.layout_engine.workspaces().catalog().collect();

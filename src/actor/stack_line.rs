@@ -10,7 +10,7 @@ use crate::actor::reactor::{Command, ReactorCommand};
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::{self, reactor};
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::{Config, HorizontalPlacement, VerticalPlacement};
+use crate::common::config::{HorizontalPlacement, StackLineSettings, VerticalPlacement};
 use crate::layout_engine::LayoutCommand;
 use crate::model::tree::NodeId;
 use crate::sys::screen::{CoordinateConverter, SpaceId};
@@ -74,11 +74,11 @@ pub enum Event {
         reorder: bool,
     },
     SpaceStateUpdated(CoordinateConverter, ForwardedSpaceState),
-    ConfigUpdated(Config),
+    ConfigUpdated(StackLineSettings),
 }
 
 pub struct StackLine {
-    config: Config,
+    settings: StackLineSettings,
     rx: Receiver,
     mtm: MainThreadMarker,
     native_groups: HashMap<GroupId, NativeGroup>,
@@ -97,7 +97,7 @@ pub type Receiver = actor::Receiver<Event>;
 
 impl StackLine {
     pub fn new(
-        config: Config,
+        settings: StackLineSettings,
         rx: Receiver,
         tx: Sender,
         mtm: MainThreadMarker,
@@ -105,7 +105,7 @@ impl StackLine {
         coordinate_converter: CoordinateConverter,
     ) -> Self {
         Self {
-            config,
+            settings,
             rx,
             tx,
             native_groups: HashMap::default(),
@@ -158,7 +158,7 @@ impl StackLine {
         }
     }
 
-    fn is_enabled(&self) -> bool { self.config.settings.ui.stack_line.enabled }
+    fn is_enabled(&self) -> bool { self.settings.enabled }
 
     #[instrument(name = "stack_line::handle_event", skip_all)]
     fn handle_event(&mut self, event: Event) {
@@ -228,8 +228,8 @@ impl StackLine {
                     );
                 }
             }
-            Event::ConfigUpdated(config) => {
-                self.handle_config_updated(config);
+            Event::ConfigUpdated(settings) => {
+                self.handle_config_updated(settings);
             }
         }
     }
@@ -285,8 +285,8 @@ impl StackLine {
         }
     }
 
-    fn handle_config_updated(&mut self, config: Config) {
-        self.config = config;
+    fn handle_config_updated(&mut self, settings: StackLineSettings) {
+        self.settings = settings;
         if !self.is_enabled() {
             self.native_groups.clear();
             self.icons.clear();
@@ -317,7 +317,7 @@ impl StackLine {
             group.ordered_anchor.set(None);
             return;
         }
-        let settings = &self.config.settings.ui.stack_line;
+        let settings = &self.settings;
         group.bar.set_select_on_hover(settings.hover.selects_on_hover());
         let edge = match (
             group.info.horizontal,
