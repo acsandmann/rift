@@ -2182,16 +2182,13 @@ impl State {
             return;
         }
 
-        // Move observer ownership before replacing the handle. Removing from an
-        // invalid old element can legitimately fail; Observer retains its callback
-        // context in that case, so a late notification remains memory-safe and its
-        // encoded wid still resolves to this logical window.
-        self.remove_window_notifications(&old_elem);
+        // Retire notifications for the superseded element before observing its replacement.
+        self.retire_window_notifications(&old_elem);
         let notifications_registered = self.register_window_notifications(&elem, wid);
         if !notifications_registered && old_notifications_registered {
             // Keep the last usable binding and restore its notifications when the
             // replacement cannot yet be observed. A later AXWindows refresh retries.
-            self.remove_window_notifications(&elem);
+            self.retire_window_notifications(&elem);
             let _ = self.register_window_notifications(&old_elem, wid);
             return;
         }
@@ -2211,14 +2208,14 @@ impl State {
         debug!(?wid, "Rebound window to refreshed AX element");
     }
 
-    fn remove_window_notifications(&self, elem: &AXUIElement) {
+    fn retire_window_notifications(&self, elem: &AXUIElement) {
         for &(_, notif) in WINDOW_NOTIFICATIONS {
-            if let Err(err) = self.observer.remove_notification(elem, notif) {
+            if let Err(err) = self.observer.retire_notification(elem, notif) {
                 trace!(
                     ?elem,
                     notif,
                     ?err,
-                    "Could not remove notification from superseded AX element"
+                    "Could not unregister retired AX notification"
                 );
             }
         }
@@ -2492,6 +2489,7 @@ impl State {
     fn remove_window(&mut self, wid: WindowId) -> Option<AppWindowState> {
         let window = self.windows.remove(&wid)?;
         self.elem_to_wid.remove(&window.elem);
+        self.retire_window_notifications(&window.elem);
         if window.animation_eui_held {
             let app = self.app.clone();
             self.enhanced_ui.release(&app);
