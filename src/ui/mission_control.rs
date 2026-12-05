@@ -28,6 +28,7 @@ use crate::actor::mission_control::{Event, Input, Sender};
 use crate::actor::reactor::{OverviewDrop, OverviewTarget, ReactorHandle};
 use crate::common::config::MissionControlSettings;
 use crate::model::server::{RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData};
+use crate::sys::geometry::IsWithin;
 use crate::sys::screen::{NSScreenExt, ScreenInfo};
 
 const MIN_ZOOM: f64 = 0.08;
@@ -208,6 +209,48 @@ pub(crate) enum OverviewAction {
         workspace: crate::model::VirtualWorkspaceId,
         selection: Selection,
     },
+}
+
+fn exit_transform(from: CGRect, to: CGRect) -> CATransform3D {
+    CATransform3D::new_affine_transform(CGAffineTransform {
+        a: to.size.width / from.size.width.max(1.),
+        b: 0.,
+        c: 0.,
+        d: to.size.height / from.size.height.max(1.),
+        tx: to.mid().x - from.mid().x,
+        ty: to.mid().y - from.mid().y,
+    })
+}
+
+fn exit_origin_matches(planned: CGRect, native: CGRect) -> bool {
+    (native.origin.x - planned.origin.x).abs() <= 1.
+        && (native.origin.y - planned.origin.y).abs() <= 1.
+        && native.size.width > 0.
+        && native.size.height > 0.
+}
+
+fn align_exit_preview(
+    preview: &CALayer,
+    world: CGRect,
+    planned: CGRect,
+    native: CGRect,
+    revealing: bool,
+) -> bool {
+    // An app can clamp or change its size after the reactor requests placement.
+    // Keep the cover up until the window reaches its destination origin.
+    if !exit_origin_matches(planned, native) {
+        return false;
+    }
+    if preview.frame().is_within(1., native) {
+        return true;
+    }
+    if revealing {
+        return false;
+    }
+    let _tx = LayerTransaction::disabled();
+    preview.removeAnimationForKey(&NSString::from_str("exit"));
+    preview.setTransform(exit_transform(world, native));
+    preview.frame().is_within(1., native)
 }
 
 fn color(r: f64, g: f64, b: f64, a: f64) -> CFRetained<CGColor> {
@@ -2427,14 +2470,7 @@ impl OverviewSession {
             let Some(w) = d.windows.iter_mut().find(|w| w.data.id == id) else {
                 continue;
             };
-            let transform = CATransform3D::new_affine_transform(CGAffineTransform {
-                a: to.size.width / from.size.width.max(1.),
-                b: 0.,
-                c: 0.,
-                d: to.size.height / from.size.height.max(1.),
-                tx: to.mid().x - from.mid().x,
-                ty: to.mid().y - from.mid().y,
-            });
+            let transform = exit_transform(from, to);
             let values = unsafe {
                 [
                     NSValue::valueWithCATransform3D(w.shadow.transform()),
@@ -3620,18 +3656,17 @@ impl OverviewSession {
             }
             // A focused window alone is insufficient: its neighbours may still be
             // moving out of parking positions on other app threads.
+            let workspace = d.workspaces.iter().find(|ws| ws.workspace_id == exit.target.workspace);
+            let local = workspace
+                .is_some_and(|ws| ws.display_uuid.as_deref() == Some(&d.info.display_uuid));
             for &(id, frame) in &exit.target.frames {
-                let visible = d
-                    .workspaces
-                    .iter()
-                    .find(|ws| ws.workspace_id == exit.target.workspace)
-                    .is_some_and(|ws| {
-                        !crate::model::hidden_window_placement::HiddenWindowPlacement::is_hidden(
-                            ws.display_frame,
-                            frame,
-                            &[],
-                        )
-                    });
+                let visible = workspace.is_some_and(|ws| {
+                    !crate::model::hidden_window_placement::HiddenWindowPlacement::is_hidden(
+                        ws.display_frame,
+                        frame,
+                        &[],
+                    )
+                });
                 if !visible {
                     continue;
                 }
@@ -3647,12 +3682,23 @@ impl OverviewSession {
                 if native.pid != id.pid {
                     continue;
                 }
-                if !is_ordered(sys_id)
-                    || (native.frame.origin.x - frame.origin.x).abs() > 1.
-                    || (native.frame.origin.y - frame.origin.y).abs() > 1.
-                    || (native.frame.size.width - frame.size.width).abs() > 1.
-                    || (native.frame.size.height - frame.size.height).abs() > 1.
-                {
+                if !is_ordered(sys_id) {
+                    return false;
+                }
+                if local {
+                    let in_world = |frame: CGRect| {
+                        CGRect::new(d.camera.unproject(d.local(frame.origin)), frame.size)
+                    };
+                    if !align_exit_preview(
+                        &w.shadow,
+                        w.world,
+                        in_world(frame),
+                        in_world(native.frame),
+                        self.reveal.is_some(),
+                    ) {
+                        return false;
+                    }
+                } else if !exit_origin_matches(frame, native.frame) {
                     return false;
                 }
             }
@@ -3714,6 +3760,31 @@ impl OverviewSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_handoff_aligns_an_app_adjusted_size_under_the_cover() {
+        let _tx = LayerTransaction::disabled();
+        let world = rect(100., 200., 640., 480.);
+        let planned = rect(420., 300., 800., 600.);
+        let resized = rect(420., 300., 900., 540.);
+        let preview = layer(world, 2.);
+        preview.setTransform(exit_transform(world, planned));
+
+        assert!(!align_exit_preview(&preview, world, planned, resized, true));
+        assert_eq!(preview.frame(), planned);
+        assert!(align_exit_preview(&preview, world, planned, resized, false));
+        assert_eq!(preview.frame(), resized);
+        assert!(align_exit_preview(&preview, world, planned, resized, true));
+        let still_parked = rect(420., 900., 900., 540.);
+        assert!(!align_exit_preview(
+            &preview,
+            world,
+            planned,
+            still_parked,
+            false
+        ));
+        assert_eq!(preview.frame(), resized);
+    }
 
     fn cached_desktop_backgrounds(appearance: &str) -> DesktopBackgrounds {
         DesktopBackgrounds {
