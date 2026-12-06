@@ -303,6 +303,7 @@ impl MissionControlActor {
         if let Some(mut session) = self.session.take() {
             session.retain_previews(&mut self.cache);
             drop(session);
+            cgs::compositor::preview::PreviewCaptureSession::relieve_memory_after_parking(self.mtm);
         }
         self.input_tx
             .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
