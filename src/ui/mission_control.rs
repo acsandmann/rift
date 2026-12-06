@@ -1371,17 +1371,17 @@ impl DisplayOverview {
                     last = last.min(a / (a - b));
                 }
             }
-            let zoom = if first <= last {
+            let scale = if first <= last {
                 let progress = if camera.zoom >= desktop.zoom {
                     last
                 } else {
                     first
                 };
-                (desktop.zoom + (camera.zoom - desktop.zoom) * progress).min(1.)
+                self.scale * (desktop.zoom + (camera.zoom - desktop.zoom) * progress).min(1.)
             } else {
-                camera.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
+                // Keep parked cards that stay offscreen at point resolution.
+                self.scale.min(1.) * camera.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
             };
-            let scale = self.scale * zoom;
             WarmPreviewSize {
                 window_id: w.data.info.sys_id.unwrap().as_u32(),
                 process_id: w.data.id.pid,
@@ -1569,8 +1569,8 @@ impl DesktopBackgrounds {
             let wake = wake.clone();
             self.generation += 1;
             let generation = self.generation;
-            // A wallpaper needs one pixel per point, even behind Retina previews.
-            match cgs::compositor::preview::DesktopSnapshot::new(display_id, 1.0, move || {
+            // Capture half a pixel per point for the dimmed overview background.
+            match cgs::compositor::preview::DesktopSnapshot::new(display_id, 0.5, move || {
                 wake.send(Event::DesktopBackgroundReady(display_id, generation));
             }) {
                 Ok(snapshot) => self.entries.push(DesktopBackground {
