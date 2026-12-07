@@ -309,6 +309,9 @@ pub enum Event {
     KeyboardInput,
     /// A hover resolved by the reactor from the latest input position.
     MouseMoved(WindowServerId),
+    /// A hover over desktop or empty background resolved from the latest input position.
+    #[serde(skip)]
+    MouseMovedToEmptyDisplay(CGPoint),
     /// Coalesced wake for the latest pointer position from the input thread.
     #[serde(skip)]
     MouseFocusPending(MouseFocusPublisher),
@@ -1062,11 +1065,32 @@ impl Reactor {
                 if let Some(point) = publisher.take_latest() {
                     // Resolve against WindowServer when processing the latest position,
                     // rather than preserving an ID from an earlier input callback.
-                    if let Some(window) = window_server::get_window_at_point(point) {
-                        reactor.borrow_mut().handle_loop_event(Event::MouseMoved(window));
-                    } else {
-                        trace!(?point, "No window at mouse position");
-                    }
+                    let event = match window_server::get_window_at_point(point) {
+                        Some(window) => {
+                            let is_other_display_desktop = {
+                                let reactor = reactor.borrow();
+                                reactor.windows.tracked_window_id(window).is_none()
+                                    && reactor
+                                        .screen_for_point(point)
+                                        .and_then(|screen| screen.space)
+                                        .is_some_and(|space| {
+                                            reactor.space_state.command_space != Some(space)
+                                        })
+                                    && reactor
+                                        .windows
+                                        .get_window_server_info(window)
+                                        .or_else(|| window_server::get_window(window))
+                                        .is_some_and(|info| info.layer < 0)
+                            };
+                            if is_other_display_desktop {
+                                Event::MouseMovedToEmptyDisplay(point)
+                            } else {
+                                Event::MouseMoved(window)
+                            }
+                        }
+                        None => Event::MouseMovedToEmptyDisplay(point),
+                    };
+                    reactor.borrow_mut().handle_loop_event(event);
                 }
             }
             Event::DragMotionPending(publisher) => {
@@ -1136,8 +1160,11 @@ impl Reactor {
                     if let Some(space) = self.assigned_space_for_window_id(window)
                         && self.is_space_active(space)
                         && self.space_state.screen_by_space(space).is_some()
+                        && (self.space_state.command_space != Some(space)
+                            || self.space_state.menu_bar_space != Some(space))
+                        && self.activate_display_context_now(space)
                     {
-                        self.space_state.command_space = Some(space);
+                        self.maybe_send_menu_update();
                     }
                     self.mouse_inventory_hit = None;
                     // Refresh the command display without native queries or
@@ -1145,6 +1172,12 @@ impl Reactor {
                     return;
                 }
                 Event::MouseMoved(wsid)
+            }
+            Event::MouseMovedToEmptyDisplay(point) => {
+                if self.activate_empty_display_at_point(point) {
+                    self.maybe_send_menu_update();
+                }
+                return;
             }
             event => event,
         };
@@ -1185,7 +1218,10 @@ impl Reactor {
     fn log_event(&self, event: &Event) {
         match event {
             Event::DragMotion(..) => {}
-            Event::WindowFrameChanged(..) | Event::MouseUp(_) | Event::MouseMoved(..) => {
+            Event::WindowFrameChanged(..)
+            | Event::MouseUp(_)
+            | Event::MouseMoved(..)
+            | Event::MouseMovedToEmptyDisplay(..) => {
                 trace!(?event, "Event")
             }
             _ => debug!(?event, "Event"),
@@ -1230,6 +1266,7 @@ impl Reactor {
                 | Event::WindowServerUnhidden(..)
                 | Event::WindowServerFocusChanged(..)
                 | Event::MouseMoved(..)
+                | Event::MouseMovedToEmptyDisplay(..)
                 | Event::DragMotion(..)
                 | Event::ModifierMouseDown { .. }
                 | Event::Gesture(..)
@@ -1397,6 +1434,7 @@ impl Reactor {
                 | Event::ApplicationGloballyDeactivated(_)
                 | Event::SessionDidBecomeActive
                 | Event::ActiveDisplayChanged { .. }
+                | Event::MouseMovedToEmptyDisplay(..)
         ) && !(self.focus.pending().is_some()
             && matches!(
                 event,
@@ -1588,8 +1626,14 @@ impl Reactor {
                     && self.is_space_active(reported_space)
                     && self.space_state.screen_by_space(reported_space).is_some()
                 {
-                    if selection.is_some() {
-                        self.space_state.command_space = Some(reported_space);
+                    if selection.is_some()
+                        && (self.space_state.command_space != Some(reported_space)
+                            || self
+                                .space_state
+                                .menu_bar_space
+                                .is_some_and(|space| space != reported_space))
+                    {
+                        self.activate_display_context(changes, reported_space);
                     }
                     if selection != Some(Quiet::No) {
                         changes.space(reported_space).tabs_changed = true;
@@ -1918,10 +1962,14 @@ impl Reactor {
                 return Ok(());
             }
             Event::ActiveDisplayChanged { menu_bar_space, command_space } => {
+                let changed = self.space_state.menu_bar_space != menu_bar_space
+                    || (self.focus.pending().is_none()
+                        && self.space_state.command_space != command_space);
                 self.space_state.menu_bar_space = menu_bar_space;
                 if self.focus.pending().is_none() {
                     self.space_state.command_space = command_space;
                 }
+                changes.refresh_menu |= changed;
                 return Ok(());
             }
             Event::DragMotion(motion) => {
@@ -2225,6 +2273,10 @@ impl Reactor {
                         plan.pointer = true;
                     }
                 }
+                return Ok(());
+            }
+            Event::MouseMovedToEmptyDisplay(point) => {
+                changes.refresh_menu |= self.activate_empty_display_at_point(point);
                 return Ok(());
             }
             Event::MissionControlNativeEntered => {
@@ -5206,12 +5258,7 @@ impl Reactor {
         }
 
         if let Some(space) = response.workspace_space {
-            self.space_state.command_space = Some(space);
-            if let Some(screen) = self.space_state.screen_by_space(space)
-                && crate::sys::screen::set_active_menu_bar_display_uuid(&screen.display_uuid)
-            {
-                self.space_state.menu_bar_space = Some(space);
-            }
+            self.activate_display_context(changes, space);
         }
         if self.is_in_drag() {
             self.workspace_switch_manager.mark_workspace_switch_inactive();
@@ -5236,7 +5283,7 @@ impl Reactor {
         } = response;
 
         if let Some(space) = fallback_space {
-            if focus_window.is_some() || response.changed {
+            if focus_window.is_some() || response.changed || response.workspace_space.is_some() {
                 changes.fallback_focus = Some((space, focus_window));
             }
             self.stage_raise(changes, raise_windows, None, Quiet::Yes);
@@ -5340,6 +5387,7 @@ impl Reactor {
                 });
             } else if !self.focus_untracked_window_under_cursor()
                 && self.config.settings.mouse_follows_focus
+                && changes.display_warp.is_none()
                 && let Some(screen) = self.space_state.screen_by_space(space)
             {
                 self.warp_mouse(screen.frame.mid());
@@ -6105,7 +6153,61 @@ impl Reactor {
         self.reconcile_layout_response(changes, response, None);
     }
 
-    fn follow_focused_window_to_its_display(&mut self, previous_space: Option<SpaceId>) {
+    fn activate_display_context_now(&mut self, space: SpaceId) -> bool {
+        let mut changed = self.space_state.command_space != Some(space);
+        self.space_state.command_space = Some(space);
+        if let Some(screen) = self.space_state.screen_by_space(space) {
+            let uuid = screen.display_uuid.clone();
+            if crate::sys::screen::set_active_menu_bar_display_uuid(&uuid) {
+                changed |= self.space_state.menu_bar_space != Some(space);
+                self.space_state.menu_bar_space = Some(space);
+            }
+        }
+        changed
+    }
+
+    pub(in crate::actor::reactor) fn activate_display_context(
+        &mut self,
+        changes: &mut Changes,
+        space: SpaceId,
+    ) -> bool {
+        let changed = self.activate_display_context_now(space);
+        changes.refresh_menu |= changed;
+        changed
+    }
+
+    fn activate_empty_display_at_point(&mut self, point: CGPoint) -> bool {
+        if self.transient_blocks_mouse_focus()
+            || self.is_in_drag()
+            || self.is_mission_control_active()
+            || !matches!(self.menu_state, MenuState::Closed)
+            || self.focus.pending().is_some()
+        {
+            return false;
+        }
+        let Some(space) = self.screen_for_point(point).and_then(|screen| screen.space) else {
+            return false;
+        };
+        if !self.is_space_active(space)
+            || self.space_state.command_space == Some(space)
+            || !self
+                .layout_manager
+                .layout_engine
+                .workspaces()
+                .windows_in_active_workspace(&self.windows, space)
+                .is_empty()
+        {
+            return false;
+        }
+        self.mouse_inventory_hit = None;
+        self.activate_display_context_now(space)
+    }
+
+    fn follow_focused_window_to_its_display(
+        &mut self,
+        changes: &mut Changes,
+        previous_space: Option<SpaceId>,
+    ) {
         let Some(space) = self
             .layout_manager
             .layout_engine
@@ -6115,13 +6217,10 @@ impl Reactor {
         else {
             return;
         };
-        let Some(uuid) = self.display_uuid_for_space(space) else {
+        if self.display_uuid_for_space(space).is_none() {
             return;
-        };
-        if crate::sys::screen::set_active_menu_bar_display_uuid(&uuid) {
-            self.space_state.menu_bar_space = Some(space);
         }
-        self.space_state.command_space = Some(space);
+        self.activate_display_context(changes, space);
     }
 
     fn screens_in_physical_order(&self) -> Vec<&ScreenInfo> {

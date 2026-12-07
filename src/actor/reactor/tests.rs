@@ -1518,6 +1518,230 @@ fn focus_display_invalid_or_inactive_target_preserves_context() {
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| assert!(display.borrow().is_none()));
 }
 
+struct DesktopFocusTestGuard;
+
+impl DesktopFocusTestGuard {
+    fn new(succeeds: bool) -> Self {
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|displays| displays.borrow_mut().clear());
+        window_server::TEST_DESKTOP_FOCUS_SUCCEEDS.with(|flag| flag.set(succeeds));
+        Self
+    }
+}
+
+impl Drop for DesktopFocusTestGuard {
+    fn drop(&mut self) {
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|displays| displays.borrow_mut().clear());
+        window_server::TEST_DESKTOP_FOCUS_SUCCEEDS.with(|flag| flag.set(false));
+    }
+}
+
+fn latest_menu_active_space(rx: &mut menu_bar::Receiver) -> Option<SpaceId> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|(_, event)| match event {
+            menu_bar::Event::Update(update) => update
+                .displays
+                .into_iter()
+                .find(|display| display.is_active_context)
+                .map(|display| display.space),
+            _ => None,
+        })
+        .last()
+}
+
+#[test]
+fn switching_to_empty_active_workspace_on_other_display_focuses_desktop_and_refreshes_menu() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| display.take());
+    let mut settings = shared_settings();
+    settings.default_workspace_count = 2;
+    let (mut apps, mut reactor, left, right) = two_displays(settings);
+    let mut left_window = make_windows(1).pop().unwrap();
+    left_window.frame.origin = CGPoint::new(100., 100.);
+    make_active_app(
+        &mut apps,
+        &mut reactor,
+        1,
+        vec![left_window],
+        Some(WindowId::new(1, 1)),
+    );
+    assert!(
+        reactor
+            .layout_manager
+            .layout_engine
+            .workspaces()
+            .windows_in_active_workspace(&reactor.windows, right)
+            .is_empty()
+    );
+    let right_ws = reactor
+        .layout_manager
+        .layout_engine
+        .workspaces()
+        .active_workspace(right)
+        .unwrap();
+    let right_index = reactor
+        .layout_manager
+        .layout_engine
+        .workspaces()
+        .catalog()
+        .position(|id| id == right_ws)
+        .unwrap();
+    let (menu_tx, mut menu_rx) = actor::channel();
+    reactor.menu_tx = Some(menu_tx);
+    reactor.maybe_send_menu_update();
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(left));
+
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.channels.input_tx = Some(input_tx);
+    reactor.config.settings.mouse_follows_focus = true;
+    reactor.space_state.command_space = Some(left);
+    window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|displays| displays.borrow_mut().clear());
+
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(right_index));
+
+    assert_eq!(reactor.raw_command_space(), Some(right));
+    assert_eq!(reactor.space_state.menu_bar_space, Some(right));
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(right));
+    crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| {
+        assert_eq!(display.borrow().as_deref(), Some("test-display-1"));
+    });
+    window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|displays| {
+        assert_eq!(displays.borrow().as_slice(), ["test-display-1"]);
+    });
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+    assert!(reactor.suppress_auto_workspace_switch_until_input);
+    let warps: Vec<_> = std::iter::from_fn(|| input_rx.try_recv().ok())
+        .filter_map(|(_, req)| match req {
+            input::Request::Warp(..) | input::Request::WarpRelative { .. } => Some(req),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(warps.as_slice(), [input::Request::WarpRelative { .. }]),
+        "expected a single relative display warp, got {warps:?}"
+    );
+}
+
+#[test]
+fn focus_display_and_move_mouse_to_empty_display_activate_context_and_focus_desktop() {
+    for move_mouse in [false, true] {
+        let _guard = DesktopFocusTestGuard::new(true);
+        let (mut reactor, left, right) = display_focus_context();
+        reactor.add_test_app(1);
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        let window = WindowId::new(1, 1);
+        let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+        reactor.add_test_window(window, WindowServerId::new(101), Some(left), frame);
+        let workspace = reactor.test_workspace(left, 0);
+        assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+        reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
+
+        let (menu_tx, mut menu_rx) = actor::channel();
+        reactor.menu_tx = Some(menu_tx);
+        reactor.maybe_send_menu_update();
+        assert_eq!(latest_menu_active_space(&mut menu_rx), Some(left));
+
+        let command = if move_mouse {
+            Event::Command(Command::Reactor(ReactorCommand::MoveMouseToDisplay(
+                DisplaySelector::Direction(Direction::Right),
+            )))
+        } else {
+            focus_display_command(DisplaySelector::Direction(Direction::Right))
+        };
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|displays| displays.borrow_mut().clear());
+        reactor.handle_event(command);
+
+        assert_eq!(
+            reactor.raw_command_space(),
+            Some(right),
+            "move_mouse={move_mouse}"
+        );
+        assert_eq!(
+            reactor.space_state.menu_bar_space,
+            Some(right),
+            "move_mouse={move_mouse}"
+        );
+        assert_eq!(
+            latest_menu_active_space(&mut menu_rx),
+            Some(right),
+            "move_mouse={move_mouse}"
+        );
+        crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| {
+            assert_eq!(display.borrow().as_deref(), Some("test-display-1"));
+        });
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|displays| {
+            assert_eq!(displays.borrow().as_slice(), ["test-display-1"]);
+        });
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+    }
+}
+
+#[test]
+fn active_display_changed_refreshes_menu_bar_for_empty_display() {
+    let (mut reactor, left, right) = display_focus_context();
+    let (menu_tx, mut menu_rx) = actor::channel();
+    reactor.menu_tx = Some(menu_tx);
+    reactor.maybe_send_menu_update();
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(left));
+
+    reactor.handle_event(Event::ActiveDisplayChanged {
+        menu_bar_space: Some(right),
+        command_space: Some(right),
+    });
+
+    assert_eq!(reactor.workspace_command_space(), Some(right));
+    assert_eq!(reactor.space_state.menu_bar_space, Some(right));
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(right));
+}
+
+#[test]
+fn pointer_over_empty_display_activates_context_and_returning_resyncs_menu_bar_display() {
+    let (mut reactor, left, right) = display_focus_context();
+    reactor.add_test_app(1);
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    let window = WindowId::new(1, 1);
+    let wsid = WindowServerId::new(101);
+    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+    reactor.add_test_window(window, wsid, Some(left), frame);
+    let workspace = reactor.test_workspace(left, 0);
+    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+    reactor.handle_event(Event::WindowServerFocusChanged(window, left, None));
+
+    let (menu_tx, mut menu_rx) = actor::channel();
+    reactor.menu_tx = Some(menu_tx);
+    reactor.maybe_send_menu_update();
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(left));
+
+    // Menu open blocks pointer-driven empty display activation.
+    reactor.handle_event(Event::MenuOpened(1));
+    reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(1500., 500.)));
+    assert_eq!(reactor.raw_command_space(), Some(left));
+    reactor.handle_event(Event::MenuClosed(1));
+
+    // Moving onto the empty display activates it and updates the menu bar.
+    reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(1500., 500.)));
+    assert_eq!(reactor.raw_command_space(), Some(right));
+    assert_eq!(reactor.space_state.menu_bar_space, Some(right));
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(right));
+    crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| {
+        assert_eq!(display.borrow().as_deref(), Some("test-display-1"));
+    });
+
+    // Hovering over a gap on the non-empty display does not switch away from the empty display.
+    reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(10., 10.)));
+    assert_eq!(reactor.raw_command_space(), Some(right));
+
+    // Moving back onto the already-focused window on the left display resyncs both command and menu bar displays.
+    reactor.handle_loop_event(Event::MouseMoved(wsid));
+    assert_eq!(reactor.raw_command_space(), Some(left));
+    assert_eq!(reactor.space_state.menu_bar_space, Some(left));
+    assert_eq!(latest_menu_active_space(&mut menu_rx), Some(left));
+    crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| {
+        assert_eq!(display.borrow().as_deref(), Some("test-display-0"));
+    });
+}
+
 #[test]
 fn passive_command_space_change_does_not_override_clicked_window_focus() {
     let (mut apps, mut reactor) = test_context();

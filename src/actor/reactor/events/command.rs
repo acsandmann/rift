@@ -235,7 +235,7 @@ impl Reactor {
         self.reconcile_layout_response(changes, response, fallback);
         if is_move_node {
             changes.post_arrange_mouse_warp = post_arrange_mouse_warp;
-            self.follow_focused_window_to_its_display(command_space);
+            self.follow_focused_window_to_its_display(changes, command_space);
         }
         transitioned
     }
@@ -356,12 +356,7 @@ impl Reactor {
             if !self.is_space_active(space) {
                 return;
             }
-            if !move_mouse {
-                if crate::sys::screen::set_active_menu_bar_display_uuid(&screen.display_uuid) {
-                    self.space_state.menu_bar_space = Some(space);
-                }
-                self.space_state.command_space = Some(space);
-            }
+            self.activate_display_context(changes, space);
             let target = self.last_focused_window_in_space(space).or_else(|| {
                 self.layout_manager
                     .layout_engine
@@ -376,6 +371,8 @@ impl Reactor {
                     warp = self.windows.window(window).map_or(center, |w| w.frame_monotonic.mid());
                 }
                 self.focus_window_in_space(changes, space, window);
+            } else {
+                changes.desktop_focus = Some(space);
             }
         }
         changes.mouse_warp = Some(warp);

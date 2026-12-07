@@ -444,6 +444,14 @@ pub fn window_tags(id: WindowServerId) -> Option<u64> {
         .flatten()
 }
 
+/// In tests, only what a test set (see `window_spaces`).
+#[cfg(test)]
+pub fn window_is_sticky(id: WindowServerId) -> bool {
+    TEST_WINDOW_SPACES_OVERRIDE
+        .with(|spaces| spaces.borrow().get(&id.as_u32()).is_some_and(|spaces| spaces.len() > 1))
+}
+
+#[cfg(not(test))]
 pub fn window_is_sticky(id: WindowServerId) -> bool {
     let cf_windows = cf_array_from_ids(&[id]);
     let space_list_ref = unsafe {
@@ -650,7 +658,20 @@ pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
 }
 
 #[cfg(test)]
-pub fn focus_desktop_window(_screen: &ScreenInfo) -> bool { false }
+thread_local! {
+    pub(crate) static TEST_DESKTOP_FOCUS_DISPLAYS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static TEST_DESKTOP_FOCUS_SUCCEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
+    let Some(display_uuid) = screen.display_uuid_opt() else {
+        return false;
+    };
+    TEST_DESKTOP_FOCUS_DISPLAYS
+        .with(|displays| displays.borrow_mut().push(display_uuid.to_owned()));
+    TEST_DESKTOP_FOCUS_SUCCEEDS.with(std::cell::Cell::get)
+}
 
 #[cfg_attr(test, allow(dead_code))]
 fn window_is_effectively_invisible(alpha: f32, layer: i32) -> bool {
@@ -763,6 +784,10 @@ fn is_ignored_own_window(wid: u32, cid: i32) -> bool {
     !tags.is_some_and(|tags| tags.intersects(SLSWindowTags::DOCUMENT | SLSWindowTags::MODAL))
 }
 
+#[cfg(test)]
+pub fn get_window_at_point(_point: CGPoint) -> Option<WindowServerId> { None }
+
+#[cfg(not(test))]
 pub fn get_window_at_point(mut point: CGPoint) -> Option<WindowServerId> {
     let (mut wid, mut cid) = find_window_at_point(&mut point, None)?;
     while is_ignored_own_window(wid, cid) {
@@ -794,11 +819,14 @@ pub fn is_point_occluded_by_external_window(mut point: CGPoint) -> bool {
     false
 }
 
+/// In tests, only what a test set so results never depend on the live cursor.
+#[cfg(test)]
 pub fn current_cursor_location() -> Result<CGPoint, CGError> {
-    #[cfg(test)]
-    if let Some(point) = TEST_CURSOR_LOCATION_OVERRIDE.with(std::cell::Cell::get) {
-        return Ok(point);
-    }
+    TEST_CURSOR_LOCATION_OVERRIDE.with(std::cell::Cell::get).ok_or(CGError::Failure)
+}
+
+#[cfg(not(test))]
+pub fn current_cursor_location() -> Result<CGPoint, CGError> {
     let mut point = CGPoint::new(0.0, 0.0);
     cg_ok(unsafe { SLSGetCurrentCursorLocation(*G_CONNECTION, &mut point) })?;
     Ok(point)
