@@ -1364,6 +1364,11 @@ unsafe extern "C-unwind" fn input_callback(
     if user_info.is_null() {
         return event_ref.as_ptr();
     }
+    // The HID tap also sees other login sessions' input; leave it alone while
+    // this session is in the background.
+    if !crate::sys::session::is_on_console() {
+        return event_ref.as_ptr();
+    }
     let ctx = unsafe { &*(user_info as *const CallbackCtx) };
     let event = unsafe { event_ref.as_ref() };
 

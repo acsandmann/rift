@@ -24,6 +24,7 @@ use super::wm_controller::{self, WmEvent};
 use crate::sys::app::NSRunningApplicationExt;
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::power::{init_power_state, set_low_power_mode_state};
+use crate::sys::session::{init_session_state, set_on_console};
 use crate::sys::skylight::{CGDisplayRegisterReconfigurationCallback, DisplayReconfigFlags};
 
 #[repr(C)]
@@ -161,6 +162,13 @@ impl NotificationCenterInner {
         let name = &*notif.name();
         let span = info_span!("notification_center::handle_session_event", ?name);
         let _guard = span.enter();
+
+        // Only user switching moves the console; a locked screen keeps it.
+        if unsafe { NSWorkspaceSessionDidResignActiveNotification } == name {
+            set_on_console(false);
+        } else if unsafe { NSWorkspaceSessionDidBecomeActiveNotification } == name {
+            set_on_console(true);
+        }
 
         if unsafe { NSWorkspaceSessionDidResignActiveNotification } == name
             || name.to_string() == "com.apple.screenIsLocked"
@@ -440,6 +448,7 @@ impl NotificationCenter {
         };
 
         init_power_state();
+        init_session_state();
 
         NotificationCenter { inner: handler }
     }

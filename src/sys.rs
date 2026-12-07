@@ -27,6 +27,7 @@ pub mod process;
 pub mod run_loop;
 pub mod screen;
 pub mod service;
+pub mod session;
 pub mod skylight;
 pub mod space_switch;
 pub mod timer;
