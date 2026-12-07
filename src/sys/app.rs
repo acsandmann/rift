@@ -7,6 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, define_class, exception, msg_send};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+use objc2_application_services::AXError;
 use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 use serde::{Deserialize, Serialize};
@@ -194,6 +195,8 @@ pub struct WindowInfo {
     pub is_minimized: bool,
     #[serde(default)]
     pub is_resizable: bool,
+    #[serde(default)]
+    pub lacks_fullscreen_button: bool,
     pub title: String,
     #[serde(with = "CGRectDef")]
     pub frame: CGRect,
@@ -295,6 +298,7 @@ impl WindowInfo {
             is_root: attributes.parent.is_none(),
             is_minimized,
             is_resizable,
+            lacks_fullscreen_button: false,
             min_size: server_info.map(|info| info.min_frame),
             max_size: server_info.map(|info| info.max_frame),
             title,
@@ -321,6 +325,21 @@ impl TryFrom<&AXUIElement> for WindowInfo {
     fn try_from(element: &AXUIElement) -> Result<Self, AxError> {
         WindowInfo::from_ax_element(element, None).map(|(info, _)| info)
     }
+}
+
+/// AeroSpace's dialog heuristic: a missing or disabled fullscreen button means the
+/// window is not meant to be big. A fullscreen window never counts, because
+/// fullscreen transitions toggle titlebar buttons.
+pub(crate) fn lacks_fullscreen_button(
+    button_enabled: Result<bool, AxError>,
+    fullscreen: impl FnOnce() -> Result<bool, AxError>,
+) -> bool {
+    let lacks = match button_enabled {
+        Ok(enabled) => !enabled,
+        Err(AxError::NotFound | AxError::Ax(AXError::AttributeUnsupported)) => true,
+        Err(_) => false,
+    };
+    lacks && !matches!(fullscreen(), Ok(true))
 }
 
 pub(crate) fn bundle_info_for_pid(pid: pid_t) -> (Option<String>, Option<PathBuf>) {
@@ -381,6 +400,35 @@ mod native_identity_tests {
             Some(WindowServerId::new(42))
         );
         assert!(responses.next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_button_tests {
+    use super::*;
+
+    fn lacks(button: Result<bool, AxError>, fullscreen: Result<bool, AxError>) -> bool {
+        lacks_fullscreen_button(button, || fullscreen)
+    }
+
+    #[test]
+    fn missing_or_disabled_fullscreen_button_counts() {
+        assert!(lacks(Err(AxError::NotFound), Ok(false)));
+        assert!(lacks(Err(AxError::Ax(AXError::AttributeUnsupported)), Ok(false)));
+        assert!(lacks(Ok(false), Ok(false)));
+    }
+
+    #[test]
+    fn enabled_or_unreadable_fullscreen_button_does_not_count() {
+        assert!(!lacks(Ok(true), Ok(false)));
+        assert!(!lacks(Err(AxError::Ax(AXError::Failure)), Ok(false)));
+        assert!(!lacks(Err(AxError::Ax(AXError::CannotComplete)), Ok(false)));
+    }
+
+    #[test]
+    fn fullscreen_window_never_counts() {
+        assert!(!lacks(Ok(false), Ok(true)));
+        assert!(lacks(Ok(false), Err(AxError::Ax(AXError::AttributeUnsupported))));
     }
 }
 

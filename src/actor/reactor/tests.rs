@@ -7190,6 +7190,7 @@ fn it_retains_windows_without_server_ids_after_login_visibility_failure() {
         is_root: true,
         is_minimized: false,
         is_resizable: true,
+        lacks_fullscreen_button: false,
         min_size: None,
         max_size: None,
         title: "NoServerId".to_string(),
@@ -15203,4 +15204,130 @@ fn master_stack_master_area_survives_its_window_going_away() {
             "{away:?}: the returning window gets its master slot back"
         );
     }
+}
+
+fn without_fullscreen_button(idx: usize) -> WindowInfo {
+    WindowInfo {
+        lacks_fullscreen_button: true,
+        ..make_window(idx)
+    }
+}
+
+fn float_without_fullscreen_button() -> crate::common::config::VirtualWorkspaceSettings {
+    crate::common::config::VirtualWorkspaceSettings {
+        float_windows_without_fullscreen_button: true,
+        ..Default::default()
+    }
+}
+
+fn fullscreen_button_context(
+    settings: crate::common::config::VirtualWorkspaceSettings,
+    windows: Vec<WindowInfo>,
+) -> (Apps, Reactor) {
+    let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
+    reactor.config.virtual_workspaces = settings;
+    reactor.handle_event(space_state_event(
+        vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.))],
+        vec![Some(SpaceId::new(1))],
+    ));
+    make_active_app(&mut apps, &mut reactor, 1, windows, Some(WindowId::new(1, 1)));
+
+    (apps, reactor)
+}
+
+#[test]
+fn window_without_fullscreen_button_floats_where_it_opened() {
+    let window = WindowId::new(1, 1);
+    let frame = CGRect::new(CGPoint::new(20., 40.), CGSize::new(740., 470.));
+    let (apps, reactor) = fullscreen_button_context(float_without_fullscreen_button(), vec![
+        WindowInfo {
+            frame,
+            ..without_fullscreen_button(1)
+        },
+        make_window(2),
+    ]);
+
+    assert!(reactor.layout_manager.layout_engine.is_window_floating(window));
+    assert_eq!(apps.windows[&window].frame, frame);
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(WindowId::new(1, 2)));
+}
+
+#[test]
+fn window_without_fullscreen_button_tiles_when_setting_is_off() {
+    let (_apps, reactor) =
+        fullscreen_button_context(Default::default(), vec![without_fullscreen_button(1)]);
+
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(WindowId::new(1, 1)));
+}
+
+#[test]
+fn nonstandard_ibkr_dialog_without_fullscreen_button_is_tiled() {
+    let wid = WindowId::new(1, 1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let (_apps, mut reactor) =
+        fullscreen_button_context(float_without_fullscreen_button(), vec![WindowInfo {
+            is_standard: false,
+            frame: CGRect::new(CGPoint::ZERO, CGSize::new(1400., 900.)),
+            bundle_id: Some("com.install4j.runtime.123".into()),
+            path: Some("file:///Applications/IBKR%20Desktop.app".into()),
+            ax_role: Some("AXWindow".into()),
+            ax_subrole: Some("AXDialog".into()),
+            ..without_fullscreen_button(1)
+        }]);
+
+    assert!(has_window_in_layout(&mut reactor, SpaceId::new(1), screen, wid));
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(wid));
+}
+
+#[test]
+fn user_tiled_window_stays_tiled_after_rediscovery_and_rule_reapplication() {
+    let settings = crate::common::config::VirtualWorkspaceSettings {
+        reapply_app_rules_on_title_change: true,
+        ..float_without_fullscreen_button()
+    };
+    let (_apps, mut reactor) =
+        fullscreen_button_context(settings, vec![without_fullscreen_button(1)]);
+    let window = WindowId::new(1, 1);
+    assert!(reactor.layout_manager.layout_engine.is_window_floating(window));
+
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(window));
+
+    reactor.discover_test_windows(1, vec![(window, without_fullscreen_button(1))], vec![window]);
+    reactor.handle_event(Event::WindowTitleChanged(window, "Renamed".into()));
+
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(window));
+}
+
+#[test]
+fn manage_rule_tiles_window_without_fullscreen_button() {
+    let settings = crate::common::config::VirtualWorkspaceSettings {
+        app_rules: vec![crate::common::config::AppWorkspaceRule {
+            app_id: Some("com.testapp1".into()),
+            ax_subrole: Some("AXStandardWindow".into()),
+            manage: Some(true),
+            ..Default::default()
+        }],
+        ..float_without_fullscreen_button()
+    };
+    let (_apps, reactor) = fullscreen_button_context(settings, vec![WindowInfo {
+        ax_subrole: Some("AXStandardWindow".into()),
+        ..without_fullscreen_button(1)
+    }]);
+
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(WindowId::new(1, 1)));
+}
+
+#[test]
+fn missing_fullscreen_button_survives_refresh_before_first_placement() {
+    let window = WindowId::new(1, 1);
+    let (_apps, mut reactor) =
+        fullscreen_button_context(float_without_fullscreen_button(), vec![WindowInfo {
+            is_minimized: true,
+            ..without_fullscreen_button(1)
+        }]);
+
+    reactor.discover_test_windows(1, vec![(window, make_window(1))], vec![window]);
+
+    assert!(reactor.layout_manager.layout_engine.is_window_floating(window));
 }

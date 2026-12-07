@@ -1052,11 +1052,18 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
         add,
         Popup::actions(&ui, "Filter rules by workspace", menu),
     ));
+    let floating = f.schema_section(
+        "Floating",
+        "rules",
+        |s| &s.virtual_workspaces,
+        |s| &mut s.virtual_workspaces,
+    );
     let mut page = f.finish(
         SettingsPage::new(&ui, "")
             .subtitle(
                 "Choose which windows Rift manages and where they open. Drag rules to change their order.",
             )
+            .section(floating)
             .section(search)
             .section(table)
             .bottom_bar(HStack::new(&ui).push(remove).spacer(&ui).push(edit))

@@ -25,7 +25,9 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::model::hidden_window_placement::ScrollingDisplayBounds;
 use crate::model::tx_store::{TransactionId, WindowTxStore};
 pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
-use crate::sys::app::{AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity};
+use crate::sys::app::{
+    AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity, lacks_fullscreen_button,
+};
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
@@ -2119,6 +2121,13 @@ impl State {
         if self.windows.contains_key(&wid) {
             trace!(?wid, "Window already registered; skipping duplicate");
             return None;
+        }
+
+        if info.is_standard {
+            info.lacks_fullscreen_button =
+                lacks_fullscreen_button(elem.button_enabled("AXFullScreenButton"), || {
+                    elem.fullscreen()
+                });
         }
 
         // Some applications expose real WindowServer-backed windows through a

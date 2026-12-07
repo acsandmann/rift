@@ -618,6 +618,8 @@ fn update_ax_snapshot(
         || window.info.min_size != info.min_size
         || window.info.max_size != info.max_size;
     info.frame = window.info.frame;
+    // Only registration reads the fullscreen button.
+    info.lacks_fullscreen_button = window.info.lacks_fullscreen_button;
     window.info = info;
     geometry_changed
 }
