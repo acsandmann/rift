@@ -44,6 +44,9 @@ pub struct AppRuleEffects {
     pub workspace_id: VirtualWorkspaceId,
     pub(crate) names_workspace: bool,
     pub floating: Option<bool>,
+    /// Initial float for a window without a fullscreen button. Unlike `floating`,
+    /// it is never re-applied, so it cannot override a later user toggle.
+    pub auto_floating: bool,
     pub position: Option<AppRulePosition>,
     pub size: Option<AppRuleSize>,
     pub focus: bool,
@@ -54,7 +57,7 @@ impl AppRuleEffects {
     pub(crate) fn should_float(self, was_floating: bool) -> bool {
         match self.floating {
             Some(floating) => floating,
-            None => !self.was_rule_floating && was_floating,
+            None => self.auto_floating || (!self.was_rule_floating && was_floating),
         }
     }
 
@@ -822,6 +825,7 @@ mod tests {
             workspace_id: VirtualWorkspaceId::default(),
             names_workspace: false,
             floating,
+            auto_floating: false,
             position: None,
             size: None,
             focus: false,
@@ -831,6 +835,13 @@ mod tests {
         assert!(!eff(Some(false), false).should_float(true));
         assert!(eff(None, false).should_float(true));
         assert!(!eff(None, true).should_float(true));
+        // A missing fullscreen button floats a window unless a rule says otherwise.
+        let auto = |floating| AppRuleEffects {
+            auto_floating: true,
+            ..eff(floating, false)
+        };
+        assert!(auto(None).should_float(false));
+        assert!(!auto(Some(false)).should_float(false));
 
         let placement = AppRulePlacement {
             window: WindowId::new(1, 1),

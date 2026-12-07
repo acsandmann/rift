@@ -54,6 +54,7 @@ pub struct WindowRecord {
     pending_transfer: Option<PendingWindowTransfer>,
     rule_floating: bool,
     rule_suppresses_ffm: bool,
+    placed: bool,
     floating_display_geometry: Option<FloatingDisplayGeometry>,
     claim: Option<WindowClaim>,
 }
@@ -1430,12 +1431,13 @@ impl WindowStore {
             return;
         }
 
-        let (workspace, rule_floating, rule_suppresses_ffm, visibility, pending, geom) =
+        let (workspace, rule_floating, rule_suppresses_ffm, placed, visibility, pending, geom) =
             match self.windows.get(&from) {
                 Some(record) => (
                     record.workspace,
                     record.rule_floating,
                     record.rule_suppresses_ffm,
+                    record.placed,
                     record.visibility,
                     record.pending_transfer,
                     record.floating_display_geometry,
@@ -1462,6 +1464,7 @@ impl WindowStore {
         target.ax_invalidated |= ax_invalidated;
         target.rule_floating |= rule_floating;
         target.rule_suppresses_ffm |= rule_suppresses_ffm;
+        target.placed |= placed;
         target.visibility = visibility;
         target.pending_transfer = pending;
         target.floating_display_geometry = geom;
@@ -1472,6 +1475,7 @@ impl WindowStore {
             source.ax_invalidated = false;
             source.rule_floating = false;
             source.rule_suppresses_ffm = false;
+            source.placed = false;
             source.pending_transfer = None;
             source.floating_display_geometry = None;
         }
@@ -1518,6 +1522,17 @@ impl WindowStore {
         }
 
         self.prune_window_record(from);
+    }
+
+    /// Initial-placement defaults apply only until a window first enters a layout.
+    pub fn mark_placed(&mut self, window_id: WindowId) {
+        if let Some(record) = self.windows.get_mut(&window_id) {
+            record.placed = true;
+        }
+    }
+
+    pub fn is_placed(&self, window_id: WindowId) -> bool {
+        self.windows.get(&window_id).is_some_and(|record| record.placed)
     }
 
     pub fn replace_rule_floating(&mut self, window_id: WindowId, value: bool) -> bool {
@@ -2003,6 +2018,7 @@ mod tests {
             is_root: true,
             is_minimized: false,
             is_resizable: true,
+            lacks_fullscreen_button: false,
             min_size: None,
             max_size: None,
             title: format!("{wid:?}"),
@@ -2195,6 +2211,19 @@ mod tests {
     }
 
     #[test]
+    fn transfer_persistent_metadata_moves_placement() {
+        let mut window_store = WindowStore::default();
+        let (from, to) = (WindowId::new(1, 1), WindowId::new(1, 2));
+        window_store.insert_window(from, admitted(from, WindowServerId::new(80)));
+        window_store.mark_placed(from);
+
+        window_store.transfer_persistent_window_metadata(from, to);
+
+        assert!(window_store.is_placed(to));
+        assert!(!window_store.is_placed(from));
+    }
+
+    #[test]
     fn transfer_persistent_metadata_rekeys_native_fullscreen_record() {
         let mut window_store = WindowStore::default();
         let space = SpaceId::new(10);
@@ -2297,6 +2326,7 @@ mod tests {
                 is_root: true,
                 is_minimized: false,
                 is_resizable: true,
+                lacks_fullscreen_button: false,
                 min_size: None,
                 max_size: None,
                 title: "Window".to_string(),
