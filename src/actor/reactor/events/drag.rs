@@ -37,9 +37,7 @@ impl Reactor {
         self.drag_manager.release_preview();
         let Some(cancelled) = cancelled else { return };
         let source = cancelled.source;
-        if cancelled.kind.is_modifier()
-            && !source.tiled
-            && source.last_frame != source.origin_frame
+        if cancelled.kind.is_modifier() && !source.tiled && source.last_frame != source.origin_frame
         {
             self.write_window_frame(source.window, source.origin_frame, false, None);
         } else {
@@ -109,7 +107,9 @@ impl Reactor {
                 }
             }
             if floating {
-                self.layout_manager.layout_engine.store_floating_position(workspace, window, frame);
+                self.layout_manager
+                    .layout_engine
+                    .store_floating_position(workspace, window, frame);
             }
             return;
         }

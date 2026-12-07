@@ -2434,7 +2434,12 @@ fn native_frame_changes_only_resize_layout_during_user_drag() {
     }
 }
 
-fn begin_test_modifier_resize(reactor: &mut Reactor, window: WindowId, anchor: CGPoint, min: CGSize) {
+fn begin_test_modifier_resize(
+    reactor: &mut Reactor,
+    window: WindowId,
+    anchor: CGPoint,
+    min: CGSize,
+) {
     use crate::actor::drag::{DragSource, MouseButton};
 
     let frame = reactor.windows.window(window).unwrap().frame_monotonic;

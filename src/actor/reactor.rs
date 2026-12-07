@@ -1971,7 +1971,9 @@ impl Reactor {
                 let Some(window) = self.windows.tracked_window_id(server_id) else {
                     return Ok(());
                 };
-                let Some(state) = self.windows.window(window) else { return Ok(()) };
+                let Some(state) = self.windows.window(window) else {
+                    return Ok(());
+                };
                 if !self.can_start_drag(window)
                     || (action == MouseAction::Resize && !state.info.is_resizable)
                 {
@@ -1982,8 +1984,8 @@ impl Reactor {
                 let max = state.info.max_size.unwrap_or_default();
                 let assigned_space = self.assigned_space_for_window_id(window);
                 self.take_drag_authority(window, frame);
-                let space = assigned_space
-                    .or_else(|| self.best_space_for_window(&frame, Some(server_id)));
+                let space =
+                    assigned_space.or_else(|| self.best_space_for_window(&frame, Some(server_id)));
                 let source = crate::actor::drag::DragSource {
                     window,
                     origin_frame: frame,
@@ -2711,8 +2713,8 @@ impl Reactor {
             return false;
         }
         let window_server_id = self.windows.window(window).and_then(|window| window.info.sys_id);
-        let interactive_resize = interactive
-            && self.drag_manager.actor.kind() == Some(DragKind::ModifierResize);
+        let interactive_resize =
+            interactive && self.drag_manager.actor.kind() == Some(DragKind::ModifierResize);
         let transaction = if let Some(window_server_id) = window_server_id {
             if interactive_resize {
                 self.window_tx_store.begin_interactive_resize(window_server_id, frame)
