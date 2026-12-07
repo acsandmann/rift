@@ -242,8 +242,7 @@ fn claim_cancels_drag_animation_and_pending_geometry() {
         },
         crate::actor::drag::MouseButton::Left,
         frame.mid(),
-        crate::common::config::MouseAction::Move,
-        crate::actor::drag::DragScene::default(),
+        crate::actor::drag::ModifierDrag::Move(Default::default()),
     );
     let txid = reactor.window_tx_store.begin(wsid, None);
     reactor.window_tx_store.insert(wsid, txid, frame);

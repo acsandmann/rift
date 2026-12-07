@@ -53,12 +53,13 @@ use super::input;
 use crate::actor::app::{
     AppInfo, AppThreadHandle, Quiet, Request, WindowId, WindowInfo, WindowInventoryToken, pid_t,
 };
+use crate::actor::drag::{DragKind, ModifierDrag};
 use crate::actor::reactor::events::window_discovery;
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::WmEvent;
 use crate::actor::{self, menu_bar, stack_line};
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::{Config, LayoutMode};
+use crate::common::config::{Config, LayoutMode, MouseAction};
 pub(crate) use crate::layout_engine::WorkspaceDropRequest as OverviewDrop;
 use crate::layout_engine::{self as layout, Direction, LayoutEngine, LayoutEvent};
 use crate::model::WindowStore;
@@ -1832,8 +1833,7 @@ impl Reactor {
                 );
                 // Modifier drags get their real release from the input tap.
                 let infer_release = self.is_dragging_window(wid)
-                    && self.drag_manager.actor.kind()
-                        != Some(crate::actor::drag::DragKind::ModifierMove)
+                    && self.drag_manager.actor.kind().is_some_and(|kind| !kind.is_modifier())
                     && effective_mouse_state.or_else(crate::sys::event::get_mouse_state)
                         == Some(MouseState::Up);
                 if !needs_layout {
@@ -1929,7 +1929,8 @@ impl Reactor {
                 // macOS puts a dragged window on the pointer's display while most of its frame
                 // can still be on the old one. Entering a display swaps in its scene.
                 let mut intent_changed = false;
-                if let Some(source) = self.drag_manager.actor.source()
+                let source = self.drag_manager.actor.source();
+                if let Some(source) = source
                     && let Some(kind) = self.drag_manager.actor.kind()
                     && kind.is_move()
                 {
@@ -1951,7 +1952,9 @@ impl Reactor {
                 let Some((window, new_frame)) = self.drag_manager.actor.interactive_update() else {
                     return Ok(());
                 };
-                self.write_window_frame(window, new_frame, true, None);
+                if source.is_some_and(|source| source.last_frame != new_frame) {
+                    self.write_window_frame(window, new_frame, true, None);
+                }
                 return Ok(());
             }
             Event::DragCancel => {
@@ -1959,26 +1962,28 @@ impl Reactor {
                 return Ok(());
             }
             Event::ModifierMouseDown { button, point, action } => {
-                if action == crate::common::config::MouseAction::None
-                    || !self.drag_manager.actor.drop_enabled()
+                if action == MouseAction::None || !self.drag_manager.actor.drop_enabled() {
+                    return Ok(());
+                }
+                let Some(server_id) = window_server::get_window_at_point(point) else {
+                    return Ok(());
+                };
+                let Some(window) = self.windows.tracked_window_id(server_id) else {
+                    return Ok(());
+                };
+                let Some(state) = self.windows.window(window) else { return Ok(()) };
+                if !self.can_start_drag(window)
+                    || (action == MouseAction::Resize && !state.info.is_resizable)
                 {
                     return Ok(());
                 }
-                let source = self.window_id_under_cursor().and_then(|window| {
-                    let state = self.windows.window(window)?;
-                    self.can_start_drag(window).then_some((
-                        window,
-                        state.frame_monotonic,
-                        state.info.sys_id,
-                    ))
-                });
-                let Some((window, frame, server_id)) = source else {
-                    return Ok(());
-                };
+                let frame = state.frame_monotonic;
+                let min = state.info.min_size.unwrap_or_default();
+                let max = state.info.max_size.unwrap_or_default();
                 let assigned_space = self.assigned_space_for_window_id(window);
                 self.take_drag_authority(window, frame);
-                let space =
-                    assigned_space.or_else(|| self.best_space_for_window(&frame, server_id));
+                let space = assigned_space
+                    .or_else(|| self.best_space_for_window(&frame, Some(server_id)));
                 let source = crate::actor::drag::DragSource {
                     window,
                     origin_frame: frame,
@@ -1987,10 +1992,14 @@ impl Reactor {
                     current_space: space,
                     tiled: !self.layout_manager.layout_engine.is_window_floating(window),
                 };
-                let scene = self
-                    .move_drag_scene(&source, crate::actor::drag::DragKind::ModifierMove)
-                    .unwrap_or_default();
-                self.drag_manager.actor.begin_modifier(source, button, point, action, scene);
+                let action = match action {
+                    MouseAction::Move => ModifierDrag::Move(
+                        self.move_drag_scene(&source, DragKind::ModifierMove).unwrap_or_default(),
+                    ),
+                    MouseAction::Resize => ModifierDrag::Resize { min, max },
+                    MouseAction::None => return Ok(()),
+                };
+                self.drag_manager.actor.begin_modifier(source, button, point, action);
                 self.drag_manager.sync_preview();
                 return Ok(());
             }
@@ -2630,7 +2639,11 @@ impl Reactor {
         {
             return;
         }
+        let modifier_resize = self.drag_manager.actor.kind() == Some(DragKind::ModifierResize);
         self.finish_drag(changes, button);
+        if modifier_resize {
+            return;
+        }
         if let Some(window) = self.window_id_under_cursor()
             && let Some(space) = self
                 .assigned_space_for_window_id(window)
@@ -2698,8 +2711,14 @@ impl Reactor {
             return false;
         }
         let window_server_id = self.windows.window(window).and_then(|window| window.info.sys_id);
+        let interactive_resize = interactive
+            && self.drag_manager.actor.kind() == Some(DragKind::ModifierResize);
         let transaction = if let Some(window_server_id) = window_server_id {
-            self.window_tx_store.begin(window_server_id, Some(frame))
+            if interactive_resize {
+                self.window_tx_store.begin_interactive_resize(window_server_id, frame)
+            } else {
+                self.window_tx_store.begin(window_server_id, Some(frame))
+            }
         } else {
             TransactionId::default()
         };
@@ -2707,7 +2726,7 @@ impl Reactor {
             app.handle.send_interactive_frame(
                 window,
                 frame,
-                false,
+                interactive_resize,
                 transaction,
                 crate::actor::app::FrameSource::Drag,
             );

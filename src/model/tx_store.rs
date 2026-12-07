@@ -22,6 +22,7 @@ enum FrameWrite {
     #[default]
     Idle,
     Pending(CGRect),
+    InteractiveResize(CGRect),
     Failed,
     Settled {
         target: CGRect,
@@ -38,7 +39,7 @@ pub struct TxRecord {
 impl TxRecord {
     pub fn target(self) -> Option<CGRect> {
         match self.write {
-            FrameWrite::Pending(frame) => Some(frame),
+            FrameWrite::Pending(frame) | FrameWrite::InteractiveResize(frame) => Some(frame),
             _ => None,
         }
     }
@@ -47,7 +48,7 @@ impl TxRecord {
         match self.write {
             FrameWrite::Idle => current.same_as(desired),
             FrameWrite::Pending(target) => target.same_as(desired),
-            FrameWrite::Failed => false,
+            FrameWrite::InteractiveResize(_) | FrameWrite::Failed => false,
             FrameWrite::Settled { target, observed } => {
                 target.same_as(desired) && observed.same_as(current)
             }
@@ -55,6 +56,10 @@ impl TxRecord {
     }
 
     pub fn needs_full_retry(self) -> bool { matches!(self.write, FrameWrite::Failed) }
+
+    pub fn is_interactive_resize(self) -> bool {
+        matches!(self.write, FrameWrite::InteractiveResize(_))
+    }
 
     pub fn refused(self, desired: CGRect, current: CGRect) -> bool {
         matches!(self.write, FrameWrite::Settled { target, observed }
@@ -86,12 +91,18 @@ impl WindowTxStore {
     }
 
     pub fn begin(&self, id: WindowServerId, target: Option<CGRect>) -> TransactionId {
+        self.begin_write(id, target.map_or(FrameWrite::Idle, FrameWrite::Pending))
+    }
+
+    /// Drag samples have no AX readback and cannot satisfy a layout write.
+    pub fn begin_interactive_resize(&self, id: WindowServerId, target: CGRect) -> TransactionId {
+        self.begin_write(id, FrameWrite::InteractiveResize(target))
+    }
+
+    fn begin_write(&self, id: WindowServerId, write: FrameWrite) -> TransactionId {
         let mut record = self.0.records.entry(id).or_default();
         let txid = self.next_id();
-        *record = TxRecord {
-            txid,
-            write: target.map_or(FrameWrite::Idle, FrameWrite::Pending),
-        };
+        *record = TxRecord { txid, write };
         txid
     }
 

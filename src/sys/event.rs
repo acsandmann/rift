@@ -47,19 +47,23 @@ thread_local! {
     pub(crate) static TEST_MOUSE_STATE: std::cell::Cell<Option<MouseState>> = const { std::cell::Cell::new(None) };
 }
 
-pub fn get_mouse_state() -> Option<MouseState> {
+pub fn get_mouse_state() -> Option<MouseState> { Some(mouse_button_state(CGMouseButton::Left)) }
+
+pub(crate) fn is_right_mouse_down() -> bool {
+    mouse_button_state(CGMouseButton::Right) == MouseState::Down
+}
+
+fn mouse_button_state(button: CGMouseButton) -> MouseState {
     #[cfg(test)]
     if let Some(state) = TEST_MOUSE_STATE.with(|state| state.get()) {
-        return Some(state);
+        return state;
     }
 
-    let down =
-        CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left);
-    Some(if down {
+    if CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, button) {
         MouseState::Down
     } else {
         MouseState::Up
-    })
+    }
 }
 
 pub fn warp_mouse(point: CGPoint) -> Result<(), CGError> {

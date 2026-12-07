@@ -411,6 +411,7 @@ fn test_modifier_combinations_in_config() {
 fn mouse_settings_defaults_and_variants_parse() {
     let defaults: DragDropSettings = toml::from_str("").unwrap();
     assert_eq!(defaults, DragDropSettings::default());
+    assert_eq!(defaults.action2, MouseAction::Resize);
 
     let settings: DragDropSettings = toml::from_str(
         r#"
@@ -428,6 +429,11 @@ fn mouse_settings_defaults_and_variants_parse() {
     assert_eq!(settings.action1, MouseAction::None);
     assert_eq!(settings.action2, MouseAction::Move);
     assert_eq!(settings.drop_action, MouseDropAction::Stack);
+
+    let settings: DragDropSettings =
+        toml::from_str("action1 = \"resize\"\naction2 = \"none\"").unwrap();
+    assert_eq!(settings.action1, MouseAction::Resize);
+    assert_eq!(settings.action2, MouseAction::None);
 
     for (alias, expected) in [
         ("command", MouseModifier::Keys(Modifiers::META)),

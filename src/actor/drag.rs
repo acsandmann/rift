@@ -6,10 +6,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use crate::actor::app::WindowId;
-use crate::common::config::{DragDropSettings, MouseAction, MouseDropAction};
+use crate::common::config::{DragDropSettings, MouseDropAction};
 use crate::layout_engine::{Direction, WindowDropAction};
 pub use crate::model::drag::{
     DragCancel, DragCommit, DragKind, DragScene, DragSceneTarget, DragSource, DropIntent,
@@ -28,6 +28,11 @@ pub enum MouseButton {
 #[derive(Debug, Clone, Copy)]
 pub struct DragMotion {
     pub point: CGPoint,
+}
+
+pub enum ModifierDrag {
+    Move(DragScene),
+    Resize { min: CGSize, max: CGSize },
 }
 
 /// Latest-value transport with at most one outstanding actor wake.
@@ -70,6 +75,7 @@ pub struct Session {
     target: TargetState,
     unavailable: Vec<(WindowId, DropZone, WindowDropAction)>,
     pub kind: DragKind,
+    resize_limits: Option<(CGSize, CGSize)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -114,6 +120,7 @@ impl Session {
             target: TargetState::None,
             unavailable: Vec::new(),
             kind,
+            resize_limits: None,
         }
     }
 
@@ -144,6 +151,9 @@ impl DragActor {
 
     pub fn preview_target(&self) -> Option<DropTarget> {
         let session = self.session()?;
+        if !session.kind.is_move() {
+            return None;
+        }
         if let Some(target) = session.target.validated() {
             return (session.source.tiled || target.intent.action == WindowDropAction::Stack)
                 .then_some(target);
@@ -269,9 +279,7 @@ impl DragActor {
         let Some(session) = &mut self.session else {
             return false;
         };
-        if session.source.window != window
-            || !matches!(session.kind, DragKind::NativeMove | DragKind::NativeResize)
-        {
+        if session.source.window != window || session.kind.is_modifier() {
             return false;
         }
         session.source.last_frame = frame;
@@ -284,23 +292,45 @@ impl DragActor {
         source: DragSource,
         button: MouseButton,
         point: CGPoint,
-        action: MouseAction,
-        scene: DragScene,
+        action: ModifierDrag,
     ) {
         if self.is_active() {
             return;
         }
-        let kind = match action {
-            MouseAction::Move => DragKind::ModifierMove,
-            MouseAction::None => return,
+        let session = match action {
+            ModifierDrag::Move(scene) => {
+                Session::new(source, button, point, scene, DragKind::ModifierMove)
+            }
+            ModifierDrag::Resize { min, max } => {
+                let mut session = Session::new(
+                    source,
+                    button,
+                    point,
+                    DragScene::default(),
+                    DragKind::ModifierResize,
+                );
+                session.resize_limits = Some((min, max));
+                session
+            }
         };
-        self.session = Some(Session::new(source, button, point, scene, kind));
+        self.session = Some(session);
     }
 
     pub fn motion(&mut self, motion: DragMotion) -> bool {
         let Some(session) = &mut self.session else {
             return false;
         };
+        if let Some((min, max)) = session.resize_limits {
+            session.pointer = motion.point;
+            session.source.last_frame = resize_frame(
+                session.source.origin_frame,
+                session.anchor_point,
+                motion.point,
+                min,
+                max,
+            );
+            return false;
+        }
         let home_preview_changed = contains(session.source.origin_frame, session.pointer, 0.0)
             != contains(session.source.origin_frame, motion.point, 0.0);
         session.pointer = motion.point;
@@ -315,10 +345,7 @@ impl DragActor {
                 session.source.origin_frame.size,
             );
         }
-        let next = if !self.settings.enabled
-            || session.kind == DragKind::NativeResize
-            || !session.source.tiled
-        {
+        let next = if !self.settings.enabled || !session.kind.is_move() || !session.source.tiled {
             None
         } else {
             hit_test_available(
@@ -339,11 +366,11 @@ impl DragActor {
         changed || home_preview_changed
     }
 
-    pub fn interactive_update(&mut self) -> Option<(WindowId, CGRect)> {
-        let Some(session) = &mut self.session else {
-            return None;
-        };
-        (session.kind == DragKind::ModifierMove)
+    pub fn interactive_update(&self) -> Option<(WindowId, CGRect)> {
+        let session = self.session()?;
+        session
+            .kind
+            .is_modifier()
             .then_some((session.source.window, session.source.last_frame))
     }
 
@@ -383,6 +410,52 @@ impl DragActor {
             session.target = TargetState::None;
         }
     }
+}
+
+fn resize_frame(
+    frame: CGRect,
+    anchor: CGPoint,
+    point: CGPoint,
+    min: CGSize,
+    max: CGSize,
+) -> CGRect {
+    let axis = |origin: f64, size: f64, anchor: f64, point: f64, min: f64, max: f64| {
+        let delta = point - anchor;
+        if delta == 0.0 {
+            return (origin, size);
+        }
+        let leading = anchor < origin + size / 2.0;
+        // The starting size stays reachable even if it falls outside the app's limits.
+        let min = min.min(size).max(1.0);
+        let max = if max > 0.0 {
+            max.max(size).max(min)
+        } else {
+            f64::INFINITY
+        };
+        if leading {
+            let resized = (size - delta).clamp(min, max);
+            (origin + size - resized, resized)
+        } else {
+            (origin, (size + delta).clamp(min, max))
+        }
+    };
+    let (x, width) = axis(
+        frame.origin.x,
+        frame.size.width,
+        anchor.x,
+        point.x,
+        min.width,
+        max.width,
+    );
+    let (y, height) = axis(
+        frame.origin.y,
+        frame.size.height,
+        anchor.y,
+        point.y,
+        min.height,
+        max.height,
+    );
+    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
 }
 
 impl PartialEq for DropTarget {
@@ -636,8 +709,6 @@ pub fn preview_frame(target: DropTarget) -> CGRect {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::CGSize;
-
     use super::*;
 
     fn frame(x: f64, y: f64, width: f64, height: f64) -> CGRect {
@@ -688,14 +759,13 @@ mod tests {
         actor.begin_native(source, scene);
         actor
     }
-    fn modifier(action: MouseAction, tiled: bool) -> DragActor {
+    fn modifier_move(tiled: bool) -> DragActor {
         let mut actor = DragActor::new(DragDropSettings::default());
         actor.begin_modifier(
             source(tiled),
             MouseButton::Left,
             point(100.0, 50.0),
-            action,
-            scene(rect()),
+            ModifierDrag::Move(scene(rect())),
         );
         actor
     }
@@ -831,8 +901,7 @@ mod tests {
             source(false),
             MouseButton::Left,
             point(100.0, 50.0),
-            MouseAction::Move,
-            DragScene::default(),
+            ModifierDrag::Move(DragScene::default()),
         );
         assert!(modifier_drag.preview_target().is_none());
         motion(&mut modifier_drag, 110.0, 50.0);
@@ -974,7 +1043,7 @@ mod tests {
     #[test]
     fn entering_another_space_targets_that_spaces_scene() {
         let destination = SpaceId::new(2);
-        let mut actor = modifier(MouseAction::Move, true);
+        let mut actor = modifier_move(true);
         motion(&mut actor, 100.0, 50.0);
         let intent = actor.intent().unwrap();
         actor.set_preview(intent, Some(rect()));
@@ -1023,8 +1092,7 @@ mod tests {
             moved,
             MouseButton::Left,
             point(10.0, 10.0),
-            MouseAction::Move,
-            DragScene::default(),
+            ModifierDrag::Move(DragScene::default()),
         );
         assert_eq!(actor.cancel().unwrap().kind, DragKind::ModifierMove);
     }
@@ -1036,8 +1104,7 @@ mod tests {
             source(true),
             MouseButton::Left,
             point(10.0, 10.0),
-            MouseAction::Move,
-            DragScene::default(),
+            ModifierDrag::Move(DragScene::default()),
         );
 
         assert!(actor.finish(MouseButton::Right).is_none());

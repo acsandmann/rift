@@ -74,6 +74,27 @@ pub fn frame_change_needs_layout(
 }
 
 impl Reactor {
+    pub(in crate::actor::reactor) fn reconcile_drag_resize(
+        &mut self,
+        changes: &mut Changes,
+        wid: WindowId,
+        old_frame: CGRect,
+        new_frame: CGRect,
+    ) {
+        let screens = self
+            .space_state
+            .screens
+            .iter()
+            .filter_map(|screen| Some((screen.space?, screen.frame, screen.display_uuid_owned())))
+            .collect::<Vec<_>>();
+        self.reconcile_layout_event(changes, LayoutEvent::WindowResized {
+            wid,
+            old_frame,
+            new_frame,
+            screens: screens.into(),
+        });
+    }
+
     pub(in crate::actor::reactor) fn handle_window_frame_changed(
         &mut self,
         changes: &mut Changes,
@@ -116,10 +137,8 @@ impl Reactor {
             return;
         }
         // An adjusted acknowledgement of our own frame write is not a new native drag.
-        if matches!(
-            self.drag_manager.actor.kind(),
-            Some(crate::actor::drag::DragKind::ModifierMove)
-        ) && self.drag_manager.actor.source().is_some_and(|source| source.window == wid)
+        if self.drag_manager.actor.kind().is_some_and(DragKind::is_modifier)
+            && self.is_dragging_window(wid)
         {
             return;
         }
@@ -143,20 +162,7 @@ impl Reactor {
         if self.drag_manager.actor.update_native(wid, new_frame) {
             self.drag_manager.sync_preview();
             if !old_frame.size.same_as(new_frame.size) && active_resize_space.is_some() {
-                let screens = self
-                    .space_state
-                    .screens
-                    .iter()
-                    .filter_map(|screen| {
-                        Some((screen.space?, screen.frame, screen.display_uuid_owned()))
-                    })
-                    .collect::<Vec<_>>();
-                self.reconcile_layout_event(changes, LayoutEvent::WindowResized {
-                    wid,
-                    old_frame,
-                    new_frame,
-                    screens: screens.into(),
-                });
+                self.reconcile_drag_resize(changes, wid, old_frame, new_frame);
             }
         } else {
             for space in [assigned_space.or(old_space), new_space].into_iter().flatten() {

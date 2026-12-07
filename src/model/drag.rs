@@ -10,10 +10,13 @@ pub enum DragKind {
     NativeMove,
     NativeResize,
     ModifierMove,
+    ModifierResize,
 }
 
 impl DragKind {
     pub fn is_move(self) -> bool { matches!(self, Self::NativeMove | Self::ModifierMove) }
+
+    pub fn is_modifier(self) -> bool { matches!(self, Self::ModifierMove | Self::ModifierResize) }
 
     /// A native drag that keeps the window's size moves it; one that changes it resizes it.
     pub fn native(origin_frame: CGRect, frame: CGRect) -> Self {

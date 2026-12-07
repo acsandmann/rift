@@ -950,6 +950,7 @@ impl Input {
                 };
                 if state.event_processing_enabled
                     && state.mouse_features_enabled
+                    && state.captured_button.is_none()
                     && action != MouseAction::None
                     && mouse_modifier_held(
                         state.mouse_settings.modifier,

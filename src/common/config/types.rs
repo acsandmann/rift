@@ -879,6 +879,9 @@ pub enum MouseAction {
     #[default]
     #[setting(label = "Move window")]
     Move,
+    /// Resize a window using the edges nearest the start of the drag.
+    #[setting(label = "Resize window")]
+    Resize,
 }
 
 /// Action used when a tiled window is released in another tile's center zone.
@@ -916,7 +919,7 @@ pub struct DragDropSettings {
     #[setting(label = "Primary button", choices, order = 2)]
     pub action1: MouseAction,
     /// Right-button action while the configured modifier is held.
-    #[serde(default = "default_mouse_action_none")]
+    #[serde(default = "default_mouse_action_resize")]
     #[setting(label = "Secondary button", choices, order = 3)]
     pub action2: MouseAction,
     /// Center-zone action for tiled move drops.
@@ -942,7 +945,7 @@ impl Default for DragDropSettings {
             haptics_enabled: true,
             modifier: MouseModifier::Fn,
             action1: MouseAction::Move,
-            action2: MouseAction::None,
+            action2: default_mouse_action_resize(),
             drop_action: MouseDropAction::Swap,
             drop_zone_fraction: default_drop_zone_fraction(),
             preview: true,
@@ -1299,7 +1302,7 @@ fn default_mission_control_fade_duration_ms() -> f64 { 180.0 }
 
 fn default_drop_zone_fraction() -> f64 { 0.25 }
 
-fn default_mouse_action_none() -> MouseAction { MouseAction::None }
+fn default_mouse_action_resize() -> MouseAction { MouseAction::Resize }
 
 fn default_master_stack_ratio() -> f64 { 0.6 }
 

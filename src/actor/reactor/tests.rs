@@ -2434,6 +2434,155 @@ fn native_frame_changes_only_resize_layout_during_user_drag() {
     }
 }
 
+fn begin_test_modifier_resize(reactor: &mut Reactor, window: WindowId, anchor: CGPoint, min: CGSize) {
+    use crate::actor::drag::{DragSource, MouseButton};
+
+    let frame = reactor.windows.window(window).unwrap().frame_monotonic;
+    let space = reactor.assigned_space_for_window_id(window);
+    reactor.take_drag_authority(window, frame);
+    reactor.drag_manager.actor.begin_modifier(
+        DragSource {
+            window,
+            origin_frame: frame,
+            last_frame: frame,
+            origin_space: space,
+            current_space: space,
+            tiled: !reactor.layout_manager.layout_engine.is_window_floating(window),
+        },
+        MouseButton::Right,
+        anchor,
+        ModifierDrag::Resize { min, max: CGSize::ZERO },
+    );
+}
+
+#[test]
+fn modifier_resize_moves_the_grabbed_edges_and_commits_the_split_on_release() {
+    use crate::actor::drag::{DragMotion, MouseButton};
+
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let windows = [WindowId::new(1, 1), WindowId::new(1, 2)];
+    let [left, right] =
+        if apps.windows[&windows[0]].frame.origin.x < apps.windows[&windows[1]].frame.origin.x {
+            windows
+        } else {
+            [windows[1], windows[0]]
+        };
+    let original_left = apps.windows[&left].frame;
+    let original_right = apps.windows[&right].frame;
+    let anchor = CGPoint::new(original_right.origin.x + 30., original_right.origin.y + 30.);
+    begin_test_modifier_resize(
+        &mut reactor,
+        right,
+        anchor,
+        CGSize::new(original_right.size.width - 60., 0.),
+    );
+    reactor.handle_event(Event::DragMotion(DragMotion {
+        point: CGPoint::new(anchor.x + 90., anchor.y + 40.),
+    }));
+    apps.simulate_events();
+    assert_eq!(apps.windows[&left].frame, original_left);
+    let live = apps.windows[&right].frame;
+    assert_eq!(
+        live,
+        CGRect::new(
+            CGPoint::new(original_right.origin.x + 60., original_right.origin.y + 40.),
+            CGSize::new(original_right.size.width - 60., original_right.size.height - 40.),
+        )
+    );
+
+    let (sender, receiver) = animation::AnimationSender::channel();
+    reactor.animation_tx = Some(sender);
+    reactor.config.settings.animate = true;
+    reactor.config.settings.animation_duration = 2.;
+    reactor.handle_event(Event::MouseUp(MouseButton::Left));
+    assert!(reactor.is_in_drag());
+    reactor.handle_event(Event::MouseUp(MouseButton::Right));
+    let mut presenter = animation::AnimationManager::new();
+    for command in receiver.commands.try_iter() {
+        presenter.handle_message(command);
+    }
+    let now = Instant::now();
+    presenter.tick_at(now + Duration::from_millis(500));
+    apps.simulate_until_quiet(&mut reactor);
+    let animating_y = apps.windows[&right].frame.origin.y;
+    assert!(original_right.origin.y < animating_y && animating_y < live.origin.y);
+
+    presenter.tick_at(now + Duration::from_secs(3));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(!reactor.is_in_drag());
+    assert!(apps.windows[&left].frame.size.width > original_left.size.width);
+    let tiled = apps.windows[&right].frame;
+    assert!(tiled.size.width < original_right.size.width);
+    assert_eq!(tiled.origin.y, original_right.origin.y);
+    assert_eq!(tiled.size.height, original_right.size.height);
+}
+
+#[test]
+fn modifier_resize_reconciles_a_tiled_frame_even_when_the_live_frame_matches() {
+    use crate::actor::drag::{DragMotion, MouseButton};
+
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let window = [WindowId::new(1, 1), WindowId::new(1, 2)]
+        .into_iter()
+        .max_by(|a, b| apps.windows[a].frame.origin.x.total_cmp(&apps.windows[b].frame.origin.x))
+        .unwrap();
+    let original = apps.windows[&window].frame;
+    let anchor = CGPoint::new(original.origin.x + 30., original.origin.y + 30.);
+    begin_test_modifier_resize(&mut reactor, window, anchor, CGSize::ZERO);
+    reactor.handle_event(Event::DragMotion(DragMotion {
+        point: CGPoint::new(anchor.x + 60., anchor.y),
+    }));
+    // Interactive writes change the window without an AX readback during the drag.
+    apps.simulate_events();
+    let live = apps.windows[&window].frame;
+    assert_eq!(live.origin.x, original.origin.x + 60.);
+
+    reactor.handle_event(Event::MouseUp(MouseButton::Right));
+    assert_eq!(reactor.windows.window(window).unwrap().frame_monotonic, live);
+    assert!(frame_writes(&mut apps).contains(&(window, live)));
+
+    let before = reactor.layout_calculations.len();
+    begin_test_modifier_resize(&mut reactor, window, live.mid(), CGSize::ZERO);
+    reactor.handle_event(Event::MouseUp(MouseButton::Right));
+    assert_eq!(reactor.layout_calculations.len(), before);
+}
+
+#[test]
+fn modifier_resize_reconciles_fractional_floating_frames_once() {
+    use crate::actor::drag::{DragMotion, MouseButton};
+
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let window = WindowId::new(1, 1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Floating,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    let original = apps.windows[&window].frame;
+    let anchor = CGPoint::new(original.max().x - 10., original.max().y - 10.);
+    begin_test_modifier_resize(&mut reactor, window, anchor, CGSize::ZERO);
+    reactor.handle_event(Event::DragMotion(DragMotion {
+        point: CGPoint::new(anchor.x + 60.25, anchor.y + 40.75),
+    }));
+    apps.simulate_events();
+
+    reactor.handle_event(Event::MouseUp(MouseButton::Right));
+    let expected = CGRect::new(
+        original.origin,
+        CGSize::new(original.size.width + 60., original.size.height + 41.),
+    );
+    assert_eq!(frame_writes(&mut apps), [(window, expected)]);
+}
+
 #[test]
 fn untracked_tiled_motion_reconciles_before_mouse_release() {
     let (mut apps, mut reactor) = test_context();
@@ -2734,8 +2883,7 @@ fn layout_events_defer_arrangement_during_drag_except_removal() {
                 source,
                 crate::actor::drag::MouseButton::Left,
                 frame.mid(),
-                crate::common::config::MouseAction::Move,
-                crate::actor::drag::DragScene::default(),
+                ModifierDrag::Move(Default::default()),
             );
             reactor.drag_manager.actor.motion(crate::actor::drag::DragMotion {
                 point: CGPoint::new(frame.mid().x + 30.0, frame.mid().y),
@@ -3135,8 +3283,7 @@ fn cancelling_tiled_modifier_move_reconciles_layout() {
         source,
         crate::actor::drag::MouseButton::Left,
         frame.mid(),
-        crate::common::config::MouseAction::Move,
-        crate::actor::drag::DragScene::default(),
+        ModifierDrag::Move(Default::default()),
     );
     reactor.drag_manager.actor.motion(crate::actor::drag::DragMotion {
         point: CGPoint::new(frame.mid().x + 30.0, frame.mid().y),
@@ -3151,8 +3298,7 @@ fn cancelling_tiled_modifier_move_reconciles_layout() {
         source,
         crate::actor::drag::MouseButton::Left,
         frame.mid(),
-        crate::common::config::MouseAction::Move,
-        crate::actor::drag::DragScene::default(),
+        ModifierDrag::Move(Default::default()),
     );
     reactor.drag_manager.actor.motion(crate::actor::drag::DragMotion {
         point: CGPoint::new(frame.mid().x + 30.0, frame.mid().y),
@@ -3181,8 +3327,7 @@ fn frame_echo_reading_mouse_up_does_not_end_a_modifier_drag() {
         },
         crate::actor::drag::MouseButton::Left,
         frame.mid(),
-        crate::common::config::MouseAction::Move,
-        crate::actor::drag::DragScene::default(),
+        ModifierDrag::Move(Default::default()),
     );
     let moved = CGRect::new(CGPoint::new(frame.origin.x + 30.0, frame.origin.y), frame.size);
     reactor.handle_event(Event::WindowFrameChanged(

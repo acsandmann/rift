@@ -1,8 +1,10 @@
 use tracing::trace;
 
 use super::super::{Changes, Presentation, Reactor};
+use crate::actor::drag::DragKind;
 use crate::layout_engine::LayoutEngine;
 use crate::model::WindowStore;
+use crate::sys::geometry::{Round, SameAs};
 use crate::sys::screen::SpaceId;
 
 pub fn build_drag_scene(
@@ -35,7 +37,7 @@ impl Reactor {
         self.drag_manager.release_preview();
         let Some(cancelled) = cancelled else { return };
         let source = cancelled.source;
-        if cancelled.kind == crate::actor::drag::DragKind::ModifierMove
+        if cancelled.kind.is_modifier()
             && !source.tiled
             && source.last_frame != source.origin_frame
         {
@@ -69,12 +71,45 @@ impl Reactor {
         let Some(owner) = self.assigned_space_for_window_id(window) else {
             return;
         };
+        let modifier_resize = kind == Some(DragKind::ModifierResize);
+        if modifier_resize && source.origin_frame.same_as(source.last_frame) {
+            if let Some(server) = self.windows.window(window).and_then(|state| state.info.sys_id)
+                && self
+                    .window_tx_store
+                    .get(&server)
+                    .is_some_and(|write| write.is_interactive_resize())
+            {
+                // A drag that returned to its start still has an unacknowledged sample.
+                self.write_window_frame(window, source.origin_frame, false, None);
+            }
+            return;
+        }
         changes.arrange(Some(owner), Presentation::Animated);
 
-        if kind == Some(crate::actor::drag::DragKind::NativeResize) {
-            let engine = &mut self.layout_manager.layout_engine;
-            if engine.is_window_floating(window) {
-                engine.store_floating_position(workspace, window, source.last_frame);
+        if kind.is_some_and(|kind| !kind.is_move()) {
+            let floating = self.layout_manager.layout_engine.is_window_floating(window);
+            let mut frame = source.last_frame;
+            if modifier_resize {
+                // Present from the last drag sample until AX reads back the final frame.
+                if let Some(state) = self.windows.window_mut(window) {
+                    state.frame_monotonic = frame;
+                }
+                self.windows.clear_floating_display_geometry(window);
+                if floating {
+                    frame = frame.round();
+                    // Finish with a reconciled write so app-adjusted sizes are read back.
+                    self.write_window_frame(window, frame, false, None);
+                } else if self.is_space_active(owner) {
+                    self.reconcile_drag_resize(
+                        changes,
+                        window,
+                        source.origin_frame,
+                        source.last_frame,
+                    );
+                }
+            }
+            if floating {
+                self.layout_manager.layout_engine.store_floating_position(workspace, window, frame);
             }
             return;
         }

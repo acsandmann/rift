@@ -1157,7 +1157,9 @@ impl AnimationManager {
             let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| {
                 is_active && !reactor.layout_manager.layout_engine.is_window_floating(wid)
             }));
-            if is_active && !write.needs_full_retry() {
+            let resize_already_at_target = write.is_interactive_resize()
+                && current_frame.same_as(target_frame);
+            if is_active && !write.needs_full_retry() && !resize_already_at_target {
                 trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
                 anim.add_window(&handle, wid, current_frame, target_frame, txid);
             } else {

@@ -1739,7 +1739,10 @@ impl State {
                     }
                 };
                 let mouse_state = event::get_mouse_state();
-                if source == FrameSource::Drag && mouse_state == Some(event::MouseState::Down) {
+                if source == FrameSource::Drag
+                    && (mouse_state == Some(event::MouseState::Down)
+                        || event::is_right_mouse_down())
+                {
                     trace!(?wid, ?notif, "Ignoring interactive drag notification");
                     return;
                 }
