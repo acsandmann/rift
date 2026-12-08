@@ -33,8 +33,7 @@
   - floating (independent window frames with optional stacks)
 - menubar icon that opens a menu for switching workspaces, changing layouts, and accessing quick rift controls <details> <summary><sup>click to see the menu bar icon</sup></summary><img src="assets/menu_menu.png" alt="Rift menu bar icon" /></details>
 - save and restore layouts from the menu bar or CLI, with reusable layouts listed from a configurable folder <details> <summary><sup>click to see the menu</sup></summary><img src="assets/menu_layouts.png" alt="Rift menu for restoring layouts" /></details>
-- niri-style mission control for viewing workspaces and dragging windows between them
-<details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>
+- niri-style mission control for viewing workspaces and dragging windows between them <details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>
 - focus follows the mouse with auto raise
 <!-- - drag windows over one another to swap positions -->
 - does **not** require disabling SIP
