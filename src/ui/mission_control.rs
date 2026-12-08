@@ -15,7 +15,8 @@ use objc2_core_foundation::{
     CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGColor, CGDisplayBounds, CGImage, CGPath, CGPreflightScreenCaptureAccess,
+    CGColor, CGDisplayBounds, CGImage, CGPath, CGPreflightScreenCaptureAccess, CGWindowLevelForKey,
+    CGWindowLevelKey,
 };
 use objc2_foundation::{MainThreadMarker, NSNumber, NSObject, NSObjectProtocol, NSString, NSValue};
 use objc2_quartz_core::{
@@ -624,6 +625,7 @@ impl WorkspaceRegion {
 struct DisplayOverview {
     info: ScreenInfo,
     bounds: CGRect,
+    safe_top: f64,
     scale: f64,
     home_anchor: CGPoint,
     workspace_height: f64,
@@ -669,22 +671,13 @@ impl DisplayOverview {
     ) -> Option<Self> {
         let screen =
             NSScreen::screens(mtm).iter().find(|s| s.get_number().ok() == Some(info.id))?;
-        let full = CGDisplayBounds(info.id.as_u32());
-        let inset = (screen.frame().max().y - screen.visibleFrame().max().y).max(0.);
-        let bounds = rect(
-            full.origin.x,
-            full.origin.y + inset,
-            full.size.width,
-            full.size.height - inset,
-        );
+        let bounds = CGDisplayBounds(info.id.as_u32());
+        let safe_top = screen.safeAreaInsets().top;
         let scale = screen.backingScaleFactor();
         let root = layer(CGRect::new(CGPoint::ZERO, bounds.size), scale);
         root.setGeometryFlipped(true);
         root.setMasksToBounds(true);
-        let mut background = PreviewLayer::with_layer(layer(
-            rect(0., -inset, full.size.width, full.size.height),
-            scale,
-        ));
+        let mut background = PreviewLayer::with_layer(layer(root.bounds(), scale));
         if let Some(image) = wallpaper {
             set_desktop_snapshot(&mut background, image);
         } else if let Some(url) = NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&screen)
@@ -719,7 +712,10 @@ impl DisplayOverview {
         pictures.addSublayer(&focus_ring);
         let window = CgsWindow::new_compositor(bounds, 0.).ok()?;
         window.set_resolution(scale).ok()?;
-        window.set_level(19).ok()?;
+        // Cover both the menu bar and its status items while the overview is visible.
+        window
+            .set_level(CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) + 1)
+            .ok()?;
         window.disable_shadow();
         let surface = WindowSurface::new_scaled(window.id(), root.bounds(), &root, scale).ok()?;
         let controls = pill(rect(18., bounds.size.height - 138., 270., 35.), scale, 17.5);
@@ -782,6 +778,7 @@ impl DisplayOverview {
         let mut d = Self {
             info,
             bounds,
+            safe_top,
             scale,
             home_anchor,
             workspace_height,
@@ -1107,7 +1104,8 @@ impl DisplayOverview {
                 CGSize::new(self.info.frame.size.width, self.workspace_height),
             ));
             let group = camera.frame(bounds);
-            let visible = intersects(group, viewport) && group.max().y >= 44. * factor;
+            let visible =
+                intersects(group, viewport) && group.max().y >= self.safe_top + 44. * factor;
             let was_visible = !region.label.isHidden() && region.label.opacity() > 0.;
             let hidden = !visible
                 && (!was_visible
@@ -1119,7 +1117,7 @@ impl DisplayOverview {
                 let width = region.label.bounds().size.width * factor;
                 let x =
                     group.origin.x.max(12.).min((self.bounds.size.width - width - 12.).max(12.));
-                let y = (group.origin.y - 38. * factor).max(12.);
+                let y = (group.origin.y - 38. * factor).max(self.safe_top + 12.);
                 let position = CGPoint::new(x, y);
                 if submitting || !was_visible || self.motion.is_none() {
                     place_workspace_label(
