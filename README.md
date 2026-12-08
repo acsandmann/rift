@@ -26,21 +26,21 @@
 ## features
 - multiple layout styles
   - tiling (i3/sway-like)
-  - binary space partitioning (bspwm-like)
-  - floating (independent window frames with optional stacks)
-  - master-stack (dwm-like)
   - scrolling columns (niri-style)
+  - binary space partitioning (bspwm-like)
   - stack (accordion)
+  - master-stack (dwm-like)
+  - floating (independent window frames with optional stacks)
 - menubar icon that opens a menu for switching workspaces, changing layouts, and accessing quick rift controls <details> <summary><sup>click to see the menu bar icon</sup></summary><img src="assets/menu_menu.png" alt="Rift menu bar icon" /></details>
 - save and restore layouts from the menu bar or CLI, with reusable layouts listed from a configurable folder <details> <summary><sup>click to see the menu</sup></summary><img src="assets/menu_layouts.png" alt="Rift menu for restoring layouts" /></details>
 - niri-style mission control for viewing workspaces and dragging windows between them
- <!--<details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control.png" alt="Rift Mission Control view" /></details> -->
+<details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>
 - focus follows the mouse with auto raise
 <!-- - drag windows over one another to swap positions -->
 - does **not** require disabling SIP
-- native macOS tab support
+- handles native macOS tabs (in Finder, Terminal, etc.)
 - performant animations <sup>(as seen in the [demo](#rift))</sup>
-- switch to next/previous workspace with trackpad gestures <sup>(just like native macOS)</sup>
+- trackpad gestures for switching workspaces<sup>(just like native macOS)</sup> and resizing/moving windows
 - hot reloadable configuration
 - mach port based IPC for communicating with rift from <a href="https://acsandmann.github.io/rift-docs/ecosystem/plugins/">third-party programs</a> (sketchybar, etc)
 - works with "Displays have separate Spaces" enabled (unlike all other major WMs)
