@@ -2928,6 +2928,7 @@ impl LayoutEngine {
             gaps,
             stack_line,
             get_window_frame,
+            screen,
             all_screens,
             None,
             false,
@@ -2943,6 +2944,7 @@ impl LayoutEngine {
         gaps: &crate::common::config::GapSettings,
         stack_line: crate::common::config::StackLineReserve,
         get_window_frame: F,
+        parking: CGRect,
         all_screens: &[CGRect],
         groups: Option<&mut Vec<GroupContainerInfo>>,
         finish_scrolling: bool,
@@ -2956,7 +2958,7 @@ impl LayoutEngine {
         let center = screen.mid();
         let floating_frame = |window, candidate: Option<CGRect>| {
             candidate
-                .filter(|rect| !HiddenWindowPlacement::is_hidden(screen, *rect, all_screens))
+                .filter(|rect| !HiddenWindowPlacement::is_hidden(parking, *rect, all_screens))
                 .unwrap_or_else(|| {
                     let size = get_window_frame(window)
                         .map_or(CGSize::new(500.0, 500.0), |frame| frame.size);
@@ -2976,7 +2978,7 @@ impl LayoutEngine {
                 {
                     system.initialize_frames(layout, screen, constraints, &|wid| {
                         get_window_frame(wid).filter(|frame| {
-                            !HiddenWindowPlacement::is_hidden(screen, *frame, all_screens)
+                            !HiddenWindowPlacement::is_hidden(parking, *frame, all_screens)
                         })
                     });
                 }
@@ -3104,13 +3106,13 @@ impl LayoutEngine {
                 && window_store.can_place_window(wid)
                 && window_store.window(wid).is_some_and(|w| w.info.is_resizable)
             {
-                HiddenWindowPlacement::calculate_resized(screen, reference, size, all_screens)
+                HiddenWindowPlacement::calculate_resized(parking, reference, size, all_screens)
             } else {
                 None
             };
             let (hidden_rect, location) = resized.unwrap_or_else(|| {
                 HiddenWindowPlacement::calculate(
-                    screen,
+                    parking,
                     reference,
                     HideCorner::BottomRight,
                     all_screens,

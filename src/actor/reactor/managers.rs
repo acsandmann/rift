@@ -6,7 +6,7 @@ use rift_protocol::StackInfo;
 use tracing::trace;
 
 use super::changes::SpaceChange;
-use super::parking_occluders::{ParkingOccluders, strip};
+use super::parking_occluders::ParkingOccluders;
 use super::{Changes, Event, Presentation, WorkspaceSwitchOrigin};
 use crate::actor;
 use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
@@ -251,20 +251,22 @@ impl Reactor {
         let collect_groups =
             publish_stacks || (tabs_enabled && self.channels.stack_line_tx.is_some());
         let screens = &self.space_state.screens;
+        let physical_bounds =
+            |screen| self.layout_manager.parking_occluders.physical_bounds(screen);
         let inline_frames;
         let extra_frames;
         let all_screen_frames = match screens.as_slice() {
             [] => &[],
             [screen] => {
-                inline_frames = [screen.frame, CGRect::ZERO];
+                inline_frames = [physical_bounds(screen), CGRect::ZERO];
                 &inline_frames[..1]
             }
             [left, right] => {
-                inline_frames = [left.frame, right.frame];
+                inline_frames = [physical_bounds(left), physical_bounds(right)];
                 &inline_frames[..]
             }
             _ => {
-                extra_frames = screens.iter().map(|screen| screen.frame).collect::<Vec<_>>();
+                extra_frames = screens.iter().map(physical_bounds).collect::<Vec<_>>();
                 &extra_frames[..]
             }
         };
@@ -274,7 +276,7 @@ impl Reactor {
         let mut inline = [None, None];
         let mut rest = Vec::new();
 
-        for screen in screens {
+        for (screen, &physical) in screens.iter().zip(all_screen_frames) {
             let (Some(space), frame) = (screen.space, screen.frame) else {
                 continue;
             };
@@ -306,10 +308,9 @@ impl Reactor {
                 change,
                 placed: 0,
             };
-            let mut strips = [None::<CGRect>; 4];
+            let mut parked = Vec::new();
             if has_windows {
                 let layout = &mut self.layout_manager;
-                let physical = layout.parking_occluders.physical_bounds(screen);
                 let windows = &self.windows;
                 let display_uuid = screen.display_uuid_opt();
                 let gaps = self.config.settings.layout.gaps.effective_for_display(display_uuid);
@@ -318,6 +319,7 @@ impl Reactor {
                 #[cfg(test)]
                 self.layout_calculations.push(space);
                 trace!(?space, ?presentation, "Calculating reactor layout");
+                let parking = crate::model::HiddenWindowPlacement::parking_bounds(physical, frame);
                 let mut frames = layout.layout_engine.calculate_layout_with_groups(
                     &self.windows,
                     space,
@@ -325,6 +327,7 @@ impl Reactor {
                     &gaps,
                     self.config.settings.ui.stack_line.reserve(),
                     |wid| self.windows.window(wid).map(|w| w.frame_monotonic),
+                    parking,
                     all_screen_frames,
                     collect_groups.then_some(&mut update.groups),
                     matches!(presentation, Presentation::Instant | Presentation::Force),
@@ -337,24 +340,13 @@ impl Reactor {
                         {
                             return;
                         }
-                        if let Some(frame) = strip(
-                            location,
-                            target.round(),
-                            screen.frame,
-                            physical,
-                            screen.backing_scale,
-                        ) {
-                            let slot = &mut strips[location.index()];
-                            if slot.is_none_or(|old| old.size.height < frame.size.height) {
-                                *slot = Some(frame);
-                            }
-                        }
+                        parked.push((wid, location, target.round()));
                     },
                 );
                 let engine = &layout.layout_engine;
                 let bounds = (engine.active_layout_mode_at(space) == LayoutMode::Scrolling)
                     .then(|| {
-                        ScrollingDisplayBounds::for_screen(frame, all_screen_frames.iter().copied())
+                        ScrollingDisplayBounds::for_screen(frame, screens.iter().map(|s| s.frame))
                     })
                     .flatten();
                 if let Some(bounds) = bounds
@@ -371,7 +363,9 @@ impl Reactor {
                 update.frames = frames;
                 update.bounds = bounds;
             }
-            self.layout_manager.parking_occluders.reconcile(screen, space, strips);
+            self.layout_manager
+                .parking_occluders
+                .reconcile(screen, space, parked, &self.windows);
             if let Some(slot) = inline.iter_mut().find(|slot| slot.is_none()) {
                 *slot = Some(update);
             } else {

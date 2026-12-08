@@ -113,6 +113,15 @@ impl HiddenWindowPlacement {
         width * height
     }
 
+    /// Physical x bounds (so a side Dock never pushes slivers inward) with usable y bounds.
+    pub(crate) fn parking_bounds(physical: CGRect, usable: CGRect) -> CGRect {
+        CGRect::new(
+            CGPoint::new(physical.origin.x, usable.origin.y),
+            CGSize::new(physical.size.width, usable.size.height),
+        )
+        .intersection(&physical)
+    }
+
     pub(crate) fn calculate(
         screen: CGRect,
         window: CGRect,
@@ -122,7 +131,7 @@ impl HiddenWindowPlacement {
         let overlap = |candidate: &CGRect| {
             other_screens
                 .iter()
-                .filter(|other| **other != screen)
+                .filter(|other| !other.contains_rect(screen))
                 .map(|other| Self::intersection_area(*candidate, *other))
                 .sum::<f64>()
         };
@@ -175,7 +184,7 @@ impl HiddenWindowPlacement {
         (target.size == size
             && (exposed.size.width <= Self::REVEAL_PX || exposed.size.height == 0.0)
             && screens.iter().all(|display| {
-                *display == screen || Self::intersection_area(*display, footprint) == 0.0
+                display.contains_rect(screen) || Self::intersection_area(*display, footprint) == 0.0
             }))
         .then_some((target, location))
     }
@@ -269,11 +278,17 @@ mod tests {
     #[test]
     fn parks_beside_the_display_when_another_display_sits_below() {
         let upper = rect(81.0, -1049.0, 1920.0, 1049.0);
-        let lower = rect(0.0, 40.0, 2056.0, 1289.0);
+        let usable = rect(81.0, -1017.0, 1860.0, 1017.0);
+        let lower = rect(0.0, 0.0, 2056.0, 1289.0);
         let window = rect(16.0, 100.0, 1007.0, 1219.0);
+        let parking = HiddenWindowPlacement::parking_bounds(upper, usable);
         let (hidden, _) =
-            HiddenWindowPlacement::calculate(upper, window, HideCorner::BottomRight, &[lower]);
-        assert_eq!(hidden, rect(2000.0, -1049.0, 1007.0, 1049.0));
-        assert!(HiddenWindowPlacement::is_hidden(upper, hidden, &[lower]));
+            HiddenWindowPlacement::calculate(parking, window, HideCorner::BottomRight, &[
+                upper, lower,
+            ]);
+        assert_eq!(hidden, rect(2000.0, -1017.0, 1007.0, 1017.0));
+        assert!(HiddenWindowPlacement::is_hidden(parking, hidden, &[
+            upper, lower
+        ]));
     }
 }

@@ -5067,6 +5067,24 @@ fn app_rescue_after_clamped_hide_is_hidden_again() {
     );
     assert!(apps.requests().is_empty());
 
+    let corrected = CGRect::new(
+        CGPoint::new(clamped.origin.x - 0.5, clamped.origin.y - 30.),
+        clamped.size,
+    );
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        corrected,
+        Some(txid),
+        Requested(false),
+        Some(MouseState::Up),
+    ));
+    reactor.arrange_test(true, None);
+    assert_eq!(reactor.windows.window(wid).unwrap().frame_monotonic, corrected);
+    assert!(
+        apps.requests().is_empty(),
+        "a correction along the edge must stay parked"
+    );
+
     reactor.handle_event(Event::WindowFrameChanged(
         wid,
         CGRect::new(CGPoint::new(10., 48.), hidden_target.size),

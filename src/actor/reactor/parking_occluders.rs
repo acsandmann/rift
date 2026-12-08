@@ -1,21 +1,57 @@
-use cgs::compositor::{
-    CgsWindow, CgsWindowError, WindowSurface, WindowTransaction, with_disabled_actions,
-};
-use objc2::rc::Retained;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, kCGUtilityWindowLevel};
-use objc2_quartz_core::CALayer;
+use std::collections::HashSet as StdHashSet;
+use std::time::Duration;
 
+use cgs::compositor::{CoverPainter, OpaqueCover};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::kCGUtilityWindowLevel;
+
+use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
-use crate::model::hidden_window_placement::ParkingLocation;
+use crate::model::WindowStore;
+use crate::model::hidden_window_placement::{HideCorner, ParkingLocation};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
 use crate::sys::skylight::SLSWindowTags;
+use crate::sys::window_server::{self, WindowServerId};
+
+const MAX_COVER_WIDTH: f64 = 3.0;
+const CAPTURE_SETTLE_TIME: Duration = Duration::from_millis(200);
+const COVER_LEVEL: i32 = kCGUtilityWindowLevel - 1;
+
+struct ParkedWindow {
+    location: ParkingLocation,
+    target: CGRect,
+    observed: Option<CGRect>,
+}
+
+impl ParkedWindow {
+    fn cover_frame(&self, usable_bottom: f64, physical: CGRect, scale: f64) -> Option<CGRect> {
+        let mut target = self.target;
+        if self.location.bottom {
+            // Anticipate the usual upward clamp while the AX write is in flight.
+            target.origin.y = target.origin.y.min(usable_bottom - 64.0);
+            target.size.height = self.target.max().y - target.origin.y;
+        }
+        let corner = self.location.corner;
+        let planned = strip(corner, target, physical, scale);
+        match self.observed.and_then(|frame| strip(corner, frame, physical, scale)) {
+            Some(observed) => Some(planned.map_or(observed, |p| rect_union(p, observed))),
+            None => planned,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DisplayParking {
+    windows: HashMap<WindowId, ParkedWindow>,
+    covers: [Option<OpaqueCover>; 4],
+}
 
 #[derive(Default)]
 pub(super) struct ParkingOccluders {
     physical: HashMap<ScreenId, CGRect>,
-    covers: HashMap<(ScreenId, SpaceId), [Option<ParkingCover>; 4]>,
+    displays: HashMap<(ScreenId, SpaceId), DisplayParking>,
+    painter: CoverPainter,
 }
 
 impl ParkingOccluders {
@@ -23,49 +59,175 @@ impl ParkingOccluders {
         if !cfg!(test) {
             self.physical = screens
                 .iter()
-                .map(|screen| {
-                    (
-                        screen.id,
-                        objc2_core_graphics::CGDisplayBounds(screen.id.as_u32()),
-                    )
-                })
+                .map(|s| (s.id, objc2_core_graphics::CGDisplayBounds(s.id.as_u32())))
                 .collect();
         }
         self.retire(screens, active);
     }
 
     pub(super) fn retire(&mut self, screens: &[ScreenInfo], active: &HashSet<SpaceId>) {
-        self.covers.retain(|&(id, space), _| {
+        self.displays.retain(|&(id, space), _| {
             active.contains(&space) && screens.iter().any(|s| s.id == id && s.space == Some(space))
         });
+        if self.displays.is_empty() {
+            self.painter.cancel();
+        }
     }
 
-    pub(super) fn clear(&mut self) { self.covers.clear(); }
+    pub(super) fn clear(&mut self) {
+        self.displays.clear();
+        self.painter.cancel();
+    }
+
+    pub(super) fn hide(&mut self) {
+        for display in self.displays.values_mut() {
+            display.covers = [const { None }; 4];
+        }
+        self.painter.cancel();
+    }
 
     pub(super) fn physical_bounds(&self, screen: &ScreenInfo) -> CGRect {
         self.physical.get(&screen.id).copied().unwrap_or(screen.frame)
+    }
+
+    pub(super) fn refresh_backgrounds(&self, windows: &WindowStore) {
+        if cfg!(test) || self.displays.is_empty() {
+            return;
+        }
+        let mut strips = Vec::new();
+        let mut excluded = StdHashSet::new();
+        for (&(id, _), display) in &self.displays {
+            let Some(physical) = self.physical.get(&id) else {
+                continue;
+            };
+            excluded.extend(
+                display.windows.keys().filter_map(|wid| {
+                    windows.window(*wid)?.info.sys_id.map(WindowServerId::as_u32)
+                }),
+            );
+            for cover in display.covers.iter().flatten() {
+                let mut rect = cover.frame();
+                rect.origin.x -= physical.origin.x;
+                rect.origin.y -= physical.origin.y;
+                strips.push((id.as_u32(), rect, cover));
+            }
+        }
+        self.painter
+            .schedule(CAPTURE_SETTLE_TIME, strips, excluded, COVER_LEVEL as isize);
     }
 
     pub(super) fn reconcile(
         &mut self,
         screen: &ScreenInfo,
         space: SpaceId,
-        strips: [Option<CGRect>; 4],
+        windows: Vec<(WindowId, ParkingLocation, CGRect)>,
+        store: &WindowStore,
     ) {
         let key = (screen.id, space);
-        if cfg!(test) || strips == [None; 4] {
-            self.covers.remove(&key);
+        if windows.is_empty() {
+            self.displays.remove(&key);
+            if self.displays.is_empty() {
+                self.painter.cancel();
+            }
+            return;
+        }
+        let physical = self.physical_bounds(screen);
+        let display = self.displays.entry(key).or_default();
+        let previous = std::mem::take(&mut display.windows);
+        display.windows = windows
+            .into_iter()
+            .map(|(id, location, target)| {
+                let observed = previous
+                    .get(&id)
+                    .filter(|old| old.location.corner == location.corner)
+                    .and_then(|old| old.observed);
+                (id, ParkedWindow { location, target, observed })
+            })
+            .collect();
+        display.update_covers(screen, physical);
+        self.refresh_backgrounds(store);
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        screen: &ScreenInfo,
+        space: SpaceId,
+        id: WindowId,
+        server_id: WindowServerId,
+        ax_frame: CGRect,
+        store: &WindowStore,
+    ) -> bool {
+        let physical = self.physical_bounds(screen);
+        let Some(display) = self.displays.get_mut(&(screen.id, space)) else {
+            return false;
+        };
+        let Some(window) = display.windows.get_mut(&id) else {
+            return false;
+        };
+        // AppKit and WindowServer can disagree after AX moves a window beyond a display edge.
+        let frame = window_server::get_window_frame(server_id).unwrap_or(ax_frame);
+        let corner = window.location.corner;
+        let is_parked = |f| {
+            at_edge(corner, f, physical)
+                && self
+                    .physical
+                    .values()
+                    .all(|other| *other == physical || f.intersection(other).area() == 0.0)
+        };
+        let native_parked = is_parked(frame);
+        let accept = native_parked && is_parked(ax_frame);
+        let observed = native_parked.then_some(frame);
+        if window.observed != observed {
+            let (scale, bottom) = (screen.backing_scale.max(1.0), screen.frame.max().y);
+            let old = window.cover_frame(bottom, physical, scale);
+            window.observed = observed;
+            if old != window.cover_frame(bottom, physical, scale) {
+                display.update_covers(screen, physical);
+                self.refresh_backgrounds(store);
+            }
+        }
+        accept
+    }
+}
+
+impl DisplayParking {
+    fn cover_frames(
+        &self,
+        usable_bottom: f64,
+        physical: CGRect,
+        scale: f64,
+    ) -> [Option<CGRect>; 4] {
+        let mut strips = [None; 4];
+        for window in self.windows.values() {
+            if let Some(frame) = window.cover_frame(usable_bottom, physical, scale) {
+                let slot = &mut strips[window.location.index()];
+                *slot = Some(slot.map_or(frame, |old| rect_union(old, frame)));
+            }
+        }
+        strips
+    }
+
+    fn update_covers(&mut self, screen: &ScreenInfo, physical: CGRect) {
+        if cfg!(test) {
             return;
         }
         let scale = screen.backing_scale.max(1.0);
-        for (slot, frame) in self.covers.entry(key).or_default().iter_mut().zip(strips) {
+        let tags = (SLSWindowTags::DISABLE_SHADOW
+            | SLSWindowTags::PREVENTS_ACTIVATION
+            | SLSWindowTags::IGNORES_CYCLE
+            | SLSWindowTags::IGNORE_FOR_EXPOSE
+            | SLSWindowTags::ON_ALL_WORKSPACES)
+            .bits();
+        let strips = self.cover_frames(screen.frame.max().y, physical, scale);
+        for (slot, frame) in self.covers.iter_mut().zip(strips) {
             let Some(frame) = frame else {
                 *slot = None;
                 continue;
             };
             let result = match slot.as_mut() {
-                Some(cover) if cover.scale == scale => cover.set_frame(frame),
-                _ => ParkingCover::new(frame, scale).map(|cover| *slot = Some(cover)),
+                Some(cover) if cover.scale() == scale => cover.set_frame(frame),
+                _ => OpaqueCover::new(frame, scale, COVER_LEVEL, tags)
+                    .map(|cover| *slot = Some(cover)),
             };
             if let Err(error) = result {
                 *slot = None;
@@ -75,106 +237,62 @@ impl ParkingOccluders {
     }
 }
 
-pub(super) fn strip(
-    location: ParkingLocation,
-    target: CGRect,
-    usable: CGRect,
-    physical: CGRect,
-    scale: f64,
-) -> Option<CGRect> {
-    let exposed = target.intersection(&physical);
-    // A side Dock inset can leave a wide region on the physical display.
-    if exposed.area() == 0.0 || exposed.size.width > 2.0 {
+fn at_edge(corner: HideCorner, frame: CGRect, physical: CGRect) -> bool {
+    let offset = match corner {
+        HideCorner::BottomLeft => frame.max().x - physical.min().x,
+        HideCorner::BottomRight => physical.max().x - frame.min().x,
+    };
+    offset.abs() <= MAX_COVER_WIDTH
+        && frame.max().y > physical.min().y
+        && frame.min().y < physical.max().y + MAX_COVER_WIDTH
+}
+
+fn rect_union(a: CGRect, b: CGRect) -> CGRect {
+    let min = CGPoint::new(a.min().x.min(b.min().x), a.min().y.min(b.min().y));
+    let max = CGPoint::new(a.max().x.max(b.max().x), a.max().y.max(b.max().y));
+    CGRect::new(min, CGSize::new(max.x - min.x, max.y - min.y))
+}
+
+fn strip(corner: HideCorner, frame: CGRect, physical: CGRect, scale: f64) -> Option<CGRect> {
+    let exposed = frame.intersection(&physical);
+    if exposed.area() == 0.0 || !at_edge(corner, frame, physical) {
         return None;
     }
-    let top = if location.bottom {
-        usable.max().y - 64.0
-    } else {
-        usable.min().y
-    };
-    let bottom = if location.bottom {
-        physical.max().y
-    } else {
-        exposed.max().y
-    };
     let origin = physical.min();
-    let scale = scale.max(1.0);
-    // Cover only the revealed columns of pixels. The usable edge fixes the
-    // horizontal exposure for every window parked at this location.
+    // Round outwards so even a partial backing pixel is fully covered.
     let x = origin.x + ((exposed.min().x - origin.x) * scale).floor() / scale;
     let end_x = origin.x + ((exposed.max().x - origin.x) * scale).ceil() / scale;
-    let y = origin.y + ((top - origin.y) * scale).floor() / scale;
-    let end_y = origin.y + ((bottom - origin.y) * scale).ceil() / scale;
-    let cover =
-        CGRect::new(CGPoint::new(x, y), CGSize::new(end_x - x, end_y - y)).intersection(&physical);
-    (cover.size.width <= 2.0 && cover.contains_rect(exposed)).then_some(cover)
+    let y = origin.y + ((exposed.min().y - origin.y) * scale).floor() / scale;
+    let end_y = origin.y + ((exposed.max().y - origin.y) * scale).ceil() / scale;
+    Some(CGRect::new(CGPoint::new(x, y), CGSize::new(end_x - x, end_y - y)).intersection(&physical))
 }
 
-struct ParkingCover {
-    surface: WindowSurface,
-    root: Retained<CALayer>,
-    window: CgsWindow,
-    frame: CGRect,
-    scale: f64,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-// Like the drag preview, a cover is created, used and dropped on the reactor
-// thread. The reactor is moved to its thread before it creates any covers.
-unsafe impl Send for ParkingCover {}
-
-impl ParkingCover {
-    fn new(frame: CGRect, scale: f64) -> Result<Self, CgsWindowError> {
-        let window = CgsWindow::new_compositor(frame, 0.0)?;
-        window.set_resolution(scale)?;
-        window.set_opacity(true)?;
-        // Stay above parked app windows and below the Dock, menu bar and Rift overview.
-        window.set_level(kCGUtilityWindowLevel - 1)?;
-        window.set_tags(
-            (SLSWindowTags::DISABLE_SHADOW
-                | SLSWindowTags::PREVENTS_ACTIVATION
-                | SLSWindowTags::IGNORES_CYCLE
-                | SLSWindowTags::IGNORE_FOR_EXPOSE
-                | SLSWindowTags::ON_ALL_WORKSPACES)
-                .bits(),
-        )?;
-        window.disable_shadow();
-
-        // Window opacity alone leaves this window out of occlusion calculations.
-        // An opaque layer hosted by WindowServer makes the cover participate.
-        let bounds = CGRect::new(CGPoint::ZERO, frame.size);
-        let root = CALayer::layer();
-        root.setFrame(bounds);
-        root.setContentsScale(scale);
-        root.setOpaque(true);
-        root.setBackgroundColor(Some(&CGColor::new_generic_gray(0.0, 1.0)));
-        let surface = WindowSurface::new_scaled(window.id(), bounds, &root, scale)?;
-        surface.flush();
-        window.order_above(None)?;
-        Ok(Self {
-            surface,
-            root,
-            window,
-            frame,
-            scale,
-        })
-    }
-
-    fn set_frame(&mut self, frame: CGRect) -> Result<(), CgsWindowError> {
-        if frame == self.frame {
-            return Ok(());
+    #[test]
+    fn cover_includes_the_widest_and_highest_corrections_at_the_same_corner() {
+        let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        let physical = rect(-1000., -800., 1000., 800.);
+        let corner = ParkingLocation {
+            corner: HideCorner::BottomRight,
+            bottom: true,
+        };
+        let target = rect(-1., -1., 400., 500.);
+        let mut display = DisplayParking::default();
+        for (index, observed) in [
+            (1, rect(-1., -92.25, 400., 500.)),
+            (2, rect(-2.25, -40., 400., 500.)),
+        ] {
+            display.windows.insert(WindowId::new(1, index), ParkedWindow {
+                location: corner,
+                target,
+                observed: Some(observed),
+            });
         }
-        let transaction = WindowTransaction::new()?;
-        if frame.size == self.frame.size {
-            transaction.move_window(&self.window, frame.origin);
-        } else {
-            let bounds = CGRect::new(CGPoint::ZERO, frame.size);
-            transaction.set_rounded_frame(&self.window, frame, 0.0)?;
-            self.surface.set_bounds_in(&transaction, bounds);
-            with_disabled_actions(|| self.root.setFrame(bounds));
-            self.surface.flush();
-        }
-        transaction.commit();
-        self.frame = frame;
-        Ok(())
+
+        let covers: Vec<_> = display.cover_frames(0., physical, 2.).into_iter().flatten().collect();
+        assert_eq!(covers, [rect(-2.5, -92.5, 2.5, 92.5)]);
     }
 }

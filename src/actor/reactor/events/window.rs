@@ -74,6 +74,41 @@ pub fn frame_change_needs_layout(
 }
 
 impl Reactor {
+    pub(in crate::actor::reactor) fn observe_parked_frame(
+        &mut self,
+        wid: WindowId,
+        frame: CGRect,
+        last_seen: Option<TransactionId>,
+        requested: bool,
+    ) -> bool {
+        let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) else {
+            return false;
+        };
+        let Some(space) = self.hidden_assigned_space_for_server_id(server) else {
+            return false;
+        };
+        let Some(screen) = self.space_state.screen_by_space(space) else {
+            return false;
+        };
+        if !self.windows.can_place_window(wid)
+            || self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_some())
+            || self.window_tx_store.get(&server).is_some_and(|write| match last_seen {
+                Some(seen) => seen != write.txid,
+                None => !requested && write.target().is_some(),
+            })
+        {
+            return false;
+        }
+        self.layout_manager.parking_occluders.observe(
+            screen,
+            space,
+            wid,
+            server,
+            frame,
+            &self.windows,
+        )
+    }
+
     pub(in crate::actor::reactor) fn reconcile_drag_resize(
         &mut self,
         changes: &mut Changes,

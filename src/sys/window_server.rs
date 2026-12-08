@@ -598,6 +598,16 @@ pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
 
 pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> { window_snapshot(id)?.0 }
 
+#[cfg(not(test))]
+pub(crate) fn get_window_frame(id: WindowServerId) -> Option<CGRect> {
+    let mut frame = CGRect::ZERO;
+    let status = unsafe { CGSGetWindowBounds(*G_CONNECTION, id.as_u32(), &mut frame) };
+    (status == 0).then_some(frame)
+}
+
+#[cfg(test)]
+pub(crate) fn get_window_frame(_id: WindowServerId) -> Option<CGRect> { None }
+
 /// The parent and tags are available even when the window is effectively invisible.
 pub(crate) fn window_snapshot(
     id: WindowServerId,

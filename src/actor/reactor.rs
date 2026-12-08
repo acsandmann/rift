@@ -1599,6 +1599,9 @@ impl Reactor {
                     changes.refresh_notifications |= should_update_notifications;
                     return Ok(());
                 }
+                if !self.refreshes_blocked() && !self.is_mission_control_active() {
+                    self.layout_manager.parking_occluders.refresh_backgrounds(&self.windows);
+                }
                 self.clear_menu_state_for_non_owner(pid);
                 if !self.is_login_window_pid(pid) {
                     if let Some(app) = self.apps.get(&pid) {
@@ -1617,6 +1620,12 @@ impl Reactor {
             }
             Event::WindowServerFocusChanged(window, reported_space, sampled_at) => {
                 let selection = self.observe_focus(window, reported_space, sampled_at);
+                if selection.is_some()
+                    && !self.refreshes_blocked()
+                    && !self.is_mission_control_active()
+                {
+                    self.layout_manager.parking_occluders.refresh_backgrounds(&self.windows);
+                }
                 if self.window_needs_inventory(window) {
                     // Recover stale admission before the cached-layout-focus
                     // fast path as well, without rescanning excluded windows.
@@ -1852,10 +1861,16 @@ impl Reactor {
                     return Ok(());
                 }
                 let mut effective_mouse_state = mouse_state;
+                // A correction along a covered edge can settle the same parking write.
+                let parked_correction =
+                    self.observe_parked_frame(wid, new_frame, last_seen, requested.0)
+                        && !requested.0
+                        && mouse_state != Some(MouseState::Down);
                 // A delayed move from an app can invalidate a parked frame even when
                 // WindowServer reports Rift's transaction id. Drop the stale hide
                 // target so the next layout can re-park the window.
                 if !requested.0
+                    && !parked_correction
                     && mouse_state != Some(MouseState::Down)
                     && let Some(window) = self.windows.window(wid)
                     && let Some(wsid) = window.info.sys_id
@@ -1872,7 +1887,7 @@ impl Reactor {
                     wid,
                     new_frame,
                     last_seen,
-                    requested.0,
+                    requested.0 || parked_correction,
                     &mut effective_mouse_state,
                 );
                 // Modifier drags get their real release from the input tap.
@@ -5787,7 +5802,7 @@ impl Reactor {
             return;
         }
         if active {
-            self.layout_manager.parking_occluders.clear();
+            self.layout_manager.parking_occluders.hide();
         }
         self.mission_control_state = new_state;
         self.update_focus_follows_mouse_state();
