@@ -1101,4 +1101,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn layout_update_during_swipe_with_animations_disabled_keeps_tracking() {
+        let (mut r, ctx, _control, motion) = setup_options_threshold(false, false, false, 0.25);
+        r.config.settings.animate = false;
+        r.add_test_app(1);
+        r.start_gesture_presentation();
+
+        motion.publish(sample(1, 200.0, 50));
+        r.gesture_tick();
+        let first = r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
+
+        r.commit_test(|_, changes| {
+            changes.arrange(Some(ctx.space), crate::actor::reactor::Presentation::Animated);
+        });
+        assert!(r.presentations.contains_key(&ctx.space));
+
+        motion.publish(sample(1, 500.0, 100));
+        r.gesture_tick();
+        assert!(
+            r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic.origin.x
+                < first.origin.x
+        );
+    }
 }

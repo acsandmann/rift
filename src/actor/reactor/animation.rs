@@ -627,6 +627,9 @@ impl Reactor {
             for (wid, frame) in frames {
                 if let Some(window) = self.windows.window_mut(wid) {
                     window.frame_monotonic = frame;
+                    if let Some(wsid) = window.info.sys_id {
+                        self.window_tx_store.clear_target(&wsid);
+                    }
                 }
             }
             if let Some(tx) = &self.animation_tx {
@@ -1057,6 +1060,20 @@ impl AnimationManager {
         delay
     }
 
+    pub(super) fn should_animate(reactor: &Reactor, space: SpaceId) -> bool {
+        let has_presenter = reactor.animation_tx.is_some()
+            || reactor
+                .viewport_gesture
+                .as_ref()
+                .is_some_and(|session| session.context.space == space);
+        if !has_presenter {
+            return false;
+        }
+        let setting = reactor.layout_manager.layout_engine.layout_specific_animate_settings(space);
+        setting.unwrap_or(reactor.config.settings.animate)
+            && !(setting.is_none() && power::is_low_power_mode_enabled())
+    }
+
     pub(super) fn apply_layout(
         reactor: &mut Reactor,
         space: SpaceId,
@@ -1065,18 +1082,20 @@ impl AnimationManager {
         skip_wid: Option<WindowId>,
         bounds: Option<ScrollingDisplayBounds>,
     ) -> bool {
-        match presentation {
-            Presentation::Animated | Presentation::Resize => Self::animate_layout(
-                reactor,
-                space,
-                layout,
-                presentation == Presentation::Resize,
-                skip_wid,
-                bounds,
-            ),
-            Presentation::WorkspaceSwitch | Presentation::Instant | Presentation::Force => {
-                Self::instant_layout(reactor, space, layout, skip_wid, bounds, presentation)
+        let animate = Self::should_animate(reactor, space);
+        let active_gesture = reactor
+            .viewport_gesture
+            .as_ref()
+            .is_some_and(|session| !session.released && session.context.space == space);
+        if presentation == Presentation::Animated && (animate || active_gesture) {
+            Self::animate_layout(reactor, space, layout, animate, skip_wid, bounds)
+        } else {
+            let changed =
+                Self::instant_layout(reactor, space, layout, skip_wid, bounds, presentation);
+            if active_gesture && presentation == Presentation::Resize {
+                let _ = reactor.present_camera(space, animate, None, skip_wid, bounds);
             }
+            changed
         }
     }
 
@@ -1084,14 +1103,10 @@ impl AnimationManager {
         reactor: &mut Reactor,
         space: SpaceId,
         layout: &[(WindowId, CGRect)],
-        is_resize: bool,
+        animate_camera: bool,
         skip_wid: Option<WindowId>,
         bounds: Option<ScrollingDisplayBounds>,
     ) -> bool {
-        let setting = reactor.layout_manager.layout_engine.layout_specific_animate_settings(space);
-        let animate_camera = !is_resize
-            && setting.unwrap_or(reactor.config.settings.animate)
-            && !(setting.is_none() && power::is_low_power_mode_enabled());
         let presentation = reactor.present_camera(space, animate_camera, None, skip_wid, bounds);
         let camera = presentation.is_some();
         let presented = presentation.unwrap_or_default();
@@ -1159,7 +1174,8 @@ impl AnimationManager {
             }));
             let resize_already_at_target =
                 write.is_interactive_resize() && current_frame.same_as(target_frame);
-            if is_active && !write.needs_full_retry() && !resize_already_at_target {
+            if animate_camera && is_active && !write.needs_full_retry() && !resize_already_at_target
+            {
                 trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
                 anim.add_window(&handle, wid, current_frame, target_frame, txid);
             } else {
@@ -1217,6 +1233,11 @@ impl AnimationManager {
         presentation: Presentation,
     ) -> bool {
         let force_frames = presentation == Presentation::Force;
+        let position_when_same_size = matches!(
+            presentation,
+            Presentation::WorkspaceSwitch | Presentation::Resize
+        );
+        reactor.stop_camera(space);
         reactor.cancel_window_presentations(
             layout
                 .iter()
@@ -1225,8 +1246,12 @@ impl AnimationManager {
                 .collect(),
         );
         let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
-        let mut per_app: HashMap<(pid_t, bool), _> = HashMap::default();
+        let mut per_app: HashMap<
+            (pid_t, bool),
+            (Vec<(WindowId, CGRect, bool)>, Vec<(WindowId, CGRect)>),
+        > = HashMap::default();
         let mut any_frame_changed = false;
+        let mut any_grow = false;
 
         for &(wid, target_frame) in layout {
             if skip_wid == Some(wid) {
@@ -1261,68 +1286,67 @@ impl AnimationManager {
                 "Instant workspace positioning"
             );
 
-            let size_unchanged = !force_frames
-                && !write.needs_full_retry()
-                && write.target().is_none()
-                && current_frame.size.same_as(target_frame.size);
-            window.frame_monotonic = target_frame;
-            let (frames, positions) = per_app
-                .entry((wid.pid, constrained))
-                .or_insert_with(|| (Vec::new(), Vec::new()));
-            if presentation == Presentation::WorkspaceSwitch && size_unchanged {
+            let (frames, positions) = per_app.entry((wid.pid, constrained)).or_default();
+            if position_when_same_size && write.covers_size(target_frame.size, current_frame.size) {
+                window.frame_monotonic = CGRect::new(target_frame.origin, current_frame.size);
                 positions.push((wid, target_frame));
             } else {
-                frames.push((wid, target_frame));
+                let grows = target_frame.size.width > current_frame.size.width + 0.5
+                    || target_frame.size.height > current_frame.size.height + 0.5;
+                any_grow |= grows;
+                window.frame_monotonic = target_frame;
+                frames.push((wid, target_frame, grows));
             }
         }
 
-        for ((pid, constrained), (frames, positions)) in per_app {
+        let mut batches = [Vec::new(), Vec::new()];
+        let (full_slot, pos_slot) = if presentation == Presentation::Resize && any_grow {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        for ((pid, constrained), (mut frames, positions)) in per_app {
             let Some(app_state) = reactor.apps.get(&pid) else {
                 debug!(?pid, "Skipping layout update for app - app no longer exists");
                 continue;
             };
-
             let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| constrained));
-
             let txid = reactor.window_tx_store.next_id();
-            for wid in frames.iter().map(|(wid, _)| wid).chain(positions.iter().map(|(wid, _)| wid))
-            {
-                if let Some(window) = reactor.windows.window(*wid)
-                    && let Some(wsid) = window.info.sys_id
-                {
-                    reactor.window_tx_store.insert(wsid, txid, window.frame_monotonic);
-                }
+            if presentation == Presentation::Resize {
+                frames.sort_by_key(|&(_, _, grows)| !grows);
             }
-            let requests = [
-                (!positions.is_empty()).then(|| {
+            if !frames.is_empty() {
+                let list: Vec<_> = frames.into_iter().map(|(wid, frame, _)| (wid, frame)).collect();
+                for &(wid, frame) in &list {
+                    if let Some(wsid) = reactor.windows.window(wid).and_then(|w| w.info.sys_id) {
+                        reactor.window_tx_store.insert(wsid, txid, frame);
+                    }
+                }
+                batches[full_slot].push((
+                    handle.clone(),
+                    Request::SetWindowFrames(list, txid, FrameMode::Full, true, Default::default()),
+                ));
+            }
+            if !positions.is_empty() {
+                for &(wid, frame) in &positions {
+                    if let Some(wsid) = reactor.windows.window(wid).and_then(|w| w.info.sys_id) {
+                        reactor.window_tx_store.insert_position(wsid, txid, frame);
+                    }
+                }
+                batches[pos_slot].push((
+                    handle,
                     Request::SetWindowFrames(
                         positions,
                         txid,
                         FrameMode::Position,
                         true,
                         Default::default(),
-                    )
-                }),
-                (!frames.is_empty()).then(|| {
-                    Request::SetWindowFrames(
-                        frames,
-                        txid,
-                        FrameMode::Full,
-                        true,
-                        Default::default(),
-                    )
-                }),
-            ];
-            for request in requests.into_iter().flatten() {
-                if let Err(e) = handle.send(request) {
-                    debug!(
-                        ?pid,
-                        ?e,
-                        "Failed to send instant layout request - app may have quit"
-                    );
-                    break;
-                }
+                    ),
+                ));
             }
+        }
+        for (handle, request) in batches.into_iter().flatten() {
+            let _ = handle.send(request);
         }
 
         any_frame_changed

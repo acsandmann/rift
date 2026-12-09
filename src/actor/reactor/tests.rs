@@ -325,6 +325,14 @@ fn scrolling_resize_places_the_new_geometry_on_the_first_frame() {
             apps.windows[&right].frame.origin.x
         );
         assert_eq!(apps.windows[&right].frame.max().x, screen.max().x);
+        let neighbor = if selected == left { right } else { left };
+        let wsid = reactor.windows.window(neighbor).unwrap().info.sys_id.unwrap();
+        let target = apps.windows[&neighbor].frame;
+        let snapped = CGRect::new(target.origin, CGSize::new(target.size.width, 990.));
+        let tx = reactor.window_tx_store.begin(wsid, Some(target));
+        reactor.window_tx_store.acknowledge(wsid, tx, snapped);
+        reactor.windows.window_mut(neighbor).unwrap().frame_monotonic = snapped;
+        apps.windows.get_mut(&neighbor).unwrap().frame = snapped;
 
         let (sender, receiver) = super::animation::AnimationSender::channel();
         reactor.animation_tx = Some(sender);
@@ -335,6 +343,20 @@ fn scrolling_resize_places_the_new_geometry_on_the_first_frame() {
         }
         presenter.tick_at(Instant::now());
         let requests = apps.requests();
+        assert!(requests.iter().all(|r| !matches!(
+            r,
+            Request::BeginWindowAnimation(..)
+                | Request::EndWindowAnimation(..)
+                | Request::InteractiveFramesPending(..)
+        )));
+        let find = |wid, mode| {
+            requests.iter().position(|r| matches!(r, Request::SetWindowFrames(fs, _, m, true, _) if *m == mode && fs.iter().any(|(id, _)| *id == wid)))
+        };
+        assert_eq!(
+            find(neighbor, FrameMode::Position).unwrap() < find(selected, FrameMode::Full).unwrap(),
+            width < 500.,
+            "unexpected resize batch ordering: {requests:?}"
+        );
         for request in &requests {
             if let Request::SetWindowFrames(frames, _, FrameMode::Full, ..) = request {
                 for &(window, frame) in frames {
@@ -14129,7 +14151,9 @@ fn overview_activation_arranges_and_focuses_under_cover() {
         assert!(
             animation_rx.commands.try_iter().all(|message| !matches!(
                 message,
-                super::animation::Message::Camera(_) | super::animation::Message::Replace(_)
+                super::animation::Message::Camera(_)
+                    | super::animation::Message::Replace(_)
+                    | super::animation::Message::SkipToEnd(_)
             )),
             "late focus completion must place the final viewport without another scroll"
         );

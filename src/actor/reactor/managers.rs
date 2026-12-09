@@ -310,6 +310,8 @@ impl Reactor {
             };
             let mut parked = Vec::new();
             if has_windows {
+                let finish_scrolling = presentation != Presentation::Animated
+                    || !AnimationManager::should_animate(self, space);
                 let layout = &mut self.layout_manager;
                 let windows = &self.windows;
                 let display_uuid = screen.display_uuid_opt();
@@ -330,7 +332,7 @@ impl Reactor {
                     parking,
                     all_screen_frames,
                     collect_groups.then_some(&mut update.groups),
-                    matches!(presentation, Presentation::Instant | Presentation::Force),
+                    finish_scrolling,
                     |wid, location, target| {
                         if Some(wid) == skip_wid
                             || !windows.can_place_window(wid)

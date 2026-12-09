@@ -840,13 +840,13 @@ fn write_frame(
     };
     let mut failed = FrameWrites::default();
     if writes.size
-        && let Some(origin) = elem.scrolling_bounds().and_then(|bounds| {
-            bounds.resize_origin(current).or_else(|| bounds.resize_origin(target))
-        })
+        && let Some(bounds) = elem.scrolling_bounds()
+        && let Some(origin) = bounds.pre_resize_origin(current, target)
     {
-        // Keep an origin independent of the unknown accepted width until readback.
-        failed.position = failed_with(elem.set_position(origin));
-        target.origin = origin;
+        if let Some(origin) = origin {
+            failed.position = failed_with(elem.set_position(origin));
+            target.origin = origin;
+        }
         writes.position = false;
     }
     if writes.position && writes.size && grows && shrinks {
@@ -2710,6 +2710,53 @@ mod frame_tests {
 
     fn reconcile(window: &FakeWindow, target: CGRect) -> Result<CGRect, AxError> {
         reconcile_frame(window, window.frame.get(), target, FrameMode::Full, || {})
+    }
+
+    #[test]
+    fn scrolling_resize_does_not_teleport_visible_window_to_screen_edge() {
+        let screen = rect(0., 0., 1440., 900.);
+        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
+        let dual = FrameAuthority(
+            None,
+            ScrollingDisplayBounds::for_screen(screen, [rect(1440., 0., 1440., 900.)]),
+        );
+        for (authority, from, to, check_right) in [
+            (
+                &single,
+                rect(700., 0., 900., 800.),
+                rect(700., 0., 800., 800.),
+                false,
+            ),
+            (
+                &single,
+                rect(-100., 0., 900., 800.),
+                rect(0., 0., 950., 800.),
+                false,
+            ),
+            (
+                &dual,
+                rect(700., 0., 740., 800.),
+                rect(640., 0., 800., 800.),
+                true,
+            ),
+        ] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                ..Default::default()
+            };
+            let target = AuthorizedFrameTarget { target: &window, authority };
+            assert_eq!(
+                reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
+                to
+            );
+            assert!(
+                window.placements.borrow().iter().all(|f| {
+                    f.origin.x == to.origin.x && (!check_right || f.max().x <= screen.max().x)
+                }),
+                "unexpected intermediate jump: {:?}",
+                window.placements.borrow()
+            );
+        }
     }
 
     #[test]

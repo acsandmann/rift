@@ -47,17 +47,38 @@ impl ScrollingDisplayBounds {
         Some(bounds)
     }
 
-    pub(crate) fn resize_origin(self, frame: CGRect) -> Option<CGPoint> {
-        (frame.origin.x < self.screen.origin.x || frame.max().x > self.screen.max().x).then_some(
-            CGPoint::new(
-                if self.right {
-                    self.screen.origin.x
-                } else {
-                    self.screen.max().x - HiddenWindowPlacement::REVEAL_PX
-                },
-                self.screen.origin.y,
-            ),
-        )
+    pub(crate) fn pre_resize_origin(
+        self,
+        current: CGRect,
+        target: CGRect,
+    ) -> Option<Option<CGPoint>> {
+        let w = current.size.width.max(target.size.width);
+        let safe = |x: f64| {
+            x >= self.screen.origin.x
+                && x < self.screen.max().x
+                && (!self.right || x + w <= self.screen.max().x)
+        };
+        match (safe(current.origin.x), safe(target.origin.x)) {
+            (true, true) => None,
+            (false, true) => Some(Some(target.origin)),
+            (true, false) => Some(None),
+            (false, false) => Some(Some(if self.right {
+                self.screen.origin
+            } else if current.max().x
+                <= self.screen.origin.x + HiddenWindowPlacement::REVEAL_PX + 1.0
+            {
+                CGPoint::new(
+                    self.screen.max().x - HiddenWindowPlacement::REVEAL_PX,
+                    self.screen.origin.y,
+                )
+            } else {
+                let y = current.origin.y.clamp(
+                    self.screen.origin.y,
+                    (self.screen.max().y - current.size.height).max(self.screen.origin.y),
+                );
+                CGPoint::new(self.screen.origin.x, y)
+            })),
+        }
     }
 
     pub(crate) fn apply(self, mut frame: CGRect) -> CGRect {

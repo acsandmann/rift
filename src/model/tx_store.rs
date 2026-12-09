@@ -21,7 +21,7 @@ impl TransactionId {
 enum FrameWrite {
     #[default]
     Idle,
-    Pending(CGRect),
+    Pending(CGRect, bool),
     InteractiveResize(CGRect),
     Failed,
     Settled {
@@ -39,7 +39,7 @@ pub struct TxRecord {
 impl TxRecord {
     pub fn target(self) -> Option<CGRect> {
         match self.write {
-            FrameWrite::Pending(frame) | FrameWrite::InteractiveResize(frame) => Some(frame),
+            FrameWrite::Pending(frame, _) | FrameWrite::InteractiveResize(frame) => Some(frame),
             _ => None,
         }
     }
@@ -47,10 +47,25 @@ impl TxRecord {
     pub fn covers(self, desired: CGRect, current: CGRect) -> bool {
         match self.write {
             FrameWrite::Idle => current.same_as(desired),
-            FrameWrite::Pending(target) => target.same_as(desired),
+            FrameWrite::Pending(target, _) => target.same_as(desired),
             FrameWrite::InteractiveResize(_) | FrameWrite::Failed => false,
             FrameWrite::Settled { target, observed } => {
                 target.same_as(desired) && observed.same_as(current)
+            }
+        }
+    }
+
+    pub fn covers_size(
+        self,
+        desired: objc2_core_foundation::CGSize,
+        current: objc2_core_foundation::CGSize,
+    ) -> bool {
+        match self.write {
+            FrameWrite::Idle => current.same_as(desired),
+            FrameWrite::Pending(target, pos_only) => pos_only && target.size.same_as(desired),
+            FrameWrite::InteractiveResize(_) | FrameWrite::Failed => false,
+            FrameWrite::Settled { target, observed } => {
+                target.size.same_as(desired) && observed.size.same_as(current)
             }
         }
     }
@@ -91,7 +106,10 @@ impl WindowTxStore {
     }
 
     pub fn begin(&self, id: WindowServerId, target: Option<CGRect>) -> TransactionId {
-        self.begin_write(id, target.map_or(FrameWrite::Idle, FrameWrite::Pending))
+        self.begin_write(
+            id,
+            target.map_or(FrameWrite::Idle, |t| FrameWrite::Pending(t, false)),
+        )
     }
 
     /// Drag samples have no AX readback and cannot satisfy a layout write.
@@ -109,7 +127,14 @@ impl WindowTxStore {
     pub fn insert(&self, id: WindowServerId, txid: TransactionId, target: CGRect) {
         self.0.records.insert(id, TxRecord {
             txid,
-            write: FrameWrite::Pending(target),
+            write: FrameWrite::Pending(target, false),
+        });
+    }
+
+    pub fn insert_position(&self, id: WindowServerId, txid: TransactionId, target: CGRect) {
+        self.0.records.insert(id, TxRecord {
+            txid,
+            write: FrameWrite::Pending(target, true),
         });
     }
 
@@ -147,7 +172,8 @@ impl WindowTxStore {
     pub fn acknowledge(&self, id: WindowServerId, txid: TransactionId, observed: CGRect) {
         if let Some(mut record) = self.0.records.get_mut(&id)
             && record.txid == txid
-            && let FrameWrite::Pending(target) | FrameWrite::Settled { target, .. } = record.write
+            && let FrameWrite::Pending(target, _) | FrameWrite::Settled { target, .. } =
+                record.write
         {
             record.write = FrameWrite::Settled { target, observed };
         }
