@@ -7,8 +7,8 @@ use cgs::{CGPoint, CGRect, CGSize, Insets, Ui};
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSButton, NSControl, NSPopUpButton, NSSegmentedControl,
-    NSSlider, NSSwitch, NSTableView, NSView,
+    NSAccessibility, NSApplication, NSButton, NSControl, NSPopUpButton, NSScrollView,
+    NSScrollerStyle, NSSegmentedControl, NSSlider, NSSwitch, NSTableView, NSView,
 };
 
 use super::*;
@@ -461,21 +461,30 @@ pub fn run(ui: Ui) {
             }
             let window = settings.window.ns_window();
             let content = window.contentView().unwrap();
-            // Switching layouts never resizes the window, even at its smallest useful size.
-            for size in [CGSize::new(700.0, 420.0), CGSize::new(760.0, 500.0)] {
-                window.setContentSize(size);
-                content.layoutSubtreeIfNeeded();
-                let frame = window.frame();
-                for (title, _) in pages::layouts().iter().chain(pages::layouts()) {
-                    unsafe { tile(root, title).unwrap().performClick(None) };
+            let scroll = find::<NSScrollView>(root).unwrap();
+            let original_style = scroll.scrollerStyle();
+            for style in [NSScrollerStyle::Legacy, NSScrollerStyle::Overlay] {
+                scroll.setScrollerStyle(style);
+                for size in [CGSize::new(700.0, 420.0), CGSize::new(760.0, 500.0)] {
+                    window.setContentSize(size);
                     content.layoutSubtreeIfNeeded();
-                    assert_eq!(
-                        window.frame(),
-                        frame,
-                        "{title} keeps the window size at {size:?}"
-                    );
+                    // Let AppKit clamp the narrow request to the window's minimum width.
+                    window.displayIfNeeded();
+                    let frame = window.frame();
+                    assert_eq!(scroll.scrollerStyle(), style);
+                    for (title, _) in pages::layouts().iter().chain(pages::layouts()) {
+                        unsafe { tile(root, title).unwrap().performClick(None) };
+                        content.layoutSubtreeIfNeeded();
+                        window.displayIfNeeded();
+                        assert_eq!(
+                            window.frame(),
+                            frame,
+                            "{title} keeps the window frame with {style:?} scroll bars at {size:?}"
+                        );
+                    }
                 }
             }
+            scroll.setScrollerStyle(original_style);
             window.setContentSize(CGSize::new(880.0, 660.0));
             content.layoutSubtreeIfNeeded();
             let frame = settings.window.ns_window().frame();
