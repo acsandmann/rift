@@ -1478,6 +1478,7 @@ impl LayoutEngine {
         for window in original.difference(&desired) {
             system.update(WindowChange::Remove(*window));
         }
+        state.ensure_active(size, &mut system);
         for layout in state.all_layouts() {
             for &window in &ordered {
                 if !system.contains_window(layout, window) {
@@ -1489,7 +1490,6 @@ impl LayoutEngine {
         for &window in &ordered {
             system.set_window_participation(window, !windows.is_temporarily_unavailable(window));
         }
-        state.ensure_active(size, &mut system);
         if let Some(focused) = self.focused_window.filter(|window| desired.contains(window))
             && let Some(layout) = state.active()
         {
@@ -4028,6 +4028,11 @@ mod tests {
 
     #[test]
     fn bsp_admissions_advance_insertion_while_native_focus_stays_put() {
+        assert_bsp_admission_frames(CGSize::new(1920.0, 1080.0), CGSize::new(960.0, 1080.0));
+        assert_bsp_admission_frames(CGSize::new(1080.0, 1920.0), CGSize::new(1080.0, 960.0));
+    }
+
+    fn assert_bsp_admission_frames(size: CGSize, first_tile: CGSize) {
         let settings = LayoutSettings {
             mode: LayoutMode::Bsp,
             ..Default::default()
@@ -4035,13 +4040,11 @@ mod tests {
         let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
         let mut store = WindowStore::default();
         let space = SpaceId::new(91);
-        let size = CGSize::new(1200.0, 800.0);
         let screen = CGRect::new(CGPoint::ZERO, size);
         let gaps = &settings.gaps;
         let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, size));
         let owner = engine.workspaces.active_workspace(space).unwrap();
         let focused = WindowId::new(1, 1);
-        let mut focused_frame = None;
         for index in 1..=4 {
             let window = WindowId::new(1, index);
             store.insert_window(window, live_window(size));
@@ -4056,7 +4059,7 @@ mod tests {
                     .find(|(wid, _)| *wid == focused)
                     .unwrap()
                     .1;
-                assert_eq!(*focused_frame.get_or_insert(frame), frame);
+                assert_eq!(frame, CGRect::new(CGPoint::ZERO, first_tile));
             }
         }
         assert_eq!(engine.focused_window(), Some(focused));

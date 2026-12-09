@@ -1,4 +1,4 @@
-use objc2_core_foundation::{CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Serialize};
 use slotmap::{Key, KeyData, SlotMap};
 
@@ -155,7 +155,7 @@ impl LeafMembers {
 struct LayoutState {
     root: NodeId,
     #[serde(skip)]
-    split_area: Option<(CGRect, [f64; 2])>,
+    split_area: (CGRect, Option<[f64; 2]>),
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -677,6 +677,18 @@ impl BspLayoutSystem {
         self.split_by_aspect_ratio = enabled;
     }
 
+    pub(in crate::layout_engine) fn set_viewport(
+        &mut self,
+        layout: LayoutId,
+        size: CGSize,
+        resized: bool,
+    ) {
+        let state = &mut self.layouts[layout];
+        if resized || state.split_area.1.is_none() {
+            state.split_area = (CGRect::new(CGPoint::ZERO, size), None);
+        }
+    }
+
     pub(in crate::layout_engine) fn prepare_split_area(
         &mut self,
         layout: LayoutId,
@@ -684,10 +696,10 @@ impl BspLayoutSystem {
         gaps: &crate::common::config::GapSettings,
     ) {
         if let Some(state) = self.layouts.get_mut(layout) {
-            state.split_area = Some((compute_tiling_area(screen, gaps), [
-                gaps.inner.vertical,
-                gaps.inner.horizontal,
-            ]));
+            state.split_area = (
+                compute_tiling_area(screen, gaps),
+                Some([gaps.inner.vertical, gaps.inner.horizontal]),
+            );
         }
     }
 
@@ -765,8 +777,9 @@ impl BspLayoutSystem {
         node: NodeId,
         constraints: &HashMap<WindowId, WindowLayoutConstraints>,
     ) -> Orientation {
+        let (area, gaps) = state.split_area;
         if self.split_by_aspect_ratio
-            && let Some((area, gaps)) = state.split_area
+            && let Some(gaps) = gaps
         {
             let prepared = self.prepare_geometry(state.root, constraints, gaps);
             let slot = self.tile_slot(node, area, &prepared, gaps);
@@ -790,10 +803,11 @@ impl BspLayoutSystem {
                 )
             })
             .count();
-        if visible_splits % 2 == 0 {
-            Orientation::Horizontal
-        } else {
+        let portrait = area.size.height > area.size.width;
+        if portrait == (visible_splits % 2 == 0) {
             Orientation::Vertical
+        } else {
+            Orientation::Horizontal
         }
     }
 
@@ -952,7 +966,8 @@ impl BspLayoutSystem {
         constraints: &HashMap<WindowId, WindowLayoutConstraints>,
     ) -> Option<[f32; 2]> {
         let state = self.layouts[layout];
-        let (area, gaps) = state.split_area.filter(|_| !constraints.is_empty())?;
+        let (area, gaps) = state.split_area;
+        let gaps = gaps.filter(|_| !constraints.is_empty())?;
         let prepared = self.prepare_geometry(state.root, constraints, gaps);
         prepared.get(&children[0])?;
         prepared.get(&children[1])?;
@@ -1141,8 +1156,6 @@ fn split_slots(
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::CGPoint;
-
     use super::*;
 
     fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
@@ -1398,7 +1411,10 @@ impl LayoutSystem for BspLayoutSystem {
 
     fn create_layout(&mut self) -> LayoutId {
         let leaf = self.make_leaf(None);
-        let state = LayoutState { root: leaf, split_area: None };
+        let state = LayoutState {
+            root: leaf,
+            split_area: Default::default(),
+        };
         self.layouts.insert(state)
     }
 

@@ -1,7 +1,7 @@
 use objc2_core_foundation::CGSize;
 use serde::{Deserialize, Serialize};
 
-use super::{LayoutId, LayoutSystem};
+use super::{LayoutId, LayoutSystem, LayoutSystemKind};
 use crate::common::collections::HashMap;
 
 /// One logical arrangement follows its workspace between viewports.
@@ -88,20 +88,23 @@ impl WorkspaceLayoutState {
         self.layout.into_iter().chain(self.obsolete.iter().copied())
     }
 
-    pub(crate) fn ensure_active(&mut self, size: CGSize, tree: &mut impl LayoutSystem) {
+    pub(crate) fn ensure_active(&mut self, size: CGSize, tree: &mut LayoutSystemKind) -> LayoutId {
         for old in self.obsolete.drain(..) {
             tree.remove_layout(old);
         }
-        self.layout.get_or_insert_with(|| tree.create_layout());
+        let layout = *self.layout.get_or_insert_with(|| tree.create_layout());
+        if let LayoutSystemKind::Bsp(bsp) = tree {
+            bsp.set_viewport(layout, size, self.active_size != size.into());
+        }
         self.active_size = size.into();
+        layout
     }
 
-    pub(crate) fn replace(&mut self, layout: LayoutId) {
-        if self.layout.is_none() {
-            self.active_size = Size::from(CGSize::new(1000.0, 1000.0));
-        }
-        self.layout = Some(layout);
+    pub(crate) fn replace(&mut self, tree: &mut LayoutSystemKind) -> LayoutId {
+        let size = self.active_size().unwrap_or(CGSize::new(1000.0, 1000.0));
+        self.layout = None;
         self.obsolete.clear();
+        self.ensure_active(size, tree)
     }
 
     pub(crate) fn validate(&self, tree: &impl LayoutSystem) -> Result<(), String> {

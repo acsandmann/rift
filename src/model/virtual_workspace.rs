@@ -14,7 +14,7 @@ use crate::common::config::{
 use crate::common::log::trace_misc;
 use crate::layout_engine::systems::{self, LayoutSystemKind};
 use crate::layout_engine::workspaces::WorkspaceLayoutState;
-use crate::layout_engine::{Direction, LayoutId, LayoutSystem};
+use crate::layout_engine::{Direction, LayoutId};
 use crate::model::WindowStore;
 use crate::model::app_rules::{AppRuleDecision, AppRuleEffects, AppRuleRejection, AppRuleResult};
 use crate::sys::screen::SpaceId;
@@ -274,9 +274,7 @@ impl VirtualWorkspace {
     ) -> LayoutId {
         self.layout_mode = mode;
         self.layout_system = Self::create_layout_system(mode, settings);
-        let layout = self.layout_system.create_layout();
-        self.layout_state.replace(layout);
-        layout
+        self.layout_state.replace(&mut self.layout_system)
     }
 
     pub fn layout_mode(&self) -> LayoutMode { self.layout_mode }
@@ -341,10 +339,16 @@ impl VirtualWorkspace {
     /// A restore replaces layout contents, not the workspace's identity: name, native owner and
     /// home are current-session state that an old snapshot must not overwrite.
     pub(crate) fn restore_contents(&mut self, saved: Self) {
+        let size = self.layout_state.active_size();
         self.last_focused = saved.last_focused;
         self.layout_system = saved.layout_system;
         self.layout_mode = saved.layout_mode;
         self.layout_state = saved.layout_state;
+        if self.layout_mode == LayoutMode::Bsp
+            && let Some(saved_size) = self.layout_state.active_size()
+        {
+            self.ensure_layout_for_size(size.unwrap_or(saved_size));
+        }
     }
 
     pub fn set_last_focused(&mut self, window_id: Option<WindowId>) {
