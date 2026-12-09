@@ -758,7 +758,7 @@ fn layout_help(ui: &Ui) -> HelpButton {
                 .push(SectionTitle::new(&ui, "Layouts"))
                 .push(WrappingLabel::new(&ui, "Workspaces without their own layout use the Default layout, chosen in the toolbar. Clicking a layout shows its settings without changing the default."))
                 .push(WrappingLabel::new(&ui, "Shared settings apply to every layout. A layout can choose its own new-window position, and a display can override spacing and scrolling column widths."))
-                .push(Link::new(&ui, "Layout documentation", "https://acsandmann.github.io/rift-docs/layouts/"));
+                .push(Link::new(&ui, "Layout documentation", "https://rift.software/layouts/"));
             content.width(320.0);
             HelpPopover::with_content(&ui, content)
         });

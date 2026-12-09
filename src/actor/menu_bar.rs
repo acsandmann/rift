@@ -343,7 +343,7 @@ impl Menu {
                 Self::open_path_or_url("https://github.com/acsandmann/rift");
             }
             MenuAction::OpenDocumentation => {
-                Self::open_path_or_url("https://acsandmann.github.io/rift-docs/");
+                Self::open_path_or_url("https://rift.software/");
             }
             MenuAction::OpenMatrix => {
                 Self::open_path_or_url("https://matrix.to/#/#rift:matrix.org");

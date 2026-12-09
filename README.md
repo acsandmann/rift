@@ -41,7 +41,7 @@
 - performant animations <sup>(as seen in the [demo](#rift))</sup>
 - trackpad gestures for switching workspaces<sup>(just like native macOS)</sup> and resizing/moving windows
 - hot reloadable configuration
-- mach port based IPC for communicating with rift from <a href="https://acsandmann.github.io/rift-docs/ecosystem/plugins/">third-party programs</a> (sketchybar, etc)
+- mach port based IPC for communicating with rift from <a href="https://rift.software/ecosystem/plugins/">third-party programs</a> (sketchybar, etc)
 - works with "Displays have separate Spaces" enabled (unlike all other major WMs)
 
 ## quick start
@@ -67,5 +67,5 @@ Aerospace worked well for me, but I missed animations and the ability to use ful
 
 <!---------------------------------------------------------------------------->
 
-[config_link]: https://acsandmann.github.io/rift-docs/reference/configuration/
-[quick_start]: https://acsandmann.github.io/rift-docs/quick-start/
+[config_link]: https://rift.software/reference/configuration/
+[quick_start]: https://rift.software/quick-start/

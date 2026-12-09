@@ -230,11 +230,7 @@ fn about_updates(ui: &Ui, env: &Rc<Env>) -> Section {
 
 fn about_resources(ui: &Ui) -> Section {
     const RESOURCES: [(&str, &str, &str); 4] = [
-        (
-            "Documentation",
-            "book",
-            "https://acsandmann.github.io/rift-docs/",
-        ),
+        ("Documentation", "book", "https://rift.software/"),
         (
             "Release Notes",
             "clock.arrow.circlepath",
