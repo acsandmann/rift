@@ -809,9 +809,9 @@ dependencies = [
 
 [[package]]
 name = "multitouch"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6efddeac278500280a08c003d0c981ae85715c475f3bda26785b0d6941531476"
+checksum = "d249fb796070405f67e5666e93e7092c86d48be2cfd3dff8294865c309efdd6f"
 dependencies = [
  "objc2-core-foundation",
 ]

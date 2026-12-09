@@ -2008,8 +2008,8 @@ impl Reactor {
                         intent_changed = true;
                     }
                 }
-                intent_changed |= self.drag_manager.actor.motion(motion);
-                if intent_changed {
+                let outcome = self.drag_manager.actor.motion(motion);
+                if intent_changed || outcome.preview_changed {
                     self.resolve_drag_preview();
                 }
                 let Some((window, new_frame)) = self.drag_manager.actor.interactive_update() else {
@@ -2017,6 +2017,12 @@ impl Reactor {
                 };
                 if source.is_some_and(|source| source.last_frame != new_frame) {
                     self.write_window_frame(window, new_frame, true, None);
+                }
+                if let Some(haptic) = outcome.haptic
+                    && !cfg!(test)
+                    && !self.refreshes_blocked()
+                {
+                    let _ = crate::sys::haptics::perform_haptic(haptic);
                 }
                 return Ok(());
             }
@@ -2061,7 +2067,15 @@ impl Reactor {
                     MouseAction::Move => ModifierDrag::Move(
                         self.move_drag_scene(&source, DragKind::ModifierMove).unwrap_or_default(),
                     ),
-                    MouseAction::Resize => ModifierDrag::Resize { min, max },
+                    MouseAction::Resize => {
+                        // Keep the same centerlines throughout an anchored resize.
+                        let screen_midpoint = space
+                            .and_then(|space| self.space_state.screen_by_space(space))
+                            .or_else(|| self.screen_for_point(frame.mid()))
+                            .or_else(|| self.screen_for_point(point))
+                            .map(|screen| screen.frame.mid());
+                        ModifierDrag::Resize { min, max, screen_midpoint }
+                    }
                     MouseAction::None => return Ok(()),
                 };
                 self.drag_manager.actor.begin_modifier(source, button, point, action);

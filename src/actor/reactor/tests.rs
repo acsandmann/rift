@@ -2702,7 +2702,11 @@ fn begin_test_modifier_resize(
         },
         MouseButton::Right,
         anchor,
-        ModifierDrag::Resize { min, max: CGSize::ZERO },
+        ModifierDrag::Resize {
+            min,
+            max: CGSize::ZERO,
+            screen_midpoint: None,
+        },
     );
 }
 
