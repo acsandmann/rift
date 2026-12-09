@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use objc2_app_kit::{NSEvent, NSEventType, NSWorkspace};
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGRect,
+};
 use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation as CGTapLoc, CGEventTapOptions as CGTapOpt,
-    CGEventTapProxy, CGEventType,
+    CGEventTapProxy, CGEventType, CGSessionCopyCurrentDictionary,
 };
 use tracing::{debug, error, trace, warn};
 
@@ -49,6 +51,7 @@ pub enum Request {
     HideOnFocus,
     EnforceHidden,
     SpaceStateUpdated(ForwardedSpaceState, CoordinateConverter),
+    SetSessionOnConsole(bool),
     SetEventProcessing(bool),
     SetFocusFollowsMouseEnabled(bool),
     EnableHotkeys,
@@ -94,6 +97,7 @@ pub struct Input {
     requests_rx: Option<Receiver>,
     state: RefCell<State>,
     event_mask: Cell<CGEventMask>,
+    session_on_console: Cell<bool>,
     mission_control_active: Cell<bool>,
     activate_on_hotkey_release: Cell<bool>,
     overview_hotkey: Cell<Option<OverviewHotkey>>,
@@ -194,8 +198,19 @@ unsafe fn drop_input_ctx(ptr: *mut std::ffi::c_void) {
     unsafe { drop(Box::from_raw(ptr as *mut CallbackCtx)) };
 }
 
+fn session_is_on_console() -> Option<bool> {
+    let dict = CGSessionCopyCurrentDictionary()?;
+    // SAFETY: The session dictionary has CFString keys and CFType values.
+    let dict = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(dict) };
+    let value = dict.get(&CFString::from_static_str("kCGSSessionOnConsoleKey"))?;
+    Some(value.downcast::<CFBoolean>().ok()?.as_bool())
+}
+
 impl Input {
     fn desired_event_mask(&self) -> CGEventMask {
+        if !self.session_on_console.get() {
+            return 0;
+        }
         let state = self.state.borrow();
         let disable_hotkey = self.disable_hotkey.borrow();
         let keyed_disable =
@@ -353,6 +368,7 @@ impl Input {
             requests_rx: Some(requests_rx),
             state: RefCell::new(state),
             event_mask: Cell::new(0),
+            session_on_console: Cell::new(true),
             mission_control_active: Cell::new(false),
             activate_on_hotkey_release: Cell::new(
                 config.settings.ui.mission_control.activate_on_hotkey_release,
@@ -393,6 +409,7 @@ impl Input {
 
         let this = Box::new(self);
 
+        this.session_on_console.set(session_is_on_console().unwrap_or(true));
         this.rebuild_event_tap_mask_if_needed(&recovery_tx);
         let _gesture_monitor = this.gesture_control.start(this.events_tx.clone());
 
@@ -484,6 +501,14 @@ impl Input {
         let mut should_rebuild_mask = false;
         let mut state = self.state.borrow_mut();
         match request {
+            Request::SetSessionOnConsole(on_console) => {
+                drop(state);
+                if self.session_on_console.replace(on_console) != on_console {
+                    self.reconcile_after_tap_reenabled();
+                    self.rebuild_event_tap_mask_if_needed(recovery_tx);
+                }
+                return;
+            }
             Request::ReleaseMissionControl => {
                 self.overview_hotkey.set(None);
                 self.mission_control_tx.borrow_mut().take();
@@ -725,7 +750,7 @@ impl Input {
         state.captured_button = None;
         self.events_tx.send(Event::DragCancel);
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
-        debug!(?flags, "Event tap was re-enabled; reconciling pressed keys");
+        debug!(?flags, "Reconciling pressed keys after an input interruption");
         state.reconcile_after_event_tap_reenabled(flags);
         drop(state);
         self.refresh_disable_hotkey_state(&mut self.state.borrow_mut());
@@ -2160,6 +2185,10 @@ mod tests {
         *input.disable_hotkey.borrow_mut() =
             Some(Hotkey::new(Modifiers::empty(), KeyCode::ShiftLeft));
         assert_eq!(input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0), 0);
+
+        let (recovery_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        input.on_request(Request::SetSessionOnConsole(false), &recovery_tx);
+        assert_eq!(input.desired_event_mask(), 0);
     }
 
     #[test]

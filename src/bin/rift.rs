@@ -346,7 +346,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     );
 
     let notification_center =
-        NotificationCenter::new(wm_controller_sender.clone(), spaces_tx.clone());
+        NotificationCenter::new(wm_controller_sender.clone(), spaces_tx.clone(), input_tx.clone());
 
     let process_actor = ProcessActor::new(wm_controller_sender.clone(), spaces_tx);
 

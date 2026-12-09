@@ -19,8 +19,8 @@ use objc2_foundation::{
 };
 use tracing::{debug, info_span, trace, warn};
 
-use super::spaces;
 use super::wm_controller::{self, WmEvent};
+use super::{input, spaces};
 use crate::sys::app::NSRunningApplicationExt;
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::power::{init_power_state, set_low_power_mode_state};
@@ -30,6 +30,7 @@ use crate::sys::skylight::{CGDisplayRegisterReconfigurationCallback, DisplayReco
 struct Instance {
     events_tx: wm_controller::Sender,
     spaces_tx: spaces::Sender,
+    input_tx: input::Sender,
     session_inactive_hint: Cell<bool>,
 }
 
@@ -112,12 +113,7 @@ define_class! {
 }
 
 impl NotificationCenterInner {
-    fn new(events_tx: wm_controller::Sender, spaces_tx: spaces::Sender) -> Retained<Self> {
-        let instance = Instance {
-            events_tx,
-            spaces_tx,
-            session_inactive_hint: Cell::new(false),
-        };
+    fn new(instance: Instance) -> Retained<Self> {
         let handler: Retained<Self> = unsafe { msg_send![Self::alloc(), initWith: instance] };
         unsafe {
             CGDisplayRegisterReconfigurationCallback(
@@ -162,13 +158,15 @@ impl NotificationCenterInner {
         let span = info_span!("notification_center::handle_session_event", ?name);
         let _guard = span.enter();
 
-        if unsafe { NSWorkspaceSessionDidResignActiveNotification } == name
-            || name.to_string() == "com.apple.screenIsLocked"
-        {
+        let resigned = unsafe { NSWorkspaceSessionDidResignActiveNotification } == name;
+        let activated = unsafe { NSWorkspaceSessionDidBecomeActiveNotification } == name;
+        if resigned || activated {
+            self.ivars().input_tx.send(input::Request::SetSessionOnConsole(activated));
+        }
+
+        if resigned || name.to_string() == "com.apple.screenIsLocked" {
             self.enter_session_inactive();
-        } else if unsafe { NSWorkspaceSessionDidBecomeActiveNotification } == name
-            || name.to_string() == "com.apple.screenIsUnlocked"
-        {
+        } else if activated || name.to_string() == "com.apple.screenIsUnlocked" {
             self.leave_session_inactive();
         } else {
             warn!("Unexpected session event: {notif:?}");
@@ -316,8 +314,17 @@ pub struct NotificationCenter {
 }
 
 impl NotificationCenter {
-    pub fn new(events_tx: wm_controller::Sender, spaces_tx: spaces::Sender) -> Self {
-        let handler = NotificationCenterInner::new(events_tx.clone(), spaces_tx);
+    pub fn new(
+        events_tx: wm_controller::Sender,
+        spaces_tx: spaces::Sender,
+        input_tx: input::Sender,
+    ) -> Self {
+        let handler = NotificationCenterInner::new(Instance {
+            events_tx,
+            spaces_tx,
+            input_tx,
+            session_inactive_hint: Cell::new(false),
+        });
 
         // SAFETY: Selector must have signature fn(&self, &NSNotification)
         let register_unsafe =
