@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Pass a specific event on the command line, or listen to every event by default.
     let event = match std::env::args().nth(1).as_deref() {
         Some("workspace_changed") => EventKind::WorkspaceChanged,
+        Some("focused_workspace_changed") => EventKind::FocusedWorkspaceChanged,
         Some("windows_changed") => EventKind::WindowsChanged,
         Some("window_title_changed") => EventKind::WindowTitleChanged,
         Some("focused_window_changed") => EventKind::FocusedWindowChanged,

@@ -516,12 +516,12 @@ enum DisplayCommands {
 enum SubscribeCommands {
     /// Subscribe to Mach IPC events
     Mach {
-        /// Event to subscribe to (workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, *)
+        /// Event to subscribe to (workspace_changed, focused_workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, *)
         event: String,
     },
     /// Subscribe to events via CLI command execution
     Cli {
-        /// Event to subscribe to (workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, *)
+        /// Event to subscribe to (workspace_changed, focused_workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, *)
         #[arg(long)]
         event: String,
         /// Command to execute when event occurs
@@ -900,6 +900,7 @@ fn parse_window_id(input: &str) -> Result<rift_protocol::WindowId, String> {
 fn parse_event_kind(input: &str) -> Result<EventKind, String> {
     match input.trim().to_ascii_lowercase().as_str() {
         "workspace_changed" => Ok(EventKind::WorkspaceChanged),
+        "focused_workspace_changed" => Ok(EventKind::FocusedWorkspaceChanged),
         "windows_changed" => Ok(EventKind::WindowsChanged),
         "window_title_changed" => Ok(EventKind::WindowTitleChanged),
         "focused_window_changed" => Ok(EventKind::FocusedWindowChanged),
@@ -910,7 +911,7 @@ fn parse_event_kind(input: &str) -> Result<EventKind, String> {
         "selection_changed" => Ok(EventKind::SelectionChanged),
         "*" => Ok(EventKind::All),
         other => Err(format!(
-            "Invalid event '{}'; expected workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, or *",
+            "Invalid event '{}'; expected workspace_changed, focused_workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, or *",
             other
         )),
     }

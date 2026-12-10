@@ -1468,6 +1468,50 @@ fn focus_display_empty_target_routes_workspace_commands_and_return_direction() {
 }
 
 #[test]
+fn focus_moving_to_a_workspace_another_display_shows_publishes_only_the_focused_workspace() {
+    let (_apps, mut reactor, left, right) = two_displays(shared_settings());
+    let workspaces = reactor.layout_manager.layout_engine.workspaces();
+    let on_left = protocol_workspace_id(workspaces.active_workspace(left).unwrap());
+    let on_right = protocol_workspace_id(workspaces.active_workspace(right).unwrap());
+    let right_index = workspaces.active_workspace_idx(right).unwrap() as usize;
+    assert_eq!(reactor.default_query_space(), Some(left));
+    let (tx, mut broadcasts) = actor::channel();
+    reactor.channels.event_broadcaster = tx;
+    let mut published = |reactor: &mut Reactor, event| {
+        reactor.handle_event(event);
+        std::iter::from_fn(|| broadcasts.try_recv().ok())
+            .filter_map(|(_, event)| match event {
+                BroadcastEvent::WorkspaceChanged { workspace_id, .. }
+                | BroadcastEvent::FocusedWorkspaceChanged { workspace_id, .. } => {
+                    Some((event.kind(), workspace_id))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    use rift_protocol::EventKind::FocusedWorkspaceChanged;
+
+    // The right display already shows its empty workspace, so no display changes.
+    let switch = Event::Command(Command::Layout(LayoutCommand::SwitchToWorkspace(right_index)));
+    assert_eq!(published(&mut reactor, switch), [(
+        FocusedWorkspaceChanged,
+        on_right
+    )]);
+    let back = focus_display_command(DisplaySelector::Direction(Direction::Left));
+    assert_eq!(published(&mut reactor, back), [(
+        FocusedWorkspaceChanged,
+        on_left
+    )]);
+    let again = focus_display_command(DisplaySelector::Direction(Direction::Right));
+    assert_eq!(published(&mut reactor, again), [(
+        FocusedWorkspaceChanged,
+        on_right
+    )]);
+    let same = Event::Command(Command::Layout(LayoutCommand::SwitchToWorkspace(right_index)));
+    assert_eq!(published(&mut reactor, same), []);
+}
+
+#[test]
 fn focus_display_with_window_preserves_selection_raise_and_cursor() {
     for remember_focus in [false, true] {
         let (mut reactor, left, right) = display_focus_context();

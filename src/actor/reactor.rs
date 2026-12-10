@@ -404,6 +404,7 @@ pub struct Reactor {
     record: Record,
     channels: managers::Channels,
     last_sls_notification_ids: Vec<u32>,
+    last_focused_workspace: Option<crate::model::VirtualWorkspaceId>,
     last_layout_modes_by_space: HashMap<SpaceId, LayoutMode>,
     window_notify_tx: Option<crate::actor::window_notify::Sender>,
     window_tx_store: WindowTxStore,
@@ -524,6 +525,7 @@ impl Reactor {
                 events_tx: None,
             },
             last_sls_notification_ids: Vec::new(),
+            last_focused_workspace: None,
             last_layout_modes_by_space: HashMap::default(),
             window_notify_tx,
             window_tx_store,
@@ -3083,6 +3085,7 @@ impl Reactor {
         if let Some(window) = focused_window {
             self.broadcast_focused_window_changed(window);
         }
+        self.broadcast_focused_workspace_changed();
         if changes.inventory_all {
             self.request_window_inventories();
         }
@@ -3383,6 +3386,22 @@ impl Reactor {
                 display_uuid,
             };
             self.publish(event);
+        }
+    }
+
+    fn broadcast_focused_workspace_changed(&mut self) {
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        if let Some(space) = self.default_query_space()
+            && let Some(workspace_id) = workspaces.active_workspace(space)
+            && self.last_focused_workspace.replace(workspace_id) != Some(workspace_id)
+        {
+            self.publish(BroadcastEvent::FocusedWorkspaceChanged {
+                workspace_id: protocol_workspace_id(workspace_id),
+                workspace_index: workspaces.active_workspace_idx(space),
+                workspace_name: workspaces[workspace_id].name.clone(),
+                space_id: space.get(),
+                display_uuid: self.display_uuid_for_space(space),
+            });
         }
     }
 

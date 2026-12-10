@@ -156,7 +156,14 @@ pub(crate) fn execute_serialized_cli_subscription(
                 env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
             }
         }
-        BroadcastEvent::LayoutChanged {
+        BroadcastEvent::FocusedWorkspaceChanged {
+            workspace_id,
+            workspace_index,
+            workspace_name,
+            space_id,
+            display_uuid,
+        }
+        | BroadcastEvent::LayoutChanged {
             workspace_id,
             workspace_index,
             workspace_name,
