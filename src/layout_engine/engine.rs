@@ -1597,7 +1597,7 @@ impl LayoutEngine {
 
     fn add_window_to_layout(
         &mut self,
-        window_store: &WindowStore,
+        window_store: &mut WindowStore,
         space: SpaceId,
         wid: WindowId,
     ) -> bool {
@@ -1610,6 +1610,7 @@ impl LayoutEngine {
         else {
             return false;
         };
+        window_store.mark_placed(wid);
 
         let active_space_before = self.projected_space_in(assigned_workspace, wid);
         let mut inserted = false;
@@ -2118,6 +2119,17 @@ impl LayoutEngine {
                     self.floating.remove_floating(wid);
                 }
                 let should_float = self.floating.is_floating(wid);
+                if should_float
+                    && effects.auto_floating
+                    && !effects.floating
+                    && let Some(window) = window_store.window(wid)
+                {
+                    self.floating_positions.store_if_absent(
+                        target_workspace,
+                        wid,
+                        window.frame_monotonic,
+                    );
+                }
                 let relocated = source_workspace
                     .filter(|&source| source != target_workspace)
                     .is_some_and(|source| {

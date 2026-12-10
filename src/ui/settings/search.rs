@@ -335,6 +335,7 @@ fn catalog() -> &'static [Entry] {
         append::<Settings>(&mut out, "advanced", Advanced, None, "Advanced");
         append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse & Trackpad › Focus");
         append::<VirtualWorkspaceSettings>(&mut out, "", Workspaces, None, "Workspaces");
+        append::<VirtualWorkspaceSettings>(&mut out, "rules", Rules, None, "Rules › Floating");
         append::<GestureSettings>(
             &mut out,
             "main",
