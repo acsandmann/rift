@@ -50,7 +50,7 @@ cargo run -p rift-client --example listen
 cargo run -p rift-client --example listen -- workspace_changed
 ```
 
-Supported event names are `workspace_changed`, `windows_changed`,
+Supported event names are `workspace_changed`, `focused_workspace_changed`, `windows_changed`,
 `window_title_changed`, `focused_window_changed`, `stacks_changed`, and
 `layout_changed`, `selection_changed`, `binding_mode_changed`, and `config_changed`. Use `*` to listen for all events.
 

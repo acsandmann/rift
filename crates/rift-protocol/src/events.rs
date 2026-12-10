@@ -9,6 +9,7 @@ use crate::{LayoutKind, LayoutStateData, WindowId};
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     WorkspaceChanged,
+    FocusedWorkspaceChanged,
     WindowsChanged,
     WindowTitleChanged,
     FocusedWindowChanged,
@@ -25,6 +26,7 @@ impl EventKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::WorkspaceChanged => "workspace_changed",
+            Self::FocusedWorkspaceChanged => "focused_workspace_changed",
             Self::WindowsChanged => "windows_changed",
             Self::WindowTitleChanged => "window_title_changed",
             Self::FocusedWindowChanged => "focused_window_changed",
@@ -61,6 +63,15 @@ pub enum RiftEvent {
         space_id: u64,
         workspace_id: WorkspaceId,
         workspace_name: String,
+        display_uuid: Option<String>,
+    },
+    /// Focus moved to another workspace. Unlike `WorkspaceChanged`, this also
+    /// fires when the workspace was already visible on another display.
+    FocusedWorkspaceChanged {
+        workspace_id: WorkspaceId,
+        workspace_index: Option<u64>,
+        workspace_name: String,
+        space_id: u64,
         display_uuid: Option<String>,
     },
     WindowsChanged {
@@ -121,6 +132,7 @@ impl RiftEvent {
             Self::BindingModeChanged { .. } => EventKind::BindingModeChanged,
             Self::ConfigChanged { .. } => EventKind::ConfigChanged,
             Self::WorkspaceChanged { .. } => EventKind::WorkspaceChanged,
+            Self::FocusedWorkspaceChanged { .. } => EventKind::FocusedWorkspaceChanged,
             Self::WindowsChanged { .. } => EventKind::WindowsChanged,
             Self::WindowTitleChanged { .. } => EventKind::WindowTitleChanged,
             Self::FocusedWindowChanged { .. } => EventKind::FocusedWindowChanged,
@@ -144,6 +156,7 @@ impl RiftEvent {
         match self {
             Self::BindingModeChanged { .. } | Self::ConfigChanged { .. } => None,
             Self::WorkspaceChanged { space_id, .. }
+            | Self::FocusedWorkspaceChanged { space_id, .. }
             | Self::WindowsChanged { space_id, .. }
             | Self::WindowTitleChanged { space_id, .. }
             | Self::FocusedWindowChanged { space_id, .. }
@@ -157,6 +170,7 @@ impl RiftEvent {
         match self {
             Self::BindingModeChanged { .. } | Self::ConfigChanged { .. } => None,
             Self::WorkspaceChanged { display_uuid, .. }
+            | Self::FocusedWorkspaceChanged { display_uuid, .. }
             | Self::WindowsChanged { display_uuid, .. }
             | Self::WindowTitleChanged { display_uuid, .. }
             | Self::FocusedWindowChanged { display_uuid, .. }
@@ -224,6 +238,32 @@ mod tests {
                 "space_id": 42,
                 "workspace_id": { "idx": 3, "version": 1 },
                 "workspace_name": "main",
+                "display_uuid": "display"
+            })
+        );
+    }
+
+    #[test]
+    fn focused_workspace_changed_has_a_typed_subscription_and_workspace_context() {
+        let event = RiftEvent::FocusedWorkspaceChanged {
+            workspace_id: WorkspaceId { idx: 3, version: 1 },
+            workspace_index: Some(2),
+            workspace_name: "main".into(),
+            space_id: 42,
+            display_uuid: Some("display".into()),
+        };
+
+        assert_eq!(event.kind().as_str(), "focused_workspace_changed");
+        assert_eq!(event.space_id_opt(), Some(42));
+        assert_eq!(event.display_uuid(), Some("display"));
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({
+                "type": "focused_workspace_changed",
+                "workspace_id": { "idx": 3, "version": 1 },
+                "workspace_index": 2,
+                "workspace_name": "main",
+                "space_id": 42,
                 "display_uuid": "display"
             })
         );
