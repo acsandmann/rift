@@ -2585,6 +2585,12 @@ pub(crate) async fn run_app(
         return;
     }
 
+    // Electron and Chromium apps (Discord, Slack, VS Code) keep their
+    // accessibility tree off until an assistive app asks, so their windows are
+    // invisible here and never get hidden with their workspace. Ask. Other
+    // apps don't know the attribute and return an error, which is fine.
+    let _ = app.set_bool_attribute("AXManualAccessibility", true);
+
     let Ok(observer) = Observer::new(pid) else {
         info!(?pid, ?bundle_id, "Making observer failed; exiting app thread");
         return;
