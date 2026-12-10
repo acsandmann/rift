@@ -12194,6 +12194,123 @@ fn shared_destroyed_desktop_evacuates_even_when_its_display_stays_connected() {
 }
 
 #[test]
+fn desktop_lost_after_a_display_departure_evacuates_its_workspaces() {
+    // Unplugging the main display from the log: macOS hands its desktop to the built-in
+    // display, and only a later sample drops the built-in display's own desktop. That
+    // sample keeps the display set, and the lost desktop is not among the destroyed ones.
+    let (a, b, returned) = (SpaceId::new(1), SpaceId::new(2), SpaceId::new(3));
+    for (case, empty_sample_first, survivor_first) in [
+        ("inherited first", false, a),
+        ("own first", false, b),
+        ("empty sample first", true, a),
+    ] {
+        let (mut apps, mut reactor, ids, wsids) = shared_two_display_fixture();
+        let windows = [WindowId::new(1, 1), WindowId::new(2, 1)];
+        let assigned = windows.map(|window| reactor.windows.workspace_for_window(window));
+        let workspaces = reactor.layout_manager.layout_engine.workspaces();
+        let native = assigned.map(|id| id.and_then(|id| workspaces.workspace_space(id)));
+        assert!(
+            native.contains(&Some(b)),
+            "a window must start on the desktop to be lost"
+        );
+
+        let departed = reactor.space_state.screens[0].clone();
+        let survivor_home = reactor.space_state.screens[1].clone();
+        let mut survivor = survivor_home.clone();
+        survivor.frame.origin = CGPoint::ZERO;
+        // SpacesActor forces a refresh when the display set changes or a desktop leaves
+        // its display, so every sample below carries the flag.
+        let sample = |reactor: &mut Reactor,
+                      shown: &[(&ScreenInfo, SpaceId, Vec<SpaceId>)],
+                      window_spaces: [Option<SpaceId>; 2],
+                      display_set_changed: bool| {
+            let screens = shown
+                .iter()
+                .map(|(screen, current, _)| ScreenInfo {
+                    space: Some(*current),
+                    ..(*screen).clone()
+                })
+                .collect();
+            let mut snapshot = forwarded_space_state(screens);
+            for (screen, _, inventory) in shown {
+                snapshot
+                    .display_space_ids
+                    .insert(screen.display_uuid.clone(), inventory.clone());
+            }
+            snapshot.display_set_changed = display_set_changed;
+            snapshot.should_force_refresh_layout = true;
+            snapshot.membership_complete = true;
+            snapshot.active_window_spaces = wsids
+                .into_iter()
+                .zip(window_spaces)
+                .filter_map(|(wsid, space)| Some((wsid, space?)))
+                .collect();
+            reactor.handle_event(Event::SpaceStateChanged(snapshot));
+        };
+
+        if empty_sample_first {
+            sample(&mut reactor, &[], [None; 2], true);
+        }
+        sample(
+            &mut reactor,
+            &[(&survivor, survivor_first, vec![a, b])],
+            native,
+            true,
+        );
+        apps.simulate_until_quiet(&mut reactor);
+        sample(&mut reactor, &[(&survivor, a, vec![a])], [Some(a); 2], false);
+        apps.simulate_until_quiet(&mut reactor);
+
+        let workspaces = reactor.layout_manager.layout_engine.workspaces();
+        for &id in &ids {
+            assert_eq!(
+                workspaces[id].space, a,
+                "{case}: {id:?} stays on the lost desktop"
+            );
+        }
+        assert_eq!(
+            reactor
+                .query_workspaces(None)
+                .iter()
+                .map(|workspace| workspace.workspace_id)
+                .collect::<Vec<_>>(),
+            ids,
+            "{case}: the survivor keeps the catalog order"
+        );
+        assert_eq!(
+            windows.map(|window| reactor.windows.workspace_for_window(window)),
+            assigned,
+            "{case}: windows keep their workspaces"
+        );
+
+        // The departed display returns on a new desktop.
+        sample(
+            &mut reactor,
+            &[
+                (&departed, returned, vec![returned]),
+                (&survivor_home, a, vec![a]),
+            ],
+            [Some(a); 2],
+            true,
+        );
+        apps.simulate_until_quiet(&mut reactor);
+        let workspaces = reactor.layout_manager.layout_engine.workspaces();
+        assert_eq!(workspaces.catalog().count(), ids.len(), "{case}: replug");
+        for &id in &ids {
+            assert!(
+                [a, returned].contains(&workspaces[id].space),
+                "{case}: replug leaves {id:?} on a lost desktop"
+            );
+        }
+        assert_eq!(
+            windows.map(|window| reactor.windows.workspace_for_window(window)),
+            assigned,
+            "{case}: replug keeps window workspaces"
+        );
+    }
+}
+
+#[test]
 fn shared_display_returning_on_new_desktop_restores_its_workspaces() {
     let (a, b, b_new) = (SpaceId::new(1), SpaceId::new(2), SpaceId::new(3));
     let (mut apps, mut reactor, ids, wsids) = shared_two_display_fixture();

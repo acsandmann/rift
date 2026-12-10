@@ -425,6 +425,9 @@ pub struct WorkspaceStore {
     /// Last accepted physical topology also scopes configuration during restore.
     #[serde(default)]
     single_display: bool,
+    /// Desktops that held the shared catalog when its displays merged into one.
+    #[serde(skip)]
+    shared_catalog_desktops: HashSet<SpaceId>,
     #[serde(deserialize_with = "deserialize_activations")]
     pub active_workspace_per_space: HashMap<SpaceId, SpaceActivation>,
     #[serde(skip)]
@@ -803,6 +806,7 @@ impl WorkspaceStore {
             workspaces: SlotMap::default(),
             order: Vec::new(),
             single_display: false,
+            shared_catalog_desktops: HashSet::default(),
             active_workspace_per_space: HashMap::default(),
             settings: config.clone(),
             layout_settings: layout_settings.clone(),
@@ -1000,10 +1004,21 @@ impl WorkspaceStore {
     pub(crate) fn update_display_count(&mut self, display_count: usize) {
         let was_single = self.single_display;
         self.single_display = display_count == 1;
+        if !self.single_display {
+            self.shared_catalog_desktops.clear();
+        } else if !was_single && self.settings.mode == WorkspaceMode::Global {
+            self.shared_catalog_desktops =
+                self.workspaces.values().map(|workspace| workspace.space).collect();
+        }
         if was_single && self.effective_mode() == WorkspaceMode::Global {
             // Independent native desktops may have used the same names.
             self.normalize_names(true);
         }
+    }
+
+    /// Losing such a desktop is a display departure, not a local desktop closing.
+    pub(crate) fn holds_shared_catalog(&self, space: SpaceId) -> bool {
+        self.shared_catalog_desktops.contains(&space)
     }
 
     /// Allocate the configured global catalog in contiguous blocks across visible managed
@@ -1180,6 +1195,9 @@ impl WorkspaceStore {
                 workspace.home_space = Some(new_space);
             }
         }
+        if self.shared_catalog_desktops.remove(&old_space) {
+            self.shared_catalog_desktops.insert(new_space);
+        }
         if old_space == new_space || !self.active_workspace_per_space.contains_key(&old_space) {
             return Vec::new();
         }
@@ -1225,6 +1243,7 @@ impl WorkspaceStore {
         }
         self.order.retain(|id| !removed.contains(id));
         self.active_workspace_per_space.remove(&space);
+        self.shared_catalog_desktops.remove(&space);
         for activation in self.active_workspace_per_space.values_mut() {
             for slot in [&mut activation.previous, &mut activation.remembered] {
                 *slot = slot.filter(|id| !removed.contains(id));
