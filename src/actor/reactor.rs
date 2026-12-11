@@ -3481,6 +3481,7 @@ impl Reactor {
         let mut invalidated_spaces = Vec::new();
         let mut lost_local_desktops = Vec::new();
         if space_state.display_set_changed || space_state.should_force_refresh_layout {
+            let workspaces = self.layout_manager.layout_engine.workspaces();
             for (display, spaces) in &self.space_state.display_space_ids {
                 let current = space_state.display_space_ids.get(display);
                 for &space in spaces {
@@ -3493,6 +3494,7 @@ impl Reactor {
                     // The native inventory also knows the owners of unvisited desktops.
                     if sole_display == Some(display.as_str())
                         && !space_state.display_space_ids.values().any(|ids| ids.contains(&space))
+                        && !workspaces.holds_shared_catalog(space)
                     {
                         lost_local_desktops.push(space);
                     }
