@@ -1154,18 +1154,29 @@ impl LayoutState {
     }
 
     fn reconcile_camera_bounds(&mut self) {
-        if let (Viewport::Animation(spring), Some(g)) = (&mut self.camera.viewport, &self.geometry)
-        {
-            let target = spring.target.clamp(g.bounds.0, g.bounds.1);
-            if target != spring.target {
-                let now = Instant::now().max(spring.sampled);
-                let (_, velocity) = spring.position_velocity(now);
-                spring.from = spring.current;
-                spring.velocity = velocity;
-                spring.target = target;
-                spring.started = now;
-                spring.sampled = now;
+        let Some(g) = &self.geometry else { return };
+        match &mut self.camera.viewport {
+            Viewport::Static(offset) | Viewport::Pending { target: offset, .. } => {
+                // A rebase can leave the previous inset on a column that now fills the view.
+                if let [column] = g.columns.as_slice()
+                    && column.width == g.tiling.size.width
+                {
+                    *offset = column.world_x;
+                }
             }
+            Viewport::Animation(spring) => {
+                let target = spring.target.clamp(g.bounds.0, g.bounds.1);
+                if target != spring.target {
+                    let now = Instant::now().max(spring.sampled);
+                    let (_, velocity) = spring.position_velocity(now);
+                    spring.from = spring.current;
+                    spring.velocity = velocity;
+                    spring.target = target;
+                    spring.started = now;
+                    spring.sampled = now;
+                }
+            }
+            Viewport::Uninitialized | Viewport::Gesture(_) => {}
         }
     }
 
@@ -2743,6 +2754,80 @@ pub(crate) mod tests {
                 Some(vec![usize::from(direction == Direction::Right), 0])
             );
         }
+    }
+
+    #[test]
+    fn minimizing_nonselected_neighbor_fits_the_remaining_full_width_column() {
+        for settled in [true, false] {
+            let mut f = Fixture::new(2);
+            let mut settings = f.system.settings.clone();
+            settings.animate = Some(false);
+            settings.column_width_ratio = 0.85;
+            settings.max_column_width_ratio = 1.0;
+            settings.expand_single_column = true;
+            f.system.update_settings(&settings);
+            f.select(2);
+            if settled {
+                f.system.finish_viewport(f.layout);
+            }
+            assert_eq!(
+                f.frame(2),
+                CGRect::new(CGPoint::new(150.0, 0.0), CGSize::new(850.0, 800.0))
+            );
+
+            let left_slot = f.system.window_slot(f.layout, wid(1));
+            assert!(f.system.set_window_participation(wid(1), false));
+            assert_eq!(f.selected(), Some(wid(2)));
+            if !settled {
+                // A pending move retains its rebased start until it is finished.
+                let (camera, _) = f.system.presentation(f.layout).unwrap();
+                assert_eq!(camera.offset(), -850.0);
+                f.system.finish_viewport(f.layout);
+            }
+            assert_eq!(
+                presented_frames(&f.system, f.layout).collect::<Vec<_>>(),
+                vec![(wid(2), f.screen)],
+                "viewport was settled before suspension: {settled}"
+            );
+
+            assert!(f.system.set_window_participation(wid(1), true));
+            assert_eq!(f.system.window_slot(f.layout, wid(1)), left_slot);
+            assert_eq!(f.selected(), Some(wid(2)));
+            assert_eq!(f.frame(1).size.width, 850.0);
+            assert_eq!(f.frame(2).size.width, 850.0);
+        }
+    }
+
+    #[test]
+    fn removing_a_width_constraint_fits_the_expanded_column_inside_outer_gaps() {
+        let mut f = Fixture::new(1);
+        let mut settings = f.system.settings.clone();
+        settings.expand_single_column = true;
+        settings.focus_navigation_style = ScrollingFocusNavigationStyle::Anchored;
+        settings.alignment = ScrollingAlignment::Center;
+        f.system.update_settings(&settings);
+        f.screen.origin = CGPoint::new(100.0, 50.0);
+        f.gaps.outer.left = 20.0;
+        f.gaps.outer.right = 30.0;
+        f.constraints.insert(wid(1), WindowLayoutConstraints {
+            is_resizable: true,
+            max_width: 600.0,
+            ..Default::default()
+        });
+        f.prepare();
+        f.system.center_selected_column(f.layout);
+        f.system.finish_viewport(f.layout);
+        assert_eq!(
+            f.frame(1),
+            CGRect::new(CGPoint::new(295.0, 50.0), CGSize::new(600.0, 800.0))
+        );
+
+        f.constraints.clear();
+        f.prepare();
+        assert_eq!(f.selected(), Some(wid(1)));
+        assert_eq!(presented_frames(&f.system, f.layout).collect::<Vec<_>>(), vec![
+            (wid(1), compute_tiling_area(f.screen, &f.gaps))
+        ]);
     }
 
     #[test]
