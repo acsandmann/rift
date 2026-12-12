@@ -1011,6 +1011,11 @@ pub struct MenuBarSettings {
     /// Show workspace layouts, labels, or just the current workspace as text.
     #[setting(label = "Display style", choices, enabled_by = "enabled")]
     pub display_style: WorkspaceDisplayStyle,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// In text style, replace the current workspace name with an SF Symbol.
+    /// Keys are exact workspace names. Missing or unavailable symbols use text.
+    #[setting(ignore)]
+    pub workspace_symbols: BTreeMap<String, String>,
     #[serde(default)]
     /// Wrap a fullscreen workspace indicator in brackets.
     #[setting(label = "Show fullscreen indicator", enabled_by = "enabled")]
@@ -1042,6 +1047,7 @@ impl Default for MenuBarSettings {
             mode: MenuBarDisplayMode::default(),
             active_label: ActiveWorkspaceLabel::default(),
             display_style: WorkspaceDisplayStyle::default(),
+            workspace_symbols: BTreeMap::new(),
             show_fullscreen_indicator: false,
             layout_folder: default_layout_folder(),
         }

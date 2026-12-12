@@ -68,11 +68,14 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
                 s.settings.ui.menu_bar.enabled,
                 s.settings.ui.menu_bar.current_display_only,
                 s.settings.ui.menu_bar.display_style,
+                !s.settings.ui.menu_bar.workspace_symbols.is_empty(),
             )
         },
-        |caption, (enabled, current_display_only, style)| {
+        |caption, (enabled, current_display_only, style, has_symbols)| {
             caption.set_text(if !enabled {
                 "Turn on the indicator to see workspace information in your menu bar."
+            } else if *style == WorkspaceDisplayStyle::Text && *has_symbols {
+                "Sample workspace name. Configured symbols appear in the menu bar."
             } else if *current_display_only || *style == WorkspaceDisplayStyle::Text {
                 "Live preview · current display · Development is active"
             } else {

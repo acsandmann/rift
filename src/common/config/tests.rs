@@ -352,6 +352,7 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
     let settings = config.settings.ui.menu_bar;
     assert!(settings.show_binding_mode);
     assert!(!settings.show_fullscreen_indicator);
+    assert!(settings.workspace_symbols.is_empty());
 
     document
         .update(|source| {
@@ -362,6 +363,43 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
     let (_, config) = ConfigDocument::load(&document.to_string()).unwrap();
     assert!(!config.settings.ui.menu_bar.show_binding_mode);
     assert!(config.settings.ui.menu_bar.show_fullscreen_indicator);
+}
+
+#[test]
+fn workspace_symbols_survive_unrelated_config_edits() {
+    let original = r#"
+[keys]
+
+[settings.ui.menu_bar]
+display_style = "text"
+
+[settings.ui.menu_bar.workspace_symbols]
+"Reading Room" = "book"
+"2" = "terminal"
+"Future workspace" = "unavailable.symbol"
+"Code.Review" = "eye"
+"#;
+    let (mut document, config) = ConfigDocument::load(original).unwrap();
+    let symbols = config.settings.ui.menu_bar.workspace_symbols;
+    assert_eq!(symbols["Reading Room"], "book");
+    assert_eq!(symbols["2"], "terminal");
+    assert_eq!(symbols["Future workspace"], "unavailable.symbol");
+    assert_eq!(symbols["Code.Review"], "eye");
+
+    document
+        .update(|source| source.settings.ui.menu_bar.display_style = WorkspaceDisplayStyle::Layout)
+        .unwrap();
+    let (_, reloaded) = ConfigDocument::load(&document.to_string()).unwrap();
+    assert_eq!(reloaded.settings.ui.menu_bar.workspace_symbols, symbols);
+    assert_eq!(
+        reloaded.settings.ui.menu_bar.display_style,
+        WorkspaceDisplayStyle::Layout
+    );
+
+    assert!(ConfigDocument::load(&original.replace("\"terminal\"", "2")).is_err());
+    assert!(
+        ConfigDocument::load(&original.replace("workspace_symbols", "workspace_symbol")).is_err()
+    );
 }
 
 #[test]

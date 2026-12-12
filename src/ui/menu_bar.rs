@@ -13,9 +13,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, Message};
 use objc2_app_kit::{
-    NSAlert, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont,
-    NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium, NSGraphicsContext, NSImage,
-    NSMenuItem, NSSavePanel, NSTextAlignment, NSView,
+    NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightBold,
+    NSFontWeightMedium, NSGraphicsContext, NSImage, NSMenuItem, NSSavePanel, NSStatusBarButton,
+    NSTextAlignment, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRetained, CFString, CGAffineTransform, CGFloat, CGPoint,
@@ -111,10 +112,33 @@ pub struct MenuIcon {
 
 #[derive(Default)]
 struct TextIndicator {
-    title: String,
+    displayed_workspace: Option<(usize, String, bool)>,
     labels: Vec<(usize, String)>,
     binding_mode: String,
     show_fullscreen: bool,
+    images: HashMap<String, Option<Retained<NSImage>>>,
+}
+
+impl TextIndicator {
+    fn workspace_image(
+        &mut self,
+        workspace: &Workspace,
+        fullscreen: bool,
+        settings: &MenuBarSettings,
+    ) -> Option<&NSImage> {
+        let symbol = workspace_symbol_name(workspace, fullscreen, settings)?;
+        self.images
+            .entry(symbol.to_owned())
+            .or_insert_with(|| {
+                let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(symbol),
+                    None,
+                )?;
+                image.setTemplate(true);
+                Some(image)
+            })
+            .as_deref()
+    }
 }
 
 struct WorkspaceMenuItem {
@@ -190,6 +214,10 @@ impl MenuIcon {
             self.layout_folder = layout_folder.clone();
             self.menu_handler.set_layout_folder(layout_folder);
             self.refresh_layout_library();
+        }
+        if let Some(text) = &mut self.text_indicator {
+            text.labels.clear();
+            text.images.clear();
         }
     }
 
@@ -293,11 +321,15 @@ impl MenuIcon {
             ""
         };
         if settings.display_style == WorkspaceDisplayStyle::Text {
-            self.update_status_title(displays, settings.show_fullscreen_indicator, binding_mode);
+            self.update_text_indicator(displays, settings, binding_mode);
             return;
         }
         if self.text_indicator.take().is_some() {
-            self.status_item.set_title("");
+            if let Some(button) = self.status_item.ns_status_item().button(self.mtm) {
+                set_status_button_content(&button, "", None);
+                button.setAccessibilityLabel(None);
+                button.setToolTip(None);
+            }
             self.view.setHidden(false);
         }
         let render_inputs = render_inputs(displays, settings);
@@ -358,27 +390,28 @@ impl MenuIcon {
         }
     }
 
-    fn update_status_title(
+    fn update_text_indicator(
         &mut self,
         displays: &[DisplayWorkspaces],
-        show_fullscreen: bool,
+        settings: &MenuBarSettings,
         binding_mode: &str,
     ) {
         let item = self.status_item.ns_status_item();
-        let title = status_title(displays, show_fullscreen, binding_mode);
-        let visible = !title.is_empty();
+        let active_workspace = active_status_workspace(displays);
+        let visible = active_workspace.is_some();
         if item.isVisible() != visible {
             item.setVisible(visible);
         }
-        if !visible {
+        let Some(active_workspace) = active_workspace else {
             return;
-        }
+        };
         let Some(button) = item.button(self.mtm) else { return };
         let text = self.text_indicator.get_or_insert_with(|| {
             self.view.setHidden(true);
             button.setAlignment(NSTextAlignment::Center);
             TextIndicator::default()
         });
+        let show_fullscreen = settings.show_fullscreen_indicator;
         let workspaces = || displays.iter().flat_map(|display| &display.workspaces);
         // Reserve enough space for every workspace and fullscreen state. Compare
         // borrowed labels so switching workspaces does not allocate a new width key.
@@ -392,8 +425,8 @@ impl MenuIcon {
             text.labels.clear();
             for workspace in workspaces() {
                 for fullscreen in [false, true].into_iter().take(1 + usize::from(show_fullscreen)) {
-                    let candidate = decorated_title(workspace, fullscreen, binding_mode);
-                    button.setTitle(&NSString::from_str(&candidate));
+                    let image = text.workspace_image(workspace, fullscreen, settings);
+                    set_status_workspace(&button, workspace, fullscreen, binding_mode, image);
                     width = width.max(button.fittingSize().width.ceil());
                 }
                 text.labels.push((workspace.index, workspace.name.clone()));
@@ -405,15 +438,89 @@ impl MenuIcon {
                 item.setLength(width);
                 self.prev_width = width;
             }
-            // Measuring changes the button's title. Restore it even if the workspace stayed put.
-            text.title.clear();
+            // Measuring changes the button. Restore it even if the workspace stayed put.
+            text.displayed_workspace = None;
         }
-        if text.title != title {
-            button.setTitle(&NSString::from_str(&title));
-            text.title.clear();
-            text.title.push_str(&title);
+        let fullscreen = show_fullscreen && active_workspace.has_fullscreen;
+        let displayed = text
+            .displayed_workspace
+            .as_ref()
+            .map(|(index, name, fullscreen)| (*index, name.as_str(), *fullscreen));
+        if displayed != Some((active_workspace.index, &active_workspace.name, fullscreen)) {
+            let image = text.workspace_image(active_workspace, fullscreen, settings);
+            set_status_workspace(&button, active_workspace, fullscreen, binding_mode, image);
+            let description = image.map(|_| {
+                let name = &active_workspace.name;
+                let label = if binding_mode.is_empty() {
+                    format!("Rift, {name}")
+                } else {
+                    format!("Rift, {name}, binding mode {binding_mode}")
+                };
+                NSString::from_str(&label)
+            });
+            button.setToolTip(description.as_deref());
+            let label = description.unwrap_or_else(|| button.title());
+            button.setAccessibilityLabel(Some(&label));
+            text.displayed_workspace =
+                Some((active_workspace.index, active_workspace.name.clone(), fullscreen));
         }
     }
+}
+
+fn workspace_symbol_name<'a>(
+    workspace: &Workspace,
+    fullscreen: bool,
+    settings: &'a MenuBarSettings,
+) -> Option<&'a str> {
+    if fullscreen || workspace.name.is_empty() {
+        return None;
+    }
+    settings
+        .workspace_symbols
+        .get(&workspace.name)
+        .map(String::as_str)
+        .filter(|symbol| !symbol.trim().is_empty())
+}
+
+fn set_status_workspace(
+    button: &NSStatusBarButton,
+    workspace: &Workspace,
+    fullscreen: bool,
+    binding_mode: &str,
+    image: Option<&NSImage>,
+) {
+    let title = if image.is_some() {
+        Cow::Borrowed(binding_mode)
+    } else {
+        decorated_title(workspace, fullscreen, binding_mode)
+    };
+    set_status_button_content(button, &title, image);
+}
+
+fn set_status_button_content(button: &NSStatusBarButton, title: &str, image: Option<&NSImage>) {
+    let title = NSString::from_str(title);
+    // Changing the title can reset the status button's image and image position.
+    if let Some(image) = image {
+        button.setTitle(&title);
+        button.setImage(Some(image));
+        button.setImagePosition(if title.is_empty() {
+            NSCellImagePosition::ImageOnly
+        } else {
+            NSCellImagePosition::ImageLeading
+        });
+    } else {
+        button.setImage(None);
+        button.setImagePosition(NSCellImagePosition::NoImage);
+        button.setTitle(&title);
+    }
+}
+
+fn active_status_workspace(displays: &[DisplayWorkspaces]) -> Option<&Workspace> {
+    displays
+        .iter()
+        .find(|display| display.is_active_context)
+        .or_else(|| displays.first())
+        .and_then(|display| display.workspaces.iter().find(|workspace| workspace.is_active))
 }
 
 fn status_title<'a>(
@@ -421,18 +528,13 @@ fn status_title<'a>(
     show_fullscreen: bool,
     binding_mode: &str,
 ) -> Cow<'a, str> {
-    displays
-        .iter()
-        .find(|display| display.is_active_context)
-        .or_else(|| displays.first())
-        .and_then(|display| display.workspaces.iter().find(|workspace| workspace.is_active))
-        .map_or(Cow::Borrowed(""), |workspace| {
-            decorated_title(
-                workspace,
-                show_fullscreen && workspace.has_fullscreen,
-                binding_mode,
-            )
-        })
+    active_status_workspace(displays).map_or(Cow::Borrowed(""), |workspace| {
+        decorated_title(
+            workspace,
+            show_fullscreen && workspace.has_fullscreen,
+            binding_mode,
+        )
+    })
 }
 
 fn decorated_title<'a>(
@@ -1400,6 +1502,63 @@ mod layout_library_tests {
         assert_eq!(status_title(&displays, false, "resize"), "1 · resize");
         assert_eq!(status_title(&displays, true, "resize"), "[1] · resize");
         assert_eq!(status_title(&[], true, "resize"), "");
+    }
+
+    #[test]
+    fn workspace_symbols_match_exact_names_and_yield_to_fullscreen_brackets() {
+        let settings = MenuBarSettings {
+            workspace_symbols: [
+                ("Reading Room".into(), "book".into()),
+                ("2".into(), "terminal".into()),
+                ("Workspace 5".into(), "pencil".into()),
+                ("Blank".into(), " ".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut displays = displays();
+        displays[0].workspaces[0].name = "Reading Room".into();
+        displays[1].workspaces[0].name = "2".into();
+        let symbol = |displays: &[DisplayWorkspaces], fullscreen| {
+            workspace_symbol_name(active_status_workspace(displays).unwrap(), fullscreen, &settings)
+        };
+        assert_eq!(symbol(&displays, false), Some("book"));
+        assert_eq!(symbol(&displays, true), None);
+
+        displays[0].is_active_context = false;
+        displays[1].is_active_context = true;
+        assert_eq!(symbol(&displays, false), Some("terminal"));
+
+        for (name, expected) in [
+            ("reading room", None),
+            ("Workspace 5", Some("pencil")),
+            ("Blank", None),
+            ("", None),
+        ] {
+            displays[1].workspaces[0].name = name.into();
+            assert_eq!(symbol(&displays, false), expected);
+        }
+        displays[1].workspaces[0].is_active = false;
+        assert!(active_status_workspace(&displays).is_none());
+    }
+
+    #[test]
+    fn workspace_symbols_use_native_images_and_allow_unavailable_names() {
+        let mut text = TextIndicator::default();
+        let settings = MenuBarSettings {
+            workspace_symbols: [
+                ("Available".into(), "book".into()),
+                ("Unavailable".into(), "rift.test.unavailable.symbol".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let available = workspace("one", 0, "Available", true, "bsp");
+        let unavailable = workspace("two", 1, "Unavailable", true, "bsp");
+        assert!(text.workspace_image(&available, false, &settings).unwrap().isTemplate());
+        assert!(text.workspace_image(&unavailable, false, &settings).is_none());
+        assert!(text.images["rift.test.unavailable.symbol"].is_none());
+        assert!(text.workspace_image(&available, true, &settings).is_none());
     }
 
     #[test]
