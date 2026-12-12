@@ -3022,15 +3022,12 @@ mod tests {
             (standard, "equivalent later handle"),
             (anonymous, "anonymous two"),
         ]);
-        assert_eq!(
-            selected.iter().map(|(_, handle)| *handle).collect::<Vec<_>>(),
-            [
-                "main handle",
-                "other handle",
-                "anonymous one",
-                "anonymous two"
-            ]
-        );
+        assert_eq!(selected.iter().map(|(_, handle)| *handle).collect::<Vec<_>>(), [
+            "main handle",
+            "other handle",
+            "anonymous one",
+            "anonymous two"
+        ]);
         assert!(selected[0].0.is_minimized);
     }
 
