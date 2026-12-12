@@ -1039,6 +1039,7 @@ impl State {
         let mut new = Vec::with_capacity(window_elems.len());
         let mut known_visible = Vec::with_capacity(window_elems.len());
         let mut seen_wids = HashSet::default();
+        let mut observations = Vec::with_capacity(window_elems.len());
 
         for (elem, mut identity) in window_elems {
             let wsid = identity.resolve(|| WindowServerId::try_from(&elem).ok());
@@ -1060,7 +1061,10 @@ impl State {
                 trace!(pid = ?self.pid, ?wsid, "Ignoring AX window without a visible CG window");
                 continue;
             }
+            observations.push((info, (elem, identity, hint)));
+        }
 
+        for (info, (elem, mut identity, hint)) in select_inventory_observations(observations) {
             let Some((wid, info)) =
                 self.id_with_identity(&elem, &mut identity).ok().map(|wid| (wid, info)).or_else(
                     || {
@@ -1072,9 +1076,8 @@ impl State {
                 continue;
             };
 
-            // AXWindows can expose the same stable WindowServer window more than once while a
-            // transient child window is being created. Reconcile each identity once per
-            // inventory so a duplicate cannot overwrite its admission classification.
+            // Aliases without a native identity can still resolve to the same WindowId.
+            // Reconcile each identity once after selecting native-backed observations.
             if !seen_wids.insert(wid) {
                 continue;
             }
@@ -2524,6 +2527,31 @@ fn collect_visible_window_server_info(
     info_by_id
 }
 
+/// Choose a root/standard AX description before rebinding a shared native window identity.
+/// Keep enumeration order between distinct windows, and the first handle for equivalent aliases.
+fn select_inventory_observations<T>(observations: Vec<(WindowInfo, T)>) -> Vec<(WindowInfo, T)> {
+    let mut selected: Vec<(WindowInfo, T)> = Vec::with_capacity(observations.len());
+    let mut by_server: HashMap<WindowServerId, usize> = HashMap::default();
+    for observation in observations {
+        if let Some(server) = observation.0.sys_id {
+            if let Some(&index) = by_server.get(&server) {
+                // AXWindows can expose a transient alias before its standard root window.
+                // Select the canonical description before rebinding the actor's AX handle.
+                let current = &selected[index].0;
+                let incoming = &observation.0;
+                if (incoming.is_root, incoming.is_standard) > (current.is_root, current.is_standard)
+                {
+                    selected[index] = observation;
+                }
+                continue;
+            }
+            by_server.insert(server, selected.len());
+        }
+        selected.push(observation);
+    }
+    selected
+}
+
 impl Drop for State {
     fn drop(&mut self) { self.enhanced_ui.restore_if_needed(&self.app); }
 }
@@ -2965,7 +2993,99 @@ mod frame_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::is_transient_menu_role;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    use super::{WindowId, is_transient_menu_role, select_inventory_observations};
+    use crate::actor::reactor::testing::{make_window_info, make_windows, test_context};
+    use crate::common::config::LayoutMode;
+    use crate::layout_engine::LayoutCommand;
+    use crate::sys::screen::SpaceId;
+    use crate::sys::window_server::WindowServerId;
+
+    #[test]
+    fn inventory_selection_keeps_the_canonical_handle_without_merging_other_windows() {
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(800., 600.));
+        let server = WindowServerId::new(101);
+        let mut standard = make_window_info(frame, Some(server), "Main", None);
+        standard.is_minimized = true;
+        let mut transient = standard.clone();
+        transient.is_standard = false;
+        transient.is_root = false;
+        transient.is_minimized = false;
+        let other = make_window_info(frame, Some(WindowServerId::new(102)), "Other", None);
+        let anonymous = make_window_info(frame, None, "No native identity", None);
+        let selected = select_inventory_observations(vec![
+            (transient, "transient handle"),
+            (other, "other handle"),
+            (standard.clone(), "main handle"),
+            (anonymous.clone(), "anonymous one"),
+            (standard, "equivalent later handle"),
+            (anonymous, "anonymous two"),
+        ]);
+        assert_eq!(
+            selected.iter().map(|(_, handle)| *handle).collect::<Vec<_>>(),
+            [
+                "main handle",
+                "other handle",
+                "anonymous one",
+                "anonymous two"
+            ]
+        );
+        assert!(selected[0].0.is_minimized);
+    }
+
+    #[test]
+    fn duplicate_inventory_transient_cannot_suspend_the_main_window() {
+        for bundle in ["com.apple.iCal", "md.obsidian"] {
+            for transient_first in [true, false] {
+                let (mut apps, mut reactor) = test_context();
+                let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1440., 902.));
+                let space = SpaceId::new(1);
+                let main = WindowId::new(7, 1);
+                apps.make_app_and_settle_on_screen(
+                    &mut reactor,
+                    screen,
+                    space,
+                    main.pid,
+                    make_windows(1),
+                );
+                reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                    workspace: None,
+                    mode: LayoutMode::Scrolling,
+                });
+                apps.simulate_until_quiet(&mut reactor);
+                let before = reactor.query_window_info(main).unwrap();
+                let owner = reactor.test_workspace_for_window(space, main);
+                let mut standard = make_windows(1).remove(0);
+                standard.sys_id = Some(reactor.test_window_server_id(main));
+                standard.bundle_id = Some(bundle.to_string());
+                standard.frame = before.info.frame;
+                standard.ax_role = Some("AXWindow".to_string());
+                standard.ax_subrole = Some("AXStandardWindow".to_string());
+                let mut transient = standard.clone();
+                transient.is_standard = false;
+                transient.is_root = false;
+                transient.ax_subrole = Some("AXDialog".to_string());
+                transient.frame.size = CGSize::new(180., 80.);
+                let candidates = if transient_first {
+                    vec![(transient, main), (standard, main)]
+                } else {
+                    vec![(standard, main), (transient, main)]
+                };
+                let inventory = select_inventory_observations(candidates)
+                    .into_iter()
+                    .map(|(info, wid)| (wid, info))
+                    .collect();
+                reactor.discover_test_windows(main.pid, inventory, vec![main]);
+                apps.simulate_until_quiet(&mut reactor);
+                let after = reactor.query_window_info(main).unwrap_or_else(|| {
+                    panic!("{bundle}: transient_first={transient_first} removed the main window")
+                });
+                assert_eq!(reactor.test_workspace_for_window(space, main), owner);
+                assert_eq!(after.info.frame, before.info.frame);
+            }
+        }
+    }
 
     #[test]
     fn transient_menu_roles_are_not_window_candidates() {
