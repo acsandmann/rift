@@ -1735,6 +1735,9 @@ fn pointer_over_empty_display_activates_context_and_returning_resyncs_menu_bar_d
     reactor.maybe_send_menu_update();
     assert_eq!(latest_menu_active_space(&mut menu_rx), Some(left));
 
+    let (tx, mut broadcasts) = actor::channel();
+    reactor.channels.event_broadcaster = tx;
+
     // Menu open blocks pointer-driven empty display activation.
     reactor.handle_event(Event::MenuOpened(1));
     reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(1500., 500.)));
@@ -1762,6 +1765,13 @@ fn pointer_over_empty_display_activates_context_and_returning_resyncs_menu_bar_d
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| {
         assert_eq!(display.borrow().as_deref(), Some("test-display-0"));
     });
+    let focused_spaces: Vec<_> = std::iter::from_fn(|| broadcasts.try_recv().ok())
+        .filter_map(|(_, event)| match event {
+            BroadcastEvent::WorkspaceChanged { space_id, .. } => Some(space_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(focused_spaces, [right.get(), left.get()]);
 }
 
 #[test]

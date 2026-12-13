@@ -1157,6 +1157,7 @@ impl Reactor {
                         || crate::sys::app::is_own_window_focused(window))
                     && self.layout_manager.layout_engine.focused_window() == Some(window)
                 {
+                    let previous = self.default_query_space();
                     if let Some(space) = self.assigned_space_for_window_id(window)
                         && self.is_space_active(space)
                         && self.space_state.screen_by_space(space).is_some()
@@ -1164,7 +1165,7 @@ impl Reactor {
                             || self.space_state.menu_bar_space != Some(space))
                         && self.activate_display_context_now(space)
                     {
-                        self.maybe_send_menu_update();
+                        self.publish_pointer_display_change(previous);
                     }
                     self.mouse_inventory_hit = None;
                     // Refresh the command display without native queries or
@@ -1174,8 +1175,9 @@ impl Reactor {
                 Event::MouseMoved(wsid)
             }
             Event::MouseMovedToEmptyDisplay(point) => {
+                let previous = self.default_query_space();
                 if self.activate_empty_display_at_point(point) {
-                    self.maybe_send_menu_update();
+                    self.publish_pointer_display_change(previous);
                 }
                 return;
             }
@@ -1353,11 +1355,19 @@ impl Reactor {
         let transient_count = self.transient_focus.windows.len();
         self.observe_transient_lifecycle(&event);
         let may_make_ready = matches!(&event, Event::SpaceStateChanged(_));
+        let previously_focused_space = self.default_query_space();
         let previously_focused_window = self.main_window();
         let claim_suppressed_ffm =
             self.windows.suppresses_focus_follows_mouse(previously_focused_window);
         let mut changes = Changes::default();
         let error = self.dispatch(event, &mut changes).err();
+        // Moving focus between visible workspaces changes is_focused without
+        // changing either display's active workspace or window membership.
+        if let Some(space) =
+            self.default_query_space().filter(|&s| Some(s) != previously_focused_space)
+        {
+            changes.space(space).workspace_changed = true;
+        }
         changes.refresh_notifications |= transient_count != self.transient_focus.windows.len();
         let focused_window = self.main_window();
         changes.refresh_ffm |=
@@ -6205,6 +6215,17 @@ impl Reactor {
         let changed = self.activate_display_context_now(space);
         changes.refresh_menu |= changed;
         changed
+    }
+
+    // Pointer fast paths skip the normal dispatch and publication pass.
+    fn publish_pointer_display_change(&mut self, previous: Option<SpaceId>) {
+        if let Some(space) = self.default_query_space().filter(|&s| Some(s) != previous) {
+            self.publish_space_changes(space, SpaceChange {
+                workspace_changed: true,
+                ..Default::default()
+            });
+        }
+        self.maybe_send_menu_update();
     }
 
     fn activate_empty_display_at_point(&mut self, point: CGPoint) -> bool {
