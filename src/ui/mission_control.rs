@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use cgs::screencapture::preview::{DesktopSurfaceFrame, PreviewLayer, WarmPreviewSize};
 use cgs::compositor::{CgsWindow, LayerTransaction, WindowSurface, release_layer_tree};
+use cgs::screencapture::preview::{DesktopSurfaceFrame, PreviewLayer, WarmPreviewSize};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DeclaredClass, define_class};

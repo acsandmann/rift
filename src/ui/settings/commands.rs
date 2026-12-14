@@ -1062,8 +1062,9 @@ impl Shortcuts {
             });
         let feedback =
             cgs::ui::settings::ShortcutEditor::feedback(&ui, parameter_error, message, conflicts);
-        let content =
-            cgs::ui::settings::ShortcutEditor::new(&ui, picker, params, &recorder, feedback, cancel);
+        let content = cgs::ui::settings::ShortcutEditor::new(
+            &ui, picker, params, &recorder, feedback, cancel,
+        );
         self.close_editor();
         show_sheet(ui, &model, "New Shortcut", content);
     }
@@ -1323,8 +1324,8 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
     });
     add.accessibility_label("Add Shortcut…");
     let weak = Rc::downgrade(&page);
-    let view = Rc::new(cgs::ui::tabs::TabSelector::new(&ui, &["Assigned", "All"]).on_change(
-        move |index| {
+    let view = Rc::new(
+        cgs::ui::tabs::TabSelector::new(&ui, &["Assigned", "All"]).on_change(move |index| {
             if let Some(page) = weak.upgrade() {
                 page.all_actions.set(index == 1);
                 if index == 1 {
@@ -1335,8 +1336,8 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
                     page.filter();
                 }
             }
-        },
-    ));
+        }),
+    );
     view.set_selected(0);
     view.accessibility_label("Shortcut visibility");
     view.tooltip("Show assigned shortcuts or all available actions");

@@ -157,8 +157,11 @@ fn about_identity(ui: &Ui) -> VStack {
 }
 
 fn about_updates(ui: &Ui, env: &Rc<Env>) -> Section {
-    let status =
-        Rc::new(Label::new(ui, "Not checked yet").wrapping().color(&cgs::ui::style::Color::label()));
+    let status = Rc::new(
+        Label::new(ui, "Not checked yet")
+            .wrapping()
+            .color(&cgs::ui::style::Color::label()),
+    );
     status.accessibility_label("Update status");
     let icon = Rc::new(ImageView::symbol(ui, "arrow.triangle.2.circlepath").unwrap());
     icon.width(16.0);
