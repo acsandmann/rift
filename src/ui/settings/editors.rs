@@ -1,18 +1,18 @@
-use cgs::collection::SettingsList;
-use cgs::controls::{
+use cgs::ui::collection::SettingsList;
+use cgs::ui::controls::{
     AddRemoveControl, Button, Checkbox, IconButton, NumberField, Popup, SheetActions,
 };
-use cgs::image::Image;
-use cgs::input::{SearchField, TextField};
-use cgs::layout::{
+use cgs::ui::image::Image;
+use cgs::ui::input::{SearchField, TextField};
+use cgs::ui::layout::{
     Disclosure, Divider, GroupBox, HStack, ScrollView, Spacer, VStack, uniform_insets,
 };
-use cgs::menu::{Menu, MenuItem};
-use cgs::settings::{Section, SettingsPage, SettingsRow, Validation, ValidationMessage};
-use cgs::text::{Caption, Label, SectionTitle};
-use cgs::view::{Metrics, NativeControl, NativeView, PageHost, WeakView};
-use cgs::window::Popover;
-use cgs::{CGPoint, Insets, Ui};
+use cgs::ui::menu::{Menu, MenuItem};
+use cgs::ui::settings::{Section, SettingsPage, SettingsRow, Validation, ValidationMessage};
+use cgs::ui::text::{Caption, Label, SectionTitle};
+use cgs::ui::view::{Metrics, NativeControl, NativeView, PageHost, WeakView};
+use cgs::ui::window::Popover;
+use cgs::ui::{CGPoint, Insets, Ui};
 use objc2_app_kit::NSAccessibility;
 
 use super::pages::{layouts, optional_number};
@@ -151,7 +151,7 @@ fn record_editor_with_delete(
     } else {
         cancel
     };
-    let sheet = cgs::settings::editor_sheet(
+    let sheet = cgs::ui::settings::editor_sheet(
         &ui,
         title,
         page.view.clone(),
@@ -854,7 +854,7 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
         )
         .full_length()
         .empty_message("No matching rules")
-        .symbol("app")
+        .symbol("macwindow")
         .images(application_icons(model, |rule: &AppWorkspaceRule| {
             rule.app_id.as_deref()
         }))
@@ -1047,7 +1047,7 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
             item.set_checked(filter.get() == index);
         }
     });
-    let header = Rc::new(cgs::settings::ShortcutPresentation::toolbar(
+    let header = Rc::new(cgs::ui::settings::ShortcutPresentation::toolbar(
         &ui,
         add,
         Popup::actions(&ui, "Filter rules by workspace", menu),
@@ -1094,8 +1094,7 @@ use super::applications::{AppMatch, Choice};
 fn application_picker(
     ui: Ui,
     model: &Rc<Model>,
-    height: f64,
-    mut choose: impl FnMut(Option<AppMatch>) + 'static,
+    mut choose: impl FnMut(AppMatch) + 'static,
 ) -> VStack {
     let refreshing = Rc::new(Cell::new(false));
     let selecting = refreshing.clone();
@@ -1106,27 +1105,33 @@ fn application_picker(
             |app| app.target.0.clone().unwrap_or_default(),
         )
         .empty_message("No matching applications")
-        .fit_content(height)
-        .symbol("app")
+        .symbol("macwindow")
         .images(application_icons(model, |app: &Rc<Choice>| {
             app.target.0.as_deref()
         }))
         .on_select_item(move |app| {
-            if !selecting.get() {
-                choose(app.map(|app| app.target.clone()));
+            if let Some(app) = app.filter(|_| !selecting.get()) {
+                choose(app.target.clone());
             }
         }),
     );
+    // Keep five rows of space as the query and application inventory change.
+    list.height(5.0 * list.ns_table_view().rowHeight());
     list.set_rows(model.env.inventory.borrow().matching(""));
     let weak_env = Rc::downgrade(&model.env);
     let weak_list = Rc::downgrade(&list);
     let search = Rc::new(
         SearchField::new(&ui)
-            .placeholder("Search by app name or bundle identifier")
+            .placeholder("Search apps or bundle IDs")
             .on_change(move |query| {
                 if let (Some(env), Some(list)) = (weak_env.upgrade(), weak_list.upgrade()) {
                     list.set_selected(None);
-                    list.set_rows(env.inventory.borrow().matching(&query.trim().to_lowercase()));
+                    let rows = env.inventory.borrow().matching(&query.trim().to_lowercase());
+                    let has_results = !rows.is_empty();
+                    list.set_rows(rows);
+                    if has_results {
+                        list.scroll_to(0);
+                    }
                 }
             }),
     );
@@ -1153,7 +1158,13 @@ fn application_picker(
     if model.env.installed_applications.borrow().is_none() {
         model.env.send(Action::RefreshRuntime, Box::new(|_| {}));
     }
-    VStack::new(&ui).push(search).push(list)
+    search.accessibility_label("Search applications");
+    search.control_size(objc2_app_kit::NSControlSize::Large);
+    VStack::new(&ui)
+        .insets(uniform_insets(12.0))
+        .spacing(10.0)
+        .push(search)
+        .push(list)
 }
 
 fn application_icons<T, F: Fn(&T) -> Option<&str> + 'static>(
@@ -1176,15 +1187,12 @@ fn app_picker(
     ));
     let dismissal = Rc::new(RefCell::new(Weak::<Popover>::new()));
     let dismiss = dismissal.clone();
-    let content = application_picker(ui, model, 240.0, move |target| {
-        if let Some(target) = target {
-            choose(target);
-            if let Some(popover) = dismiss.borrow().upgrade() {
-                popover.close();
-            }
+    let content = application_picker(ui, model, move |target| {
+        choose(target);
+        if let Some(popover) = dismiss.borrow().upgrade() {
+            popover.close();
         }
-    })
-    .insets(uniform_insets(12.0));
+    });
     // A popover sizes to its content, and the search field and list have no width of their own.
     content.width(360.0);
     let popover = Rc::new(Popover::new(&ui, content));
@@ -1322,7 +1330,7 @@ fn window_tag_picker(f: &mut FormBuilder, model: &Rc<Model>, i: usize) -> Settin
             Rc::downgrade(&message),
         );
         let checkbox = Rc::new(Checkbox::new(&ui, &label).on_change(change));
-        checkbox.ns_button().setFont(Some(&cgs::style::Font::caption()));
+        checkbox.ns_button().setFont(Some(&cgs::ui::style::Font::caption()));
         checkbox.tooltip(&format!("{name} · bit {}", mask.trailing_zeros()));
         f.sync_when(&checkbox, get, |input, value| input.set_value(*value));
         let bit = Caption::single_line(&ui, &format!("Bit {}", mask.trailing_zeros()));
@@ -1826,7 +1834,7 @@ pub(super) fn strings(
     get: impl Fn(&ConfigSource) -> Vec<String> + Copy + Send + 'static,
     set: impl Fn(&mut ConfigSource, Vec<String>) + Copy + Send + 'static,
 ) -> Section {
-    use cgs::settings::{StringListEdit, editable_strings};
+    use cgs::ui::settings::{StringListEdit, editable_strings};
 
     let ui = f.ui;
     let message = Rc::new(ValidationMessage::new(&ui));
@@ -2071,7 +2079,7 @@ pub(super) fn display_inspector(ui: Ui, model: &Rc<Model>) -> Page {
         .push(state.adding.clone())
         .push(objc2::Message::retain(state.status.ns_view()));
     let row = SettingsRow::new(&ui, "Display", control).label_baseline(state.popup.ns_view());
-    let alignment = cgs::settings::FormAlignment::new(180.0);
+    let alignment = cgs::ui::settings::FormAlignment::new(180.0);
     let page = VStack::new(&ui)
         .spacing(10.0)
         .push(Section::form(&ui, "").aligned(&alignment).row(row))
@@ -2087,7 +2095,7 @@ pub(super) fn display_inspector(ui: Ui, model: &Rc<Model>) -> Page {
 fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
     use super::pages::{AXES, EDGES, set_spacing_gap, spacing_gap};
     let mut f = FormBuilder::new(ui, model);
-    let alignment = cgs::settings::FormAlignment::new(180.0);
+    let alignment = cgs::ui::settings::FormAlignment::new(180.0);
     let mut section = Section::form(&ui, "").aligned(&alignment);
     for outer in [true, false] {
         let names: &[&str] = if outer { &EDGES } else { &AXES };
@@ -2301,7 +2309,7 @@ fn override_group(
             reset.set_hidden(!custom);
         }
     });
-    let control = cgs::controls::number_field_group(&ui, unit, fields).push(reset);
+    let control = cgs::ui::controls::number_field_group(&ui, unit, fields).push(reset);
     f.row(title, control, message).description_view(status).label_baseline(&first)
 }
 

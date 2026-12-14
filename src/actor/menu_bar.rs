@@ -3,7 +3,7 @@ use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cgs::MainThreadMarker;
+use cgs::ui::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSMenu, NSRunningApplication};
 use objc2_core_foundation::CGRect;
 use parking_lot::Mutex;
@@ -374,7 +374,7 @@ impl Menu {
     }
 
     fn open_path_or_url(target: impl AsRef<Path>) {
-        cgs::app::Application::open(&target.as_ref().to_string_lossy());
+        cgs::ui::app::Application::open(&target.as_ref().to_string_lossy());
     }
 
     fn reload_config(&self) {

@@ -1,15 +1,15 @@
-use cgs::Ui;
-use cgs::collection::{EditableList, Table};
-use cgs::controls::{Button, Popup, SheetActions};
-use cgs::input::{
+use cgs::ui::Ui;
+use cgs::ui::collection::{EditableList, Table};
+use cgs::ui::controls::{Button, Popup, SheetActions};
+use cgs::ui::input::{
     Key, KeyRecorder, KeyShortcut, ModifierRecorder, Modifiers, SearchField, TextField,
 };
-use cgs::layout::{HStack, VStack};
-use cgs::menu::{Menu, MenuItem};
-use cgs::settings::{SettingsRow, ShortcutPresentation as Style, ValidationMessage};
-use cgs::text::{Label, SecondaryLabel};
-use cgs::view::NativeView;
-use cgs::window::{Popover, Sheet};
+use cgs::ui::layout::{HStack, VStack};
+use cgs::ui::menu::{Menu, MenuItem};
+use cgs::ui::settings::{SettingsRow, ShortcutPresentation as Style, ValidationMessage};
+use cgs::ui::text::{Label, SecondaryLabel};
+use cgs::ui::view::NativeView;
+use cgs::ui::window::{Popover, Sheet};
 use objc2::Message;
 use rift_protocol::{
     CommandArgument as Arg, Direction, DisplaySelector, LayoutCommand as L, ReactorCommand as R,
@@ -194,8 +194,8 @@ impl PartialEq for Row {
     fn eq(&self, other: &Self) -> bool { std::ptr::eq(self, other) }
 }
 struct RowControls {
-    view: Rc<cgs::view::View>,
-    cell: cgs::view::View,
+    view: Rc<cgs::ui::view::View>,
+    cell: cgs::ui::view::View,
     divider: Rc<HStack>,
     name: Rc<Label>,
     _recorder: Rc<KeyRecorder>,
@@ -235,7 +235,7 @@ struct Shortcuts {
     popover: RefCell<Option<Popover>>,
     rows: RefCell<Vec<Rc<Row>>>,
     table: Rc<Table<ShortcutItem>>,
-    advanced: RefCell<Option<Rc<cgs::view::View>>>,
+    advanced: RefCell<Option<Rc<cgs::ui::view::View>>>,
     empty: SecondaryLabel,
     welcome: Rc<VStack>,
     welcome_defaults: Rc<HStack>,
@@ -646,7 +646,7 @@ impl Shortcuts {
                 parameter.accessibility_label(&title);
             }
         }
-        let presentation = cgs::settings::ShortcutRow::new(
+        let presentation = cgs::ui::settings::ShortcutRow::new(
             &ui,
             name.clone(),
             parameter,
@@ -948,14 +948,14 @@ impl Shortcuts {
         let ui = self.ui;
         let actions = actions()
             .iter()
-            .map(|(group, title, command)| cgs::settings::PickerAction {
+            .map(|(group, title, command)| cgs::ui::settings::PickerAction {
                 group: SECTIONS[*group].into(),
                 title: (*title).into(),
                 keywords: search_query(&summary(command, defaults(), &[])),
             })
             .collect();
         let (page, cancelled) = (Rc::downgrade(self), Rc::downgrade(self));
-        let picker = Rc::new(cgs::settings::ActionPicker::new(
+        let picker = Rc::new(cgs::ui::settings::ActionPicker::new(
             &ui,
             actions,
             move |index| {
@@ -1007,7 +1007,7 @@ impl Shortcuts {
             });
             if let Some(control) = parameters(ui, &model, &command, true, set, error.clone()) {
                 params.set_hidden(false);
-                params.add(cgs::settings::ShortcutEditor::option(&ui, control));
+                params.add(cgs::ui::settings::ShortcutEditor::option(&ui, control));
             } else {
                 params.set_hidden(true);
             }
@@ -1061,9 +1061,9 @@ impl Shortcuts {
                 }
             });
         let feedback =
-            cgs::settings::ShortcutEditor::feedback(&ui, parameter_error, message, conflicts);
+            cgs::ui::settings::ShortcutEditor::feedback(&ui, parameter_error, message, conflicts);
         let content =
-            cgs::settings::ShortcutEditor::new(&ui, picker, params, &recorder, feedback, cancel);
+            cgs::ui::settings::ShortcutEditor::new(&ui, picker, params, &recorder, feedback, cancel);
         self.close_editor();
         show_sheet(ui, &model, "New Shortcut", content);
     }
@@ -1323,7 +1323,7 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
     });
     add.accessibility_label("Add Shortcut…");
     let weak = Rc::downgrade(&page);
-    let view = Rc::new(cgs::tabs::TabSelector::new(&ui, &["Assigned", "All"]).on_change(
+    let view = Rc::new(cgs::ui::tabs::TabSelector::new(&ui, &["Assigned", "All"]).on_change(
         move |index| {
             if let Some(page) = weak.upgrade() {
                 page.all_actions.set(index == 1);
@@ -1383,7 +1383,7 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
         combinations,
     )));
     let body = Style::body(&ui, table);
-    let mut result = f.finish(cgs::settings::ScrollHeader::new(&ui, filters, body));
+    let mut result = f.finish(cgs::ui::settings::ScrollHeader::new(&ui, filters, body));
     result.header = Some(toolbar);
     timing::finish(phase, "keyboard page shell");
     result

@@ -1,7 +1,7 @@
 use std::collections::HashSet as StdHashSet;
 use std::time::Duration;
 
-use cgs::compositor::{CoverPainter, OpaqueCover};
+use cgs::screencapture::cover::{CoverPainter, OpaqueCover};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::kCGUtilityWindowLevel;
 

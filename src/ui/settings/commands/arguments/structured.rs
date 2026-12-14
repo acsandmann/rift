@@ -2,7 +2,7 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use cgs::settings::{CommandForm, FormEdit, FormField, FormValue};
+use cgs::ui::settings::{CommandForm, FormEdit, FormField, FormValue};
 use rift_protocol::{RestoreScope, RestoreSource, WindowId};
 
 use super::*;

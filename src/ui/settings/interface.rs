@@ -1,15 +1,15 @@
 //! Interface preferences. Previews are event-driven native views, never windows.
-use cgs::app::Application;
-use cgs::controls::{Button, NumberSlider, PathField};
-use cgs::drawing::VisualEffect;
-use cgs::input::KeyRecorder;
-use cgs::layout::{HStack, Spacer, VStack};
-use cgs::settings::{Section, SettingsPage, ValidationMessage};
-use cgs::style::Font;
-use cgs::tabs::TabSelector;
-use cgs::text::{Caption, Label};
-use cgs::view::{NativeControl, NativeView, WeakView};
-use cgs::{Insets, Ui};
+use cgs::ui::app::Application;
+use cgs::ui::controls::{Button, NumberSlider, PathField};
+use cgs::ui::drawing::VisualEffect;
+use cgs::ui::input::KeyRecorder;
+use cgs::ui::layout::{HStack, Spacer, VStack};
+use cgs::ui::settings::{Section, SettingsPage, ValidationMessage};
+use cgs::ui::style::Font;
+use cgs::ui::tabs::TabSelector;
+use cgs::ui::text::{Caption, Label};
+use cgs::ui::view::{NativeControl, NativeView, WeakView};
+use cgs::ui::{Insets, Ui};
 use objc2_app_kit::*;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 

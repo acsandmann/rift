@@ -1,9 +1,9 @@
-use cgs::controls::SheetActions;
-use cgs::layout::VStack;
-use cgs::settings::Section;
-use cgs::text::SectionTitle;
-use cgs::view::NativeView;
-use cgs::{CGPoint, CGRect, CGSize, Insets, Ui};
+use cgs::ui::controls::SheetActions;
+use cgs::ui::layout::VStack;
+use cgs::ui::settings::Section;
+use cgs::ui::text::SectionTitle;
+use cgs::ui::view::NativeView;
+use cgs::ui::{CGPoint, CGRect, CGSize, Insets, Ui};
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{
@@ -1379,7 +1379,7 @@ fn keyboard_controls(
         action(root, "Clear shortcut").is_none(),
         "idle rows must not allocate recording-only buttons"
     );
-    let _host = cgs::window::Window::new(&ui).content(page.view.clone());
+    let _host = cgs::ui::window::Window::new(&ui).content(page.view.clone());
     _host.ns_window().setContentSize(CGSize::new(700.0, 600.0));
     _host.show();
     root.layoutSubtreeIfNeeded();
@@ -1825,7 +1825,7 @@ fn keyboard_controls(
     click(&named::<NSButton>(&editor, "Cancel").unwrap());
     hover.mouseExited(&event);
     assert!(extra.isHidden());
-    root.setFrameSize(CGSize::new(cgs::view::Metrics::DETAIL_MIN_WIDTH, 600.0));
+    root.setFrameSize(CGSize::new(cgs::ui::view::Metrics::DETAIL_MIN_WIDTH, 600.0));
     root.layoutSubtreeIfNeeded();
     assert!(
         find::<objc2_app_kit::NSScrollView>(root)
@@ -1835,7 +1835,7 @@ fn keyboard_controls(
             .frame()
             .size
             .width
-            <= cgs::view::Metrics::DETAIL_MIN_WIDTH
+            <= cgs::ui::view::Metrics::DETAIL_MIN_WIDTH
     );
     assert!(pending.try_recv().is_err());
     let mut empty = settings.model().source.borrow().as_ref().clone();
@@ -2305,6 +2305,16 @@ fn late_runtime_populates_picker(
         .find(|content| find::<NSTableView>(content).is_some())
         .expect("application picker popover");
     let list = find::<NSTableView>(&picker).unwrap();
+    let search = find::<objc2_app_kit::NSSearchField>(&picker).unwrap();
+    picker.layoutSubtreeIfNeeded();
+    let field = search.frame();
+    let size = picker.bounds().size;
+    assert!(
+        field.origin.x >= 8.0 && size.width - field.origin.x - field.size.width >= 8.0,
+        "leave room for the search field focus ring"
+    );
+    let results = list.enclosingScrollView().unwrap();
+    assert!(results.bounds().size.height >= 5.0 * list.rowHeight() - 1.0);
     assert_eq!(list.numberOfRows(), 0);
     settings.refresh_applications(vec![rift_protocol::ApplicationData {
         pid: 1,
@@ -2314,6 +2324,12 @@ fn late_runtime_populates_picker(
         window_count: 1,
     }]);
     assert_eq!(list.numberOfRows(), 1, "late runtime populates an open picker");
+    picker.layoutSubtreeIfNeeded();
+    assert_eq!(picker.bounds().size, size);
+    change_text(&search, "no matches");
+    assert_eq!(list.numberOfRows(), 0);
+    change_text(&search, "dev.test");
+    assert_eq!(list.numberOfRows(), 1);
     list.selectRowIndexes_byExtendingSelection(
         &objc2_foundation::NSIndexSet::indexSetWithIndex(0),
         false,
@@ -2541,7 +2557,7 @@ pub fn render(
             .push(SectionTitle::new(&ui, "Workspace 2"))
             .push(page.view.clone())
             .push(SheetActions::new(&ui));
-        let sheet = cgs::window::Window::new(&ui).title("Workspace 2").content(content);
+        let sheet = cgs::ui::window::Window::new(&ui).title("Workspace 2").content(content);
         let sheet_window = sheet.ns_window();
         sheet_window.setAppearance(window.appearance().as_deref());
         let view = sheet_window.contentView().unwrap();

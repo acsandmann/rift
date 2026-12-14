@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use cgs::compositor::preview::{DesktopSurfaceFrame, PreviewLayer, WarmPreviewSize};
+use cgs::screencapture::preview::{DesktopSurfaceFrame, PreviewLayer, WarmPreviewSize};
 use cgs::compositor::{CgsWindow, LayerTransaction, WindowSurface, release_layer_tree};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -379,7 +379,7 @@ fn symbol(parent: &CALayer, name: &str, x: f64, scale: f64) {
         &NSColor::colorWithWhite_alpha(0.85, 0.7),
     );
     if let Some(image) =
-        cgs::image::Symbol::header(name).and_then(|i| i.imageWithSymbolConfiguration(&config))
+        cgs::ui::image::Symbol::header(name).and_then(|i| i.imageWithSymbolConfiguration(&config))
         && let Some(cg) =
             unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) }
     {
@@ -459,7 +459,7 @@ struct SceneWindow {
     world: CGRect,
     // Decorations share the camera but stay sharp and understated at small scales.
     shadow: Retained<CALayer>,
-    preview: cgs::compositor::preview::PreviewLayer,
+    preview: cgs::screencapture::preview::PreviewLayer,
     preview_frame: Option<(u32, i32, Instant)>,
     icon_image: Option<Retained<CGImage>>,
 }
@@ -481,7 +481,7 @@ impl SceneWindow {
         shadow.setShadowOffset(CGSize::new(0., 10.));
         shadow.setZPosition(0.5);
         root.addSublayer(&shadow);
-        let preview = cgs::compositor::preview::PreviewLayer::new();
+        let preview = cgs::screencapture::preview::PreviewLayer::new();
         preview.layer().setMasksToBounds(true);
         preview.layer().setCornerRadius(10.);
         shadow.addSublayer(preview.layer());
@@ -497,7 +497,7 @@ impl SceneWindow {
         }
     }
 
-    fn set_frame(&mut self, frame: &cgs::compositor::preview::PreviewSurfaceFrame) -> bool {
+    fn set_frame(&mut self, frame: &cgs::screencapture::preview::PreviewSurfaceFrame) -> bool {
         let identity = (frame.window_id(), frame.process_id());
         if self.preview_frame.is_some_and(|(id, pid, received)| {
             (id, pid) == identity && received > frame.received_at()
@@ -646,10 +646,10 @@ struct DisplayOverview {
     help: Retained<CATextLayer>,
     help_index: Option<usize>,
     last_percentage: i32,
-    captures: Option<cgs::compositor::preview::PreviewCaptureSession>,
+    captures: Option<cgs::screencapture::preview::PreviewCaptureSession>,
     clock: Option<crate::sys::display_link::DisplayLink>,
     camera_input: Instant,
-    sources: Vec<cgs::compositor::preview::PreviewSource>,
+    sources: Vec<cgs::screencapture::preview::PreviewSource>,
     policy_dirty: bool,
     capture_dirty: Arc<AtomicBool>,
     capture_pixels: usize,
@@ -1439,15 +1439,15 @@ impl DisplayOverview {
             let shrink = (pixels / (width as f64 * height as f64)).sqrt().min(1.);
             let width = (width as f64 * shrink).floor().max(1.) as usize;
             let height = (height as f64 * shrink).floor().max(1.) as usize;
-            self.sources.push(cgs::compositor::preview::PreviewSource {
+            self.sources.push(cgs::screencapture::preview::PreviewSource {
                 window_id: w.data.info.sys_id.unwrap().as_u32(),
                 process_id: w.data.id.pid,
                 mode: if visible {
-                    cgs::compositor::preview::CaptureMode::Live
+                    cgs::screencapture::preview::CaptureMode::Live
                 } else {
-                    cgs::compositor::preview::CaptureMode::Snapshot
+                    cgs::screencapture::preview::CaptureMode::Snapshot
                 },
-                resolution: cgs::compositor::preview::CaptureResolution::Thumbnail {
+                resolution: cgs::screencapture::preview::CaptureResolution::Thumbnail {
                     width,
                     height,
                 },
@@ -1504,7 +1504,7 @@ struct DesktopBackground {
     scale: f64,
     wallpaper: Option<Retained<objc2_foundation::NSURL>>,
     generation: u64,
-    snapshot: Option<cgs::compositor::preview::DesktopSnapshot>,
+    snapshot: Option<cgs::screencapture::preview::DesktopSnapshot>,
     image: Option<DesktopSurfaceFrame>,
 }
 
@@ -1568,7 +1568,7 @@ impl DesktopBackgrounds {
             self.generation += 1;
             let generation = self.generation;
             // Capture half a pixel per point for the dimmed overview background.
-            match cgs::compositor::preview::DesktopSnapshot::new(display_id, 0.5, move || {
+            match cgs::screencapture::preview::DesktopSnapshot::new(display_id, 0.5, move || {
                 wake.send(Event::DesktopBackgroundReady(display_id, generation));
             }) {
                 Ok(snapshot) => self.entries.push(DesktopBackground {
@@ -1631,7 +1631,7 @@ pub(crate) struct PreviewCache {
         ScreenInfo,
         CGRect,
         f64,
-        cgs::compositor::preview::PreviewCaptureSession,
+        cgs::screencapture::preview::PreviewCaptureSession,
         ViewState,
     )>,
 }
@@ -1651,7 +1651,7 @@ impl PreviewCache {
     fn take(
         &mut self,
         d: &mut DisplayOverview,
-    ) -> Option<cgs::compositor::preview::PreviewCaptureSession> {
+    ) -> Option<cgs::screencapture::preview::PreviewCaptureSession> {
         self.captures.retain(|(key, bounds, scale, _, _)| {
             key.display_uuid != d.info.display_uuid
                 || (key.id == d.info.id
@@ -1777,7 +1777,7 @@ fn start_display(
         if d.captures.is_none() {
             let tx = wake.clone();
             let dirty = d.capture_dirty.clone();
-            d.captures = cgs::compositor::preview::PreviewCaptureSession::new(move || {
+            d.captures = cgs::screencapture::preview::PreviewCaptureSession::new(move || {
                 if !dirty.swap(true, Ordering::AcqRel) {
                     tx.send(crate::actor::mission_control::Event::PumpPreviews);
                 }
@@ -1805,7 +1805,7 @@ struct Drag {
     pending: bool,
     destination: usize,
     frame: CGRect,
-    canvas: Option<cgs::compositor::preview::PreviewLayer>,
+    canvas: Option<cgs::screencapture::preview::PreviewLayer>,
     badge: Retained<CALayer>,
     overlay: Retained<CALayer>,
     point: CGPoint,
@@ -1838,7 +1838,7 @@ pub struct OverviewSession {
     active: usize,
     selection: Selection,
     drag: Option<Drag>,
-    pending_drop: Option<(Drag, Option<cgs::compositor::preview::PreviewSurfaceFrame>)>,
+    pending_drop: Option<(Drag, Option<cgs::screencapture::preview::PreviewSurfaceFrame>)>,
     pressed: Option<(CGPoint, Camera)>,
     drop: Option<OverviewDrop>,
     phase: Phase,
@@ -3185,7 +3185,7 @@ impl OverviewSession {
             drag.canvas = None;
             drag.overlay.setFrame(CGRect::new(CGPoint::ZERO, d.bounds.size));
             d.root.addSublayer(&drag.overlay);
-            let mut canvas = cgs::compositor::preview::PreviewLayer::new();
+            let mut canvas = cgs::screencapture::preview::PreviewLayer::new();
             if let Some(owner) = &self.displays[drag.display].captures
                 && let Some(w) =
                     self.displays[drag.display].windows.iter().find(|w| w.data.id == drag.window)

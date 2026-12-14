@@ -1,5 +1,5 @@
 //! Searchable settings destinations, without constructing hidden page trees.
-use cgs::settings::SettingsSearchRow;
+use cgs::ui::settings::SettingsSearchRow;
 
 use super::Category::*;
 use super::{CATEGORIES, Category};

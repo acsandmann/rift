@@ -474,7 +474,7 @@ pub(super) fn parameters(
             } else {
                 toml_text(&cmd)
             };
-            Box::new(cgs::settings::AdvancedCommandEditor::new(
+            Box::new(cgs::ui::settings::AdvancedCommandEditor::new(
                 &ui,
                 &value,
                 draft,

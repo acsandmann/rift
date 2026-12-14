@@ -20,7 +20,7 @@ fn main() {
         return;
     }
     let mtm = objc2::MainThreadMarker::new().unwrap();
-    let ui = cgs::Ui::new(mtm);
+    let ui = cgs::ui::Ui::new(mtm);
     objc2_app_kit::NSApplication::sharedApplication(mtm).finishLaunching();
     if let Some(index) = args.iter().position(|arg| arg == "--render") {
         settings::native_tests::render(
@@ -35,7 +35,7 @@ fn main() {
                 .map(|i| args[i + 1].parse().unwrap()),
             args.iter().position(|arg| arg == "--size").map(|i| {
                 let (width, height) = args[i + 1].split_once('x').expect("--size WIDTHxHEIGHT");
-                cgs::CGSize::new(width.parse().unwrap(), height.parse().unwrap())
+                cgs::ui::CGSize::new(width.parse().unwrap(), height.parse().unwrap())
             }),
             &args[index + 1],
         );

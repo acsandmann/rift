@@ -1,10 +1,10 @@
 //! Native controls generated from config metadata, using the same ConfigActor
 //! submission and sheet draft ownership as handcrafted Settings controls.
-use cgs::controls::{NumberField, NumberSlider, Popup, Slider, Switch};
-use cgs::input::TextField;
-use cgs::settings::{Section, SettingsRow, ValidationMessage};
-use cgs::tabs::TabSelector;
-use cgs::view::NativeView;
+use cgs::ui::controls::{NumberField, NumberSlider, Popup, Slider, Switch};
+use cgs::ui::input::TextField;
+use cgs::ui::settings::{Section, SettingsRow, ValidationMessage};
+use cgs::ui::tabs::TabSelector;
+use cgs::ui::view::NativeView;
 use objc2_app_kit::NSUserInterfaceItemIdentification;
 
 use super::*;
