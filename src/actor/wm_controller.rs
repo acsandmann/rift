@@ -24,6 +24,8 @@ use crate::sys::app::{ApplicationObservation, LaunchProperty, NSRunningApplicati
 pub type Sender = actor::Sender<WmEvent>;
 
 const APP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Login reopens many apps at once, so ones found at startup get longer.
+const STARTUP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppDiscoverySource {
@@ -379,12 +381,16 @@ impl WmController {
                 );
             }
             DiscoverRunningApps => {
+                // Apps still launching (as at login, when Rift starts while
+                // apps reopen) are waited for like newly launched ones; without
+                // a deadline they were dropped until next activated.
+                let deadline = Instant::now() + STARTUP_LAUNCH_TIMEOUT;
                 for app in NSWorkspace::sharedWorkspace().runningApplications().into_iter() {
                     if !should_spawn_app(app.activationPolicy(), AppDiscoverySource::Process) {
                         continue;
                     }
                     let info = AppInfo::from(&*app);
-                    self.consider_app(app, info, AppDiscoverySource::Process, None);
+                    self.consider_app(app, info, AppDiscoverySource::Process, Some(deadline));
                 }
             }
             AppLaunch(pid, info, source) => {
