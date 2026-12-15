@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use dispatchr::queue;
@@ -45,6 +45,8 @@ struct State {
     wake: Box<dyn Fn() + Send + Sync>,
     pending: AtomicBool,
     latest: Mutex<LatestTick>,
+    clock_anchor: Mutex<Option<(Instant, f64)>>,
+    refresh_nanos: AtomicU64,
     cancelled: AtomicBool,
     paused: AtomicBool,
 }
@@ -95,6 +97,8 @@ impl DisplayLink {
             wake: Box::new(wake),
             pending: AtomicBool::new(false),
             latest: Mutex::default(),
+            clock_anchor: Mutex::new(None),
+            refresh_nanos: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             paused: AtomicBool::new(false),
         });
@@ -117,14 +121,20 @@ impl DisplayLink {
                     return;
                 }
                 let paused = state.paused.load(Ordering::Acquire);
+                let fps = screen.maximumFramesPerSecond() as f32;
+                if fps > 0.0 {
+                    let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+                    state
+                        .refresh_nanos
+                        .store(period.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+                }
                 let target = DisplayLinkTarget::alloc().set_ivars(state);
                 let target: Retained<DisplayLinkTarget> = unsafe { msg_send![super(target), init] };
                 // The target is retained by the link. It does not retain the link in return.
                 let link = unsafe { screen.displayLinkWithTarget_selector(&target, sel!(tick:)) };
-                let fps = screen.maximumFramesPerSecond() as f32;
                 if fps > 0.0 {
                     link.setPreferredFrameRateRange(CAFrameRateRange::new(
-                        30_f32.min(fps),
+                        60_f32.min(fps),
                         fps,
                         fps,
                     ));
@@ -159,22 +169,62 @@ impl DisplayLink {
 
     pub fn has_update(&self) -> bool { self.state.pending.load(Ordering::Acquire) }
 
+    pub fn refresh_period(&self) -> Option<Duration> {
+        let nanos = self.state.refresh_nanos.load(Ordering::Relaxed);
+        (nanos > 0).then(|| Duration::from_nanos(nanos))
+    }
+
     pub fn latest(&self) -> Option<(DisplayTick, Instant)> {
         self.state.pending.store(false, Ordering::Release);
         let tick = self.state.latest.lock().take()?;
         let now = Instant::now();
-        let delta = tick.target_timestamp - objc2_quartz_core::CACurrentMediaTime();
-        let target = if delta.is_finite() && delta.abs() < 1.0 {
-            let duration = std::time::Duration::from_secs_f64(delta.abs());
-            if delta >= 0.0 {
-                now + duration
-            } else {
-                now - duration
-            }
-        } else {
-            now
-        };
+        let ca_now = objc2_quartz_core::CACurrentMediaTime();
+        let target = bridge_ca_timestamp(
+            &mut self.state.clock_anchor.lock(),
+            now,
+            ca_now,
+            tick.target_timestamp,
+        );
         Some((tick, target))
+    }
+}
+
+/// Maps a Core Animation `CFTimeInterval` onto Rust's monotonic `Instant` using
+/// a stable anchor so consecutive `CADisplayLink` ticks preserve exact frame
+/// spacing without per-frame preemption jitter between two clock reads.
+fn bridge_ca_timestamp(
+    anchor: &mut Option<(Instant, f64)>,
+    now: Instant,
+    ca_now: f64,
+    target_timestamp: f64,
+) -> Instant {
+    const MAX_ANCHOR_DRIFT_SECS: f64 = 0.05;
+    if !ca_now.is_finite() || !target_timestamp.is_finite() {
+        return now;
+    }
+    let (anchor_instant, anchor_ca) = match *anchor {
+        Some((inst, ca)) => {
+            let expected_ca = ca + now.saturating_duration_since(inst).as_secs_f64();
+            if (ca_now - expected_ca).abs() <= MAX_ANCHOR_DRIFT_SECS {
+                (inst, ca)
+            } else {
+                *anchor = Some((now, ca_now));
+                (now, ca_now)
+            }
+        }
+        None => {
+            *anchor = Some((now, ca_now));
+            (now, ca_now)
+        }
+    };
+    let offset = target_timestamp - anchor_ca;
+    if !offset.is_finite() || offset.abs() > 86_400.0 {
+        return now;
+    }
+    if offset >= 0.0 {
+        anchor_instant + Duration::from_secs_f64(offset)
+    } else {
+        anchor_instant.checked_sub(Duration::from_secs_f64(-offset)).unwrap_or(now)
     }
 }
 
@@ -209,5 +259,25 @@ mod tests {
         ticks.publish(4.0, 4.008);
         assert_eq!(ticks.take().unwrap().timestamp, 4.0);
         assert!(ticks.take().is_none());
+    }
+
+    #[test]
+    fn clock_bridge_preserves_exact_cadisplaylink_frame_spacing() {
+        let mut anchor = None;
+        let base = Instant::now();
+        let period = 1.0 / 120.0;
+
+        let t1 = bridge_ca_timestamp(&mut anchor, base, 100.0, 100.0 + period);
+        let t2 = bridge_ca_timestamp(
+            &mut anchor,
+            base + Duration::from_micros(9_500),
+            100.0 + period,
+            100.0 + 2.0 * period,
+        );
+        let dt = t2.duration_since(t1).as_secs_f64();
+        assert!(
+            (dt - period).abs() < 1e-6,
+            "anchored bridge must preserve exact CADisplayLink spacing: dt={dt}, period={period}"
+        );
     }
 }

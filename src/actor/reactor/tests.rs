@@ -423,7 +423,7 @@ fn combined_inventory_geometry_changes_arrange_and_notify_once() {
         .requests()
         .into_iter()
         .filter_map(|request| match request {
-            Request::BeginWindowAnimation(window, _) => Some(window),
+            Request::BeginWindowAnimation(window, _, _) => Some(window),
             _ => None,
         })
         .collect();
@@ -7284,6 +7284,9 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
         )
     });
     manager.handle_message(rx.commands.try_recv().unwrap());
+    // Starting a spring publishes immediately. Consume its queue wake so the
+    // simulated app can receive the replacement's final frame.
+    apps.simulate_until_quiet(&mut reactor);
     let wsid = reactor.windows.window(right).unwrap().info.sys_id.unwrap();
     let txid = reactor.window_tx_store.get(&wsid).unwrap().txid;
     // An intermediate AX frame can coincide with the next layout's target.
@@ -7307,7 +7310,7 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
         )
     });
     manager.handle_message(rx.commands.try_recv().unwrap());
-    apps.requests();
+    apps.simulate_until_quiet(&mut reactor);
     manager.tick_at(std::time::Instant::now() + std::time::Duration::from_secs(1));
     let final_frame = apps
         .requests()

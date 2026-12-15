@@ -624,14 +624,15 @@ pub struct Settings {
     )]
     pub animate: bool,
     #[serde(default = "default_animation_duration")]
-    /// Duration of a window animation, in seconds.
-    // #[setting(
-    //     label = "Duration (seconds)",
-    //     group = "general",
-    //     enabled_by = "animate",
-    //     aliases = "animation speed seconds"
-    // )]
-    #[setting(ignore)]
+    /// Settling time for springs or duration of a timing curve. Zero is instant.
+    #[setting(
+        label = "Animation duration",
+        scale = 1000.0,
+        unit = "ms",
+        group = "general",
+        enabled_by = "animate",
+        aliases = "animation speed seconds spring"
+    )]
     pub animation_duration: f64,
     #[serde(default = "default_animation_fps")]
     /// Maximum window animation frame rate. Zero follows the display.
@@ -643,13 +644,13 @@ pub struct Settings {
     )]
     pub animation_fps: f64,
     #[serde(default)]
-    /// The timing curve used for window animations.
+    /// Spring carries momentum through layout changes. Other curves run for the full duration.
     #[setting(
         label = "Animation easing",
         group = "general",
         choices,
         enabled_by = "animate",
-        aliases = "transition curve"
+        aliases = "transition curve spring motion"
     )]
     pub animation_easing: AnimationEasing,
     #[serde(default = "yes")]

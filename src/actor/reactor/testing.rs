@@ -714,7 +714,7 @@ impl Apps {
                         }
                     });
                 }
-                Request::BeginWindowAnimation(wid, _) => {
+                Request::BeginWindowAnimation(wid, _, _) => {
                     self.windows.entry(wid).or_default().animating = true;
                 }
                 Request::CancelWindowAnimation(wid, _, _) => {

@@ -117,6 +117,8 @@ const WINDOW_ANIMATION_NOTIFICATIONS: &[AxNotificationKind] = &[
     AxNotificationKind::WindowResized,
 ];
 
+const POST_ANIMATION_ECHO_GRACE: Duration = Duration::from_millis(150);
+
 /// An identifier representing a window.
 ///
 /// This identifier is only valid for the lifetime of the process that owns it.
@@ -312,7 +314,7 @@ impl FrameAuthority {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FrameSource {
+pub enum FrameSource {
     #[default]
     Ordinary,
     Drag,
@@ -499,7 +501,7 @@ impl AppThreadHandle {
                 );
                 *authority = self.frame_authority.clone();
             }
-            Request::BeginWindowAnimation(_, authority)
+            Request::BeginWindowAnimation(_, _, authority)
             | Request::EndWindowAnimation(_, authority) => {
                 *authority = self.frame_authority.clone()
             }
@@ -623,7 +625,7 @@ pub enum Request {
     #[doc(hidden)]
     InteractiveFramesPending(InteractiveFrameQueue),
 
-    BeginWindowAnimation(WindowId, FrameAuthority),
+    BeginWindowAnimation(WindowId, FrameSource, FrameAuthority),
     EndWindowAnimation(WindowId, FrameAuthority),
     CancelWindowAnimation(WindowId, u64, FrameAuthority),
 
@@ -641,7 +643,7 @@ impl Request {
     pub(crate) fn authorized(self) -> Option<(Self, FrameAuthority)> {
         let authority = match &self {
             Self::SetWindowFrames(_, _, _, _, authority)
-            | Self::BeginWindowAnimation(_, authority)
+            | Self::BeginWindowAnimation(_, _, authority)
             | Self::EndWindowAnimation(_, authority)
             | Self::CancelWindowAnimation(_, _, authority) => authority.clone(),
             _ => FrameAuthority::default(),
@@ -734,6 +736,8 @@ struct AppWindowState {
     window_server_id: Option<WindowServerId>,
     title: String,
     is_animating: bool,
+    observers_suppressed: bool,
+    animation_ended_at: Option<Instant>,
     animation_eui_held: bool,
     animation_authority: FrameAuthority,
     last_animation_frame: Option<(CGRect, FrameAuthority)>,
@@ -937,8 +941,12 @@ fn reconcile_frame(
     Ok(frame)
 }
 
-/// Writes a high-frequency frame, which is never read back. Every frame is
-/// written because `hint` may hold intended rather than observed geometry.
+/// Writes a high-frequency interactive frame without AX readback.
+///
+/// Scrolling (`Viewport`) and `Drag` keep the exact original `write_frame`
+/// behavior untouched. Tiling transitions (`Ordinary`) use a lightweight
+/// single-pass step that writes only changed attributes and never issues two
+/// `AXSize` reflows on one tick; end-of-animation readback repairs any drift.
 fn write_interactive_frame(
     elem: &impl FrameTarget,
     hint: &mut CGRect,
@@ -951,13 +959,128 @@ fn write_interactive_frame(
         set_size = false;
     }
     if set_size || (source != FrameSource::Drag && !hint.size.same_as(frame.size)) {
-        let both = FrameWrites { position: true, size: true };
-        let _ = write_frame(elem, *hint, frame, both);
-        *hint = frame;
+        if source != FrameSource::Ordinary {
+            let both = FrameWrites { position: true, size: true };
+            let _ = write_frame(elem, *hint, frame, both);
+            *hint = frame;
+            return;
+        }
+        let write_position = hint.origin != frame.origin;
+        let _ = write_transition_step(elem, *hint, frame, write_position);
+        if write_position {
+            *hint = frame;
+        } else {
+            hint.size = frame.size;
+        }
     } else {
         let _ = elem.set_position(frame.origin);
         hint.origin = frame.origin;
     }
+}
+
+/// Lightweight mid-transition write for `FrameSource::Ordinary`: at most one
+/// `AXSize` and one `AXPosition`, avoiding double reflows on mixed-axis resizes.
+fn write_transition_step(
+    elem: &impl FrameTarget,
+    current: CGRect,
+    target: CGRect,
+    write_position: bool,
+) -> Result<(), AxError> {
+    if !write_position {
+        return elem.set_size(target.size);
+    }
+    let grows = target.size.width > current.size.width + 0.5
+        || target.size.height > current.size.height + 0.5;
+    let shrinks = target.size.width < current.size.width - 0.5
+        || target.size.height < current.size.height - 0.5;
+    if grows && !shrinks {
+        let _ = elem.set_position(target.origin);
+        elem.set_size(target.size)
+    } else {
+        let _ = elem.set_size(target.size);
+        elem.set_position(target.origin)
+    }
+}
+
+/// Orders `FrameSource::Ordinary` windows within a single app batch so shrinking
+/// tiles release space before growing tiles expand into it, avoiding overlap
+/// flicker while keeping every window of the app synchronized on the same tick.
+fn transition_batch_rank(current: Option<CGRect>, frame: &PendingFrame) -> u8 {
+    if frame.source != FrameSource::Ordinary {
+        return 1;
+    }
+    let Some(current) = current else {
+        return 1;
+    };
+    let shrinks = frame.frame.size.width < current.size.width - 0.5
+        || frame.frame.size.height < current.size.height - 0.5;
+    let grows = frame.frame.size.width > current.size.width + 0.5
+        || frame.frame.size.height > current.size.height + 0.5;
+    match (shrinks, grows) {
+        (true, false) => 0,
+        (false, true) => 2,
+        _ => 1,
+    }
+}
+
+/// Drops superseded `WindowMoved` / `WindowResized` notifications for the same
+/// window within a single drained batch so bursts read `AXFrame` at most once.
+fn coalesce_frame_notifications<E: PartialEq>(
+    batch: &mut Vec<(Span, (E, AxNotificationKind, Option<WindowId>, Instant))>,
+) {
+    let mut i = 0;
+    while i < batch.len() {
+        if matches!(
+            batch[i].1.1,
+            AxNotificationKind::WindowMoved | AxNotificationKind::WindowResized
+        ) {
+            let elem = &batch[i].1.0;
+            let mut superseded = false;
+            for (_, (other, kind, _, _)) in &batch[i + 1..] {
+                if other != elem {
+                    continue;
+                }
+                match kind {
+                    AxNotificationKind::WindowMoved | AxNotificationKind::WindowResized => {
+                        superseded = true;
+                        break;
+                    }
+                    AxNotificationKind::WindowDestroyed => break,
+                    _ => {}
+                }
+            }
+            if superseded {
+                batch.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn should_drop_pre_end_notification(
+    is_animating: bool,
+    frame_source: FrameSource,
+    animation_ended_at: Option<Instant>,
+    observed_at: Instant,
+) -> bool {
+    is_animating
+        || frame_source == FrameSource::Viewport
+        || animation_ended_at.is_some_and(|ended| observed_at <= ended)
+}
+
+fn is_post_animation_echo(
+    animation_ended_at: Option<Instant>,
+    observed_at: Instant,
+    mouse_down: bool,
+    observed_frame: CGRect,
+    last_known_frame: CGRect,
+) -> bool {
+    !mouse_down
+        && animation_ended_at.is_some_and(|ended| {
+            observed_at.saturating_duration_since(ended) <= POST_ANIMATION_ECHO_GRACE
+        })
+        && observed_frame.same_as(last_known_frame)
 }
 
 /// Batch-scoped Enhanced UI suppression, acquired before the batch's first frame write.
@@ -1124,7 +1247,12 @@ impl State {
         info: AppInfo,
         handle: AppThreadHandle,
         requests_rx: actor::Receiver<Request>,
-        notifications_rx: actor::Receiver<(AXUIElement, AxNotificationKind, Option<WindowId>)>,
+        notifications_rx: actor::Receiver<(
+            AXUIElement,
+            AxNotificationKind,
+            Option<WindowId>,
+            Instant,
+        )>,
     ) {
         if !self.init(handle.clone(), info) {
             return;
@@ -1136,9 +1264,15 @@ impl State {
     async fn handle_incoming(
         &mut self,
         mut requests_rx: actor::Receiver<Request>,
-        mut notifications_rx: actor::Receiver<(AXUIElement, AxNotificationKind, Option<WindowId>)>,
+        mut notifications_rx: actor::Receiver<(
+            AXUIElement,
+            AxNotificationKind,
+            Option<WindowId>,
+            Instant,
+        )>,
     ) {
         let mut batch = Vec::new();
+        let mut notif_batch = Vec::new();
         loop {
             select! {
                 biased;
@@ -1150,8 +1284,17 @@ impl State {
                     }
                 }
                 notif = notifications_rx.recv() => {
-                    let Some((_, (elem, notif, hinted_wid))) = notif else { break };
-                    autoreleasepool(|_| self.handle_notification(elem, notif, hinted_wid));
+                    let Some(notif) = notif else { break };
+                    notif_batch.push(notif);
+                    while let Ok(notif) = notifications_rx.try_recv() {
+                        notif_batch.push(notif);
+                    }
+                    coalesce_frame_notifications(&mut notif_batch);
+                    for (_, (elem, notif, hinted_wid, observed_at)) in notif_batch.drain(..) {
+                        autoreleasepool(|_| {
+                            self.handle_notification(elem, notif, hinted_wid, observed_at)
+                        });
+                    }
                     continue;
                 }
             };
@@ -1202,7 +1345,14 @@ impl State {
         }
 
         if !should_terminate && !pending_frames.is_empty() {
-            for (wid, frame) in pending_frames {
+            let mut ordered: Vec<_> = pending_frames.into_iter().collect();
+            if ordered.len() > 1 {
+                ordered.sort_by_key(|(wid, frame)| {
+                    let current = self.windows.get(wid).map(|w| w.last_known_frame);
+                    (transition_batch_rank(current, frame), *wid)
+                });
+            }
+            for (wid, frame) in ordered {
                 if let Err(err) = self.apply_interactive_frame(wid, frame, &mut eui) {
                     warn!(?wid, ?err, "Failed to apply animation frame");
                 }
@@ -1485,17 +1635,24 @@ impl State {
                     ));
                 }
             }
-            Request::BeginWindowAnimation(wid, _) => {
-                let (elem, started_animation) = {
+            Request::BeginWindowAnimation(wid, source, _) => {
+                // Scrolling (`Viewport`) keeps its exact observer teardown path;
+                // tiling transitions (`Ordinary`) keep AX observers attached so
+                // Frame 1 never stalls on synchronous AXObserverRemoveNotification
+                // IPCs, filtering owned notifications in-process instead.
+                let (elem, suppress_observers) = {
                     let window = self.window_mut(wid)?;
                     window.animation_authority = authority;
                     let started_animation = !std::mem::replace(&mut window.is_animating, true);
                     if started_animation {
                         window.last_animation_frame = None;
+                        window.animation_ended_at = None;
                     }
-                    (window.elem.clone(), started_animation)
+                    let suppress = source == FrameSource::Viewport
+                        && !std::mem::replace(&mut window.observers_suppressed, true);
+                    (window.elem.clone(), suppress)
                 };
-                if started_animation {
+                if suppress_observers {
                     self.stop_notifications_for_animation(&elem);
                 }
             }
@@ -1537,12 +1694,13 @@ impl State {
                 {
                     warn!(?wid, ?err, "Failed to flush animation frame on end");
                 }
-                let (elem, last_seen_txid, last_animation_frame, ended_animation) = match self
+                let (elem, last_seen_txid, last_animation_frame, restore_observers) = match self
                     .window_mut(wid)
                 {
                     Ok(window) => {
                         window.frame_source = FrameSource::Ordinary;
-                        let ended_animation = std::mem::replace(&mut window.is_animating, false);
+                        window.is_animating = false;
+                        let restore_observers = std::mem::take(&mut window.observers_suppressed);
                         (
                             window.elem.clone(),
                             window.last_seen_txid,
@@ -1555,7 +1713,7 @@ impl State {
                             } else {
                                 window.last_animation_frame.take()
                             },
-                            ended_animation,
+                            restore_observers,
                         )
                     }
                     Err(err) => match err {
@@ -1571,44 +1729,58 @@ impl State {
                 // A newer target may already be in the shared store. Report the
                 // transaction actually written by this actor, including on normal end.
                 let txid = Self::some_txid(last_seen_txid);
-                if std::mem::take(&mut self.window_mut(wid)?.animation_eui_held) {
+                let eui_held = std::mem::take(&mut self.window_mut(wid)?.animation_eui_held);
+                let finish_result = (|| -> Result<Option<CGRect>, AxError> {
+                    let result = trace("frame", &elem, || elem.frame());
+                    let mut frame = match self.handle_frame_result(wid, last_seen_txid, result)? {
+                        Some(frame) => frame,
+                        None => return Ok(None),
+                    };
+                    // Intermediate AX writes can be clamped while a growing column
+                    // still overlaps the screen edge. The intended-frame cache is
+                    // only a hint: repair against observed geometry once motion ends,
+                    // while EUI is still suppressed.
+                    if let Some((target, authority)) = last_animation_frame
+                        && authority.is_current()
+                        && self.frame_write_is_current(
+                            self.window(wid)?.window_server_id,
+                            last_seen_txid,
+                        )
+                        && !frame.same_as(target)
+                    {
+                        let result = trace("set_frame", &elem, || {
+                            reconcile_frame(
+                                &AuthorizedFrameTarget {
+                                    target: &elem,
+                                    authority: &authority,
+                                },
+                                frame,
+                                target,
+                                FrameMode::Full,
+                                || self.require_batch_eui(eui),
+                            )
+                        });
+                        frame = match self.handle_frame_result(wid, last_seen_txid, result)? {
+                            Some(frame) => frame,
+                            None => return Ok(None),
+                        };
+                    }
+                    Ok(Some(frame))
+                })();
+                if eui_held {
                     let app = self.app.clone();
                     self.enhanced_ui.release(&app);
                 }
-                if ended_animation {
+                if restore_observers {
                     self.restart_notifications_after_animation(&elem);
                 }
-                let result = trace("frame", &elem, || elem.frame());
-                let mut frame = match self.handle_frame_result(wid, last_seen_txid, result)? {
-                    Some(frame) => frame,
-                    None => return Ok(false),
-                };
-                // Intermediate AX writes can be clamped while a growing column
-                // still overlaps the screen edge. The intended-frame cache is
-                // only a hint: repair against observed geometry once motion ends.
-                if let Some((target, authority)) = last_animation_frame
-                    && authority.is_current()
-                    && self
-                        .frame_write_is_current(self.window(wid)?.window_server_id, last_seen_txid)
-                    && !frame.same_as(target)
-                {
-                    let result = trace("set_frame", &elem, || {
-                        reconcile_frame(
-                            &AuthorizedFrameTarget {
-                                target: &elem,
-                                authority: &authority,
-                            },
-                            frame,
-                            target,
-                            FrameMode::Full,
-                            || self.require_batch_eui(eui),
-                        )
-                    });
-                    frame = match self.handle_frame_result(wid, last_seen_txid, result)? {
-                        Some(frame) => frame,
-                        None => return Ok(false),
-                    };
+                let ended_at = Instant::now();
+                if let Ok(window) = self.window_mut(wid) {
+                    window.animation_ended_at = Some(ended_at);
                 }
+                let Some(frame) = finish_result? else {
+                    return Ok(false);
+                };
                 self.window_mut(wid)?.last_known_frame = frame;
                 self.send_event(Event::WindowFrameChanged(
                     wid,
@@ -1647,6 +1819,7 @@ impl State {
         elem: AXUIElement,
         notif: AxNotificationKind,
         hinted_wid: Option<WindowId>,
+        observed_at: Instant,
     ) {
         trace!(?notif, ?elem, "Got notification");
         match notif {
@@ -1721,13 +1894,23 @@ impl State {
                     return;
                 }
 
-                let (txid, source) = match self.window(wid) {
+                let (txid, source, animation_ended_at, last_known_frame) = match self.window(wid) {
                     Ok(window) => {
-                        if window.is_animating || window.frame_source == FrameSource::Viewport {
+                        if should_drop_pre_end_notification(
+                            window.is_animating,
+                            window.frame_source,
+                            window.animation_ended_at,
+                            observed_at,
+                        ) {
                             trace!(?wid, ?notif, "Ignoring notification during owned frame writes");
                             return;
                         }
-                        (Self::some_txid(window.last_seen_txid), window.frame_source)
+                        (
+                            Self::some_txid(window.last_seen_txid),
+                            window.frame_source,
+                            window.animation_ended_at,
+                            window.last_known_frame,
+                        )
                     }
                     Err(err) => {
                         match err {
@@ -1742,10 +1925,9 @@ impl State {
                     }
                 };
                 let mouse_state = event::get_mouse_state();
-                if source == FrameSource::Drag
-                    && (mouse_state == Some(event::MouseState::Down)
-                        || event::is_right_mouse_down())
-                {
+                let mouse_down =
+                    mouse_state == Some(event::MouseState::Down) || event::is_right_mouse_down();
+                if source == FrameSource::Drag && mouse_down {
                     trace!(?wid, ?notif, "Ignoring interactive drag notification");
                     return;
                 }
@@ -1774,8 +1956,19 @@ impl State {
                         return;
                     }
                 };
+                if is_post_animation_echo(
+                    animation_ended_at,
+                    observed_at,
+                    mouse_down,
+                    frame,
+                    last_known_frame,
+                ) {
+                    trace!(?wid, ?notif, "Ignoring post-animation echo notification");
+                    return;
+                }
                 if let Some(window) = self.windows.get_mut(&wid) {
                     window.last_known_frame = frame;
+                    window.animation_ended_at = None;
                 }
                 self.send_event(Event::WindowFrameChanged(
                     wid,
@@ -2137,6 +2330,8 @@ impl State {
             window_server_id: Some(window_server_id),
             title: info.title.clone(),
             is_animating: false,
+            observers_suppressed: false,
+            animation_ended_at: None,
             animation_eui_held: false,
             animation_authority: Default::default(),
             last_animation_frame: None,
@@ -2172,11 +2367,11 @@ impl State {
     }
 
     fn rebind_window_element(&mut self, wid: WindowId, elem: AXUIElement, info: &WindowInfo) {
-        let Some((old_elem, was_animating, old_notifications_registered)) =
+        let Some((old_elem, was_observers_suppressed, old_notifications_registered)) =
             self.windows.get(&wid).map(|window| {
                 (
                     window.elem.clone(),
-                    window.is_animating,
+                    window.observers_suppressed,
                     window.notifications_registered,
                 )
             })
@@ -2198,7 +2393,7 @@ impl State {
             let _ = self.register_window_notifications(&old_elem, wid);
             return;
         }
-        if was_animating {
+        if was_observers_suppressed {
             self.stop_notifications_for_animation(&elem);
         }
 
@@ -2598,7 +2793,7 @@ pub(crate) async fn run_app(
     let (notifications_tx, notifications_rx) = actor::channel();
     let observer = observer.install(move |elem, data| {
         if let Some((notif, wid)) = decode_notification_data(pid, data) {
-            _ = notifications_tx.send((elem, notif, wid));
+            _ = notifications_tx.send((elem, notif, wid, Instant::now()));
         }
     });
 
@@ -2995,13 +3190,59 @@ mod frame_tests {
         assert!(matches!(result, Err(AxError::Ax(AXError::CannotComplete))));
         assert_eq!(*window.calls.borrow(), ["position", "size"]);
     }
+
+    #[test]
+    fn transition_steps_write_only_changed_attributes_without_double_resize() {
+        let mut hint = rect(10., 30., 500., 800.);
+        let window = FakeWindow {
+            frame: Cell::new(hint),
+            ..Default::default()
+        };
+        for (frame, resize, calls) in [
+            (rect(10., 30., 744., 800.), true, &["size"][..]),
+            (rect(30., 30., 744., 800.), false, &["position"]),
+            (rect(50., 50., 724., 780.), true, &["size", "position"]),
+            (rect(10., 30., 764., 800.), true, &["position", "size"]),
+            // Mixed-axis resize during a transition uses a single AXSize instead of two reflows.
+            (rect(20., 40., 800., 700.), true, &["size", "position"]),
+        ] {
+            write_interactive_frame(&window, &mut hint, frame, resize, FrameSource::Ordinary);
+            assert_eq!(window.calls.take(), calls);
+            assert_eq!(window.frame.get(), frame);
+            assert_eq!(hint, frame);
+        }
+
+        // Scrolling (Viewport) keeps the full write_frame path untouched.
+        let viewport_start = rect(10., 30., 500., 800.);
+        let mut viewport_hint = viewport_start;
+        let viewport_window = FakeWindow {
+            frame: Cell::new(viewport_start),
+            ..Default::default()
+        };
+        let mixed = rect(20., 40., 600., 700.);
+        write_interactive_frame(
+            &viewport_window,
+            &mut viewport_hint,
+            mixed,
+            true,
+            FrameSource::Viewport,
+        );
+        assert_eq!(viewport_window.calls.take(), ["size", "position", "size"]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use std::time::{Duration, Instant};
 
-    use super::{WindowId, is_transient_menu_role, select_inventory_observations};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use tracing::Span;
+
+    use super::{
+        AxNotificationKind, FrameAuthority, FrameSource, POST_ANIMATION_ECHO_GRACE, PendingFrame,
+        WindowId, coalesce_frame_notifications, is_post_animation_echo, is_transient_menu_role,
+        select_inventory_observations, should_drop_pre_end_notification, transition_batch_rank,
+    };
     use crate::actor::reactor::testing::{make_window_info, make_windows, test_context};
     use crate::common::config::LayoutMode;
     use crate::layout_engine::LayoutCommand;
@@ -3097,5 +3338,160 @@ mod tests {
         assert!(is_transient_menu_role(Some("AXMenuItem")));
         assert!(!is_transient_menu_role(Some("AXWindow")));
         assert!(!is_transient_menu_role(Some("AXTextField")));
+    }
+
+    #[test]
+    fn transition_batch_rank_orders_shrinks_before_moves_before_grows() {
+        let current = CGRect::new(CGPoint::new(0., 0.), CGSize::new(500., 500.));
+        let make = |frame: CGRect| PendingFrame {
+            span: Span::none(),
+            frame,
+            set_size: true,
+            txid: Default::default(),
+            source: FrameSource::Ordinary,
+            sequence: 1,
+            authority: FrameAuthority::default(),
+        };
+        let shrink = make(CGRect::new(CGPoint::new(0., 0.), CGSize::new(400., 500.)));
+        let pure_move = make(CGRect::new(CGPoint::new(50., 0.), CGSize::new(500., 500.)));
+        let grow = make(CGRect::new(CGPoint::new(0., 0.), CGSize::new(600., 500.)));
+
+        assert!(
+            transition_batch_rank(Some(current), &shrink)
+                < transition_batch_rank(Some(current), &pure_move)
+        );
+        assert!(
+            transition_batch_rank(Some(current), &pure_move)
+                < transition_batch_rank(Some(current), &grow)
+        );
+    }
+
+    #[test]
+    fn frame_notifications_coalesce_within_a_batch_and_preserve_other_events() {
+        let t0 = Instant::now();
+        let mut batch = vec![
+            (Span::none(), (1u32, AxNotificationKind::WindowMoved, None, t0)),
+            (
+                Span::none(),
+                (
+                    1u32,
+                    AxNotificationKind::WindowResized,
+                    None,
+                    t0 + Duration::from_millis(1),
+                ),
+            ),
+            (
+                Span::none(),
+                (
+                    2u32,
+                    AxNotificationKind::TitleChanged,
+                    None,
+                    t0 + Duration::from_millis(2),
+                ),
+            ),
+            (
+                Span::none(),
+                (
+                    1u32,
+                    AxNotificationKind::WindowMoved,
+                    None,
+                    t0 + Duration::from_millis(3),
+                ),
+            ),
+            (
+                Span::none(),
+                (
+                    2u32,
+                    AxNotificationKind::WindowMoved,
+                    None,
+                    t0 + Duration::from_millis(4),
+                ),
+            ),
+            (
+                Span::none(),
+                (
+                    1u32,
+                    AxNotificationKind::WindowMoved,
+                    None,
+                    t0 + Duration::from_millis(5),
+                ),
+            ),
+            (
+                Span::none(),
+                (
+                    1u32,
+                    AxNotificationKind::WindowDestroyed,
+                    None,
+                    t0 + Duration::from_millis(6),
+                ),
+            ),
+        ];
+        coalesce_frame_notifications(&mut batch);
+        let kept: Vec<_> = batch
+            .into_iter()
+            .map(|(_, (elem, kind, _, at))| (elem, kind, at.duration_since(t0).as_millis()))
+            .collect();
+        assert_eq!(kept, vec![
+            (2, AxNotificationKind::TitleChanged, 2),
+            (2, AxNotificationKind::WindowMoved, 4),
+            (1, AxNotificationKind::WindowMoved, 5),
+            (1, AxNotificationKind::WindowDestroyed, 6),
+        ]);
+    }
+
+    #[test]
+    fn animation_notification_fence_drops_pre_end_and_unchanged_echoes_only() {
+        let ended = Instant::now();
+        let known = CGRect::new(CGPoint::new(10., 20.), CGSize::new(800., 600.));
+        let moved = CGRect::new(CGPoint::new(50., 20.), CGSize::new(800., 600.));
+
+        assert!(should_drop_pre_end_notification(
+            true,
+            FrameSource::Ordinary,
+            None,
+            ended
+        ));
+        assert!(should_drop_pre_end_notification(
+            false,
+            FrameSource::Ordinary,
+            Some(ended),
+            ended
+        ));
+        assert!(!should_drop_pre_end_notification(
+            false,
+            FrameSource::Ordinary,
+            Some(ended),
+            ended + Duration::from_millis(5)
+        ));
+
+        let shortly_after = ended + Duration::from_millis(20);
+        assert!(is_post_animation_echo(
+            Some(ended),
+            shortly_after,
+            false,
+            known,
+            known
+        ));
+        assert!(!is_post_animation_echo(
+            Some(ended),
+            shortly_after,
+            false,
+            moved,
+            known
+        ));
+        assert!(!is_post_animation_echo(
+            Some(ended),
+            shortly_after,
+            true,
+            known,
+            known
+        ));
+        assert!(!is_post_animation_echo(
+            Some(ended),
+            ended + POST_ANIMATION_ECHO_GRACE + Duration::from_millis(1),
+            false,
+            known,
+            known
+        ));
     }
 }

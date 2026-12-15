@@ -679,10 +679,10 @@ mod tests {
             let mut requests = apps.requests();
             let leases = requests
                 .iter()
-                .filter(|r| matches!(r, Request::BeginWindowAnimation(_, _)))
+                .filter(|r| matches!(r, Request::BeginWindowAnimation(_, _, _)))
                 .count();
             assert_eq!(leases, 4, "each camera window acquires its lease once");
-            requests.retain(|r| !matches!(r, Request::BeginWindowAnimation(_, _)));
+            requests.retain(|r| !matches!(r, Request::BeginWindowAnimation(_, _, _)));
             assert_eq!(
                 requests.len(),
                 1,

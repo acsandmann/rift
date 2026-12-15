@@ -373,7 +373,7 @@ enum ConfigCommands {
     SetAnimationDuration { value: f64 },
     /// Set the animation frame rate
     SetAnimationFps { value: f64 },
-    /// Set the animation easing curve
+    /// Set the motion style (spring, linear, ease_out_cubic, etc.)
     SetAnimationEasing { value: String },
 
     /// Update mouse settings
@@ -1048,32 +1048,8 @@ fn map_config_command(cmd: ConfigCommands) -> Result<CliCommand, String> {
         }
         ConfigCommands::SetAnimationFps { value } => ConfigCommand::SetAnimationFps(value),
         ConfigCommands::SetAnimationEasing { value } => {
-            let easing = match value.as_str() {
-                "ease_in_out" => AnimationEasing::EaseInOut,
-                "linear" => AnimationEasing::Linear,
-                "ease_in_sine" => AnimationEasing::EaseInSine,
-                "ease_out_sine" => AnimationEasing::EaseOutSine,
-                "ease_in_out_sine" => AnimationEasing::EaseInOutSine,
-                "ease_in_quad" => AnimationEasing::EaseInQuad,
-                "ease_out_quad" => AnimationEasing::EaseOutQuad,
-                "ease_in_out_quad" => AnimationEasing::EaseInOutQuad,
-                "ease_in_cubic" => AnimationEasing::EaseInCubic,
-                "ease_out_cubic" => AnimationEasing::EaseOutCubic,
-                "ease_in_out_cubic" => AnimationEasing::EaseInOutCubic,
-                "ease_in_quart" => AnimationEasing::EaseInQuart,
-                "ease_out_quart" => AnimationEasing::EaseOutQuart,
-                "ease_in_out_quart" => AnimationEasing::EaseInOutQuart,
-                "ease_in_quint" => AnimationEasing::EaseInQuint,
-                "ease_out_quint" => AnimationEasing::EaseOutQuint,
-                "ease_in_out_quint" => AnimationEasing::EaseInOutQuint,
-                "ease_in_expo" => AnimationEasing::EaseInExpo,
-                "ease_out_expo" => AnimationEasing::EaseOutExpo,
-                "ease_in_out_expo" => AnimationEasing::EaseInOutExpo,
-                "ease_in_circ" => AnimationEasing::EaseInCirc,
-                "ease_out_circ" => AnimationEasing::EaseOutCirc,
-                "ease_in_out_circ" => AnimationEasing::EaseInOutCirc,
-                _ => return Err(format!("Invalid animation easing: {}", value)),
-            };
+            let easing: AnimationEasing = serde_json::from_value(Value::String(value.clone()))
+                .map_err(|_| format!("Invalid animation easing: {value}"))?;
             ConfigCommand::SetAnimationEasing(easing)
         }
         ConfigCommands::SetMouseFollowsFocus { value } => {
@@ -1255,6 +1231,18 @@ mod tests {
             serde_json::json!({
                 "execute_command": { "command": { "layout": "next_window" } }
             })
+        );
+    }
+
+    #[test]
+    fn spring_motion_is_available_through_the_config_command() {
+        let request = build_execute_request(ExecuteCommands::Config {
+            config_cmd: ConfigCommands::SetAnimationEasing { value: "spring".into() },
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["execute_command"]["command"]["config"]["set_animation_easing"],
+            "spring"
         );
     }
 
