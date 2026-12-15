@@ -156,7 +156,7 @@ fn main() {
 
     unsafe { SLSWindowManagementBridgeSetDelegate(std::ptr::null_mut()) };
 
-    ensure_accessibility_permission();
+    ensure_accessibility_permission(mtm);
     init_window_sub_level_server_port();
 
     if !displays_have_separate_spaces() {
