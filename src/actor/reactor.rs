@@ -1006,7 +1006,10 @@ impl Reactor {
         let reactor = Rc::new(RefCell::new(reactor));
         let presenter = std::thread::Builder::new()
             .name("rift-presenter".into())
-            .spawn(move || animation::AnimationManager::run(animation_rx))
+            .spawn(move || {
+                crate::sys::dispatch::set_current_thread_user_interactive();
+                animation::AnimationManager::run(animation_rx);
+            })
             .expect("presentation thread");
         Self::run_reactor_loop(reactor, events).await;
         let _ = presenter.join();

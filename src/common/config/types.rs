@@ -644,13 +644,13 @@ pub struct Settings {
     )]
     pub animation_fps: f64,
     #[serde(default)]
-    /// Spring carries momentum through layout changes. Other curves run for the full duration.
+    /// Easing curve for layout transitions (`ease_out_cubic` default; `spring` carries momentum).
     #[setting(
         label = "Animation easing",
         group = "general",
         choices,
         enabled_by = "animate",
-        aliases = "transition curve spring motion"
+        aliases = "transition curve spring motion easing"
     )]
     pub animation_easing: AnimationEasing,
     #[serde(default = "yes")]

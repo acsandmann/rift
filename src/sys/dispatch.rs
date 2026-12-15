@@ -41,6 +41,16 @@ impl Drop for SerialQueue {
     fn drop(&mut self) { unsafe { dispatch_release(self.0.cast()) }; }
 }
 
+/// Elevates the current thread to `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon
+/// schedules animation presentation, display links, and AX dispatch on
+/// Performance cores rather than Efficiency cores.
+pub fn set_current_thread_user_interactive() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 /// Rare partial-lift deadlines, never per-frame recognition. Isolated from child reaping.
 pub fn gesture_deadline_queue() -> &'static Unmanaged {
     static QUEUE: OnceCell<SerialQueue> = OnceCell::new();
@@ -76,6 +86,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
 
     fn dispatch_queue_create(label: *const i8, attr: *mut c_void) -> *mut Unmanaged;
+
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
 }
 
 #[inline]

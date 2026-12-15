@@ -12,7 +12,6 @@ use super::{
 use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
 use crate::actor::reactor::TransactionId;
 use crate::common::config::AnimationEasing;
-use crate::sys::geometry::Round;
 
 /// Calibrates critically damped natural frequency so `duration` represents the
 /// full visual settle time (~99.88% complete at `t = duration`, matching Rift's
@@ -124,6 +123,27 @@ pub(super) fn align_spring_frame(
     CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
 }
 
+/// Aligns both edges of resizing axes to whole points on fixed-duration curves so
+/// adjacent tiles stay locked to the exact same divider pixel without 1 pt gaps,
+/// screen-edge overshoot, or sub-point `AXSize` churn.
+fn align_curve_frame(frame: CGRect, from: CGRect, to: CGRect) -> CGRect {
+    let (x, width) = if from.size.width == to.size.width {
+        (frame.origin.x, to.size.width)
+    } else {
+        let min = frame.origin.x.round();
+        let max = (frame.origin.x + frame.size.width).round();
+        (min, (max - min).max(0.0))
+    };
+    let (y, height) = if from.size.height == to.size.height {
+        (frame.origin.y, to.size.height)
+    } else {
+        let min = frame.origin.y.round();
+        let max = (frame.origin.y + frame.size.height).round();
+        (min, (max - min).max(0.0))
+    };
+    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+}
+
 #[derive(Debug)]
 pub(super) struct ActiveAnimation {
     pub(super) animation: Animation,
@@ -226,16 +246,17 @@ impl TransitionWindow {
             }
             TransitionSample::Curve { eased, finished } => {
                 // Easing origin and size together keeps every edge between its
-                // endpoints. Whole-point intermediate sizes prevent sub-point AXSize
-                // churn while exact final frames reconcile cleanly.
+                // endpoints. Whole-point edge alignment on resizing axes locks
+                // shared dividers and prevents sub-point AXSize churn while exact
+                // final frames reconcile cleanly.
                 let frame = if finished {
                     self.to
                 } else {
-                    let mut frame = interpolate_frame(self.from, self.to, eased);
-                    if self.from.size != self.to.size {
-                        frame.size = frame.size.round();
-                    }
-                    frame
+                    align_curve_frame(
+                        interpolate_frame(self.from, self.to, eased),
+                        self.from,
+                        self.to,
+                    )
                 };
                 let set_size = finished || frame.size != self.frame.size;
                 (frame, set_size, finished)
@@ -311,7 +332,9 @@ impl ActiveAnimation {
         let started = Instant::now();
         // Preserve the display cadence under rapid retargets so repeated layout
         // commands never starve frame publication.
-        let next_sample = if continuing_spring && self.animation.interval == next.interval {
+        let next_sample = if (continuing_spring || next.interval.is_zero())
+            && self.animation.interval == next.interval
+        {
             self.next_sample
         } else {
             started + fallback_interval(next.interval)

@@ -6,12 +6,12 @@
 # - animate: master switch for all window animations
 # - animation_duration: seconds per animation, or settling time for spring. 0.0 is instant.
 # - animation_fps: maximum frames per second. 0.0 follows each display’s refresh opportunities.
-# - animation_easing: spring carries momentum through layout changes without overshoot.
-#   Fixed-duration options include ease_in_out (original), linear, and ease_out_cubic.
+# - animation_easing: ease_out_cubic (default) launches immediately and decelerates cleanly
+#   with minimal resize churn. Other options include spring (momentum-carrying), ease_in_out, and linear.
 animate = false
 animation_duration = 0.3
 animation_fps = 0.0
-animation_easing = "spring"
+animation_easing = "ease_out_cubic"
 
 # Space activation behavior
 # - If true, spaces start inactive (rift does not manage windows there)

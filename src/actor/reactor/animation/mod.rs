@@ -224,6 +224,15 @@ impl AnimationManager {
                                 presenter.manager.stop_all();
                                 false
                             });
+                            // Pre-warm paused DisplayLinks so native refresh periods are
+                            // populated and links are already scheduled before Frame 1.
+                            for display in known {
+                                displays.entry(display).or_insert_with(|| DisplayPresenter {
+                                    manager: Self::new(),
+                                    link: DisplayLink::for_display_paused(display, wake.clone()),
+                                    fallback_deadline: Instant::now(),
+                                });
+                            }
                         }
                         Message::StopCamera(space) => {
                             for d in displays.values_mut() {
@@ -420,9 +429,10 @@ impl AnimationManager {
                     .iter()
                     .position(|m| matches!(m, Motion::Transition(_)))
                     .map(|idx| self.motions.swap_remove(idx));
-                let starting_spring = animation.easing == AnimationEasing::Spring
-                    && !matches!(&old, Some(Motion::Transition(active))
-                        if active.animation.easing == AnimationEasing::Spring);
+                let cold_start = (old.is_none() && animation.interval.is_zero())
+                    || (animation.easing == AnimationEasing::Spring
+                        && !matches!(&old, Some(Motion::Transition(active))
+                            if active.animation.easing == AnimationEasing::Spring));
                 let next = match old {
                     Some(Motion::Transition(active)) => Some(active.replace_with(animation)),
                     None => ActiveAnimation::start(animation),
@@ -430,10 +440,10 @@ impl AnimationManager {
                 };
                 if let Some(mut next) = next {
                     // A cold display link can take a refresh to wake up. Publish
-                    // the first spring step immediately for `now + lead` (matching
+                    // the first transition step immediately for `now + lead` (matching
                     // `CADisplayLink::targetTimestamp`) so the first native tick
                     // continues smoothly without double-stepping.
-                    if starting_spring || next.animation.duration.is_zero() {
+                    if cold_start || next.animation.duration.is_zero() {
                         let now = next.started;
                         let lead = self
                             .refresh
@@ -1142,6 +1152,7 @@ mod tests {
             manager.handle_message(Message::Replace(a));
             let active = active_mut(&mut manager).unwrap();
             active.started = start;
+            active.sampled = start;
             active.next_sample = start + fallback_interval(active.animation.interval);
             collect_requests(&mut rx);
             let mut count = 0;
@@ -2532,6 +2543,86 @@ mod tests {
             saw_half_point,
             "2x Retina pure moves should glide at 0.5 pt physical-pixel resolution"
         );
+        assert!(!manager.has_work());
+    }
+
+    #[test]
+    fn ease_out_cubic_cold_starts_immediately_locks_dividers_and_decelerates_monotonically() {
+        assert_eq!(AnimationEasing::default(), AnimationEasing::EaseOutCubic);
+
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let left = WindowId::new(1, 1);
+        let right = WindowId::new(1, 2);
+        let refresh = Duration::from_secs_f64(1.0 / 120.0);
+
+        let mut anim = Animation::new(0.0, 0.3, AnimationEasing::EaseOutCubic);
+        anim.add_window(
+            &handle,
+            left,
+            rect(0.0, 0.0, 720.0, 900.0),
+            rect(0.0, 0.0, 480.0, 900.0),
+            TransactionId::default(),
+        );
+        anim.add_window(
+            &handle,
+            right,
+            rect(720.0, 0.0, 720.0, 900.0),
+            rect(480.0, 0.0, 960.0, 900.0),
+            TransactionId::default(),
+        );
+
+        let mut manager = AnimationManager::new();
+        manager.refresh = Some(refresh);
+        manager.handle_message(Message::Replace(anim));
+
+        // Cold start immediately publishes Frame 1 for `started + refresh`.
+        let initial = collect_requests(&mut rx);
+        assert!(
+            initial.iter().any(|r| matches!(
+                r,
+                Observed::Frame { wid, frame, set_size: true, .. }
+                if *wid == left && frame.size.width < 720.0 && frame.size.width > 480.0
+            )),
+            "cold ease_out_cubic start must immediately publish Frame 1: {initial:?}"
+        );
+
+        let started = transition_state(&manager).unwrap().started;
+        assert_eq!(transition_state(&manager).unwrap().sampled, started + refresh);
+
+        // An earlier native tick must not double-step.
+        manager.tick_near(started + refresh - Duration::from_millis(2), Some(refresh));
+        assert!(collect_requests(&mut rx).is_empty());
+
+        let mut prev_right_x =
+            transition_state(&manager).unwrap().animation.windows[1].frame.origin.x;
+        let mut prev_step = f64::INFINITY;
+        for step_idx in 2..=37 {
+            let t = started + refresh.mul_f64(step_idx as f64);
+            manager.tick_near(t, Some(refresh));
+            collect_requests(&mut rx);
+            if let Some(active) = transition_state(&manager) {
+                let l = active.animation.windows.iter().find(|w| w.wid == left).unwrap().frame;
+                let r = active.animation.windows.iter().find(|w| w.wid == right).unwrap().frame;
+                assert_eq!(
+                    l.origin.x + l.size.width,
+                    r.origin.x,
+                    "shared divider must stay locked without 1pt gap or overlap"
+                );
+                assert_eq!(
+                    r.origin.x + r.size.width,
+                    1440.0,
+                    "far edge must not overshoot display boundary"
+                );
+                let delta = prev_right_x - r.origin.x;
+                // Integer rounding can vary step size by at most 1 pt; motion never accelerates.
+                assert!(
+                    delta <= prev_step + 1.0,
+                    "ease_out_cubic must decelerate monotonically: prev={prev_step}, delta={delta}"
+                );
+                prev_step = delta;
+                prev_right_x = r.origin.x;
+            }
+        }
         assert!(!manager.has_work());
     }
 }

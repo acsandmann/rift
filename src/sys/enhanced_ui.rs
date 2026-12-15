@@ -10,12 +10,18 @@ const ATTRIBUTE: &str = "AXEnhancedUserInterface";
 /// probes across animation frames and rapid consecutive bursts while still
 /// noticing if assistive tech turns Enhanced UI on shortly afterward.
 const CONFIRMED_OFF_TTL: Duration = Duration::from_millis(500);
+/// Cooldown before restoring `AXEnhancedUserInterface = true` after the last
+/// active write/animation lease ends. Prevents Chromium/Gecko/Electron from
+/// tearing down and rebuilding their accessibility trees between rapid
+/// consecutive layout commands.
+const DEFERRED_RESTORE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 pub struct EnhancedUi {
     depth: usize,
     suppression: Suppression,
     confirmed_off_until: Option<Instant>,
+    restore_at: Option<Instant>,
     unsupported: bool,
 }
 
@@ -57,6 +63,7 @@ impl EnhancedUi {
 
     fn acquire_target(&mut self, app: &impl EnhancedUiTarget, now: Instant) {
         self.depth += 1;
+        self.restore_at = None;
         if self.unsupported
             || matches!(
                 self.suppression,
@@ -107,9 +114,49 @@ impl EnhancedUi {
     pub fn retain(&mut self) {
         debug_assert!(self.depth > 0);
         self.depth += 1;
+        self.restore_at = None;
     }
 
+    /// Immediately restores EUI once the last lease is released.
     pub fn release(&mut self, app: &AXUIElement) { self.release_target(app); }
+
+    /// Releases a lease and schedules EUI restoration after `DEFERRED_RESTORE_DELAY`
+    /// so back-to-back window operations don't thrash browser/Electron AX trees.
+    pub fn release_deferred(&mut self) { self.release_deferred_at(Instant::now()); }
+
+    fn release_deferred_at(&mut self, now: Instant) {
+        if self.depth == 0 {
+            return;
+        }
+        self.depth -= 1;
+        if self.depth == 0 {
+            match self.suppression {
+                Suppression::Inactive => self.restore_at = None,
+                Suppression::ConfirmedOff => {
+                    self.suppression = Suppression::Inactive;
+                    self.restore_at = None;
+                }
+                Suppression::Disabled | Suppression::RestorePending => {
+                    self.restore_at = Some(now + DEFERRED_RESTORE_DELAY);
+                }
+            }
+        }
+    }
+
+    pub fn restore_deadline(&self) -> Option<Instant> {
+        (self.depth == 0).then_some(self.restore_at).flatten()
+    }
+
+    pub fn flush_deferred_restore(&mut self, app: &AXUIElement, now: Instant) {
+        self.flush_deferred_restore_target(app, now);
+    }
+
+    fn flush_deferred_restore_target(&mut self, app: &impl EnhancedUiTarget, now: Instant) {
+        if self.depth == 0 && self.restore_at.is_some_and(|at| now >= at) {
+            self.restore_at = None;
+            self.try_restore(app);
+        }
+    }
 
     fn release_target(&mut self, app: &impl EnhancedUiTarget) {
         if self.depth == 0 {
@@ -118,12 +165,14 @@ impl EnhancedUi {
 
         self.depth -= 1;
         if self.depth == 0 {
+            self.restore_at = None;
             self.try_restore(app);
         }
     }
 
     pub fn restore_if_needed(&mut self, app: &AXUIElement) {
         self.depth = 0;
+        self.restore_at = None;
         self.try_restore(app);
     }
 
@@ -236,6 +285,36 @@ mod tests {
         assert_eq!(*app.writes.borrow(), vec![false]);
         eui.release_target(&app);
         assert_eq!(*app.writes.borrow(), vec![false, true]);
+    }
+
+    #[test]
+    fn deferred_restore_coalesces_back_to_back_bursts_and_restores_after_cooldown() {
+        let app = FakeApp::new(Ok(true));
+        let mut eui = EnhancedUi::default();
+        let t0 = Instant::now();
+
+        // First burst disables EUI and schedules a deferred restore.
+        eui.acquire_target(&app, t0);
+        eui.release_deferred_at(t0);
+        assert_eq!(app.reads.get(), 1);
+        assert_eq!(*app.writes.borrow(), vec![false]);
+        assert_eq!(eui.restore_deadline(), Some(t0 + DEFERRED_RESTORE_DELAY));
+
+        // Second burst arriving 100 ms later cancels the restore and avoids toggling EUI.
+        let t1 = t0 + Duration::from_millis(100);
+        eui.acquire_target(&app, t1);
+        assert_eq!(eui.restore_deadline(), None);
+        assert_eq!(app.reads.get(), 1);
+        assert_eq!(*app.writes.borrow(), vec![false]);
+        eui.release_deferred_at(t1);
+        assert_eq!(eui.restore_deadline(), Some(t1 + DEFERRED_RESTORE_DELAY));
+
+        // Early flush does nothing; once the cooldown elapses, EUI restores cleanly.
+        eui.flush_deferred_restore_target(&app, t1 + Duration::from_millis(100));
+        assert_eq!(*app.writes.borrow(), vec![false]);
+        eui.flush_deferred_restore_target(&app, t1 + DEFERRED_RESTORE_DELAY);
+        assert_eq!(*app.writes.borrow(), vec![false, true]);
+        assert_eq!(eui.restore_deadline(), None);
     }
 
     #[test]

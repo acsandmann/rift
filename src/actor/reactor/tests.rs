@@ -7284,7 +7284,7 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
         )
     });
     manager.handle_message(rx.commands.try_recv().unwrap());
-    // Starting a spring publishes immediately. Consume its queue wake so the
+    // Starting a transition publishes immediately. Consume its queue wake so the
     // simulated app can receive the replacement's final frame.
     apps.simulate_until_quiet(&mut reactor);
     let wsid = reactor.windows.window(right).unwrap().info.sys_id.unwrap();

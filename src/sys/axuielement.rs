@@ -62,6 +62,25 @@ thread_local! {
     // Only immutable attribute names are reused; window values are always fresh.
     static WINDOW_ATTRIBUTE_NAMES: CFRetained<CFArray<CFString>> =
         CFArray::from_retained_objects(&WINDOW_ATTRIBUTES.map(CFString::from_static_str));
+    static AX_FRAME_ATTR: CFRetained<CFString> = CFString::from_static_str("AXFrame");
+    static AX_POSITION_ATTR: CFRetained<CFString> = CFString::from_static_str("AXPosition");
+    static AX_SIZE_ATTR: CFRetained<CFString> = CFString::from_static_str("AXSize");
+    static AX_RAISE_ACTION: CFRetained<CFString> = CFString::from_static_str("AXRaise");
+    static AX_ENHANCED_UI_ATTR: CFRetained<CFString> =
+        CFString::from_static_str("AXEnhancedUserInterface");
+}
+
+fn with_attr<T>(name: &'static str, f: impl FnOnce(&CFString) -> T) -> T {
+    match name {
+        "AXFrame" => AX_FRAME_ATTR.with(|attr| f(attr.as_ref())),
+        "AXPosition" => AX_POSITION_ATTR.with(|attr| f(attr.as_ref())),
+        "AXSize" => AX_SIZE_ATTR.with(|attr| f(attr.as_ref())),
+        "AXEnhancedUserInterface" => AX_ENHANCED_UI_ATTR.with(|attr| f(attr.as_ref())),
+        _ => {
+            let attr = CFString::from_static_str(name);
+            f(attr.as_ref())
+        }
+    }
 }
 
 impl AXUIElement {
@@ -137,15 +156,14 @@ impl AXUIElement {
     }
 
     fn copy_attribute(&self, name: &'static str) -> Result<Option<CFRetained<CFType>>> {
-        let attr = CFString::from_static_str(name);
         let mut value: *const CFType = ptr::null();
-        let status = unsafe {
+        let status = with_attr(name, |attr| unsafe {
             self.inner.copy_attribute_value(
-                attr.as_ref(),
+                attr,
                 NonNull::new((&mut value) as *mut *const CFType)
                     .expect("pointer to local is never null"),
             )
-        };
+        });
         match status {
             AXError::Success => {
                 if value.is_null() {
@@ -182,12 +200,12 @@ impl AXUIElement {
 
     pub fn is_settable(&self, name: &'static str) -> Result<bool> {
         let mut is_settable = false;
-        let status = unsafe {
+        let status = with_attr(name, |attr| unsafe {
             self.inner.is_attribute_settable(
-                CFString::from_static_str(name).as_ref(),
+                attr,
                 NonNull::new_unchecked((&mut is_settable as *mut bool).cast::<u8>()),
             )
-        };
+        });
         match status {
             AXError::Success => Ok(is_settable),
             err => Err(Error::Ax(err)),
@@ -320,20 +338,18 @@ impl AXUIElement {
     }
 
     pub fn set_position(&self, mut point: CGPoint) -> Result<()> {
-        let attr = CFString::from_static_str("AXPosition");
         let value = make_axvalue(AXValueType::CGPoint, &mut point)?;
-        self.set_attribute_value(attr.as_ref(), value.as_ref())
+        AX_POSITION_ATTR.with(|attr| self.set_attribute_value(attr.as_ref(), value.as_ref()))
     }
 
     pub fn set_size(&self, mut size: CGSize) -> Result<()> {
-        let attr = CFString::from_static_str("AXSize");
         let value = make_axvalue(AXValueType::CGSize, &mut size)?;
-        self.set_attribute_value(attr.as_ref(), value.as_ref())
+        AX_SIZE_ATTR.with(|attr| self.set_attribute_value(attr.as_ref(), value.as_ref()))
     }
 
     pub fn raise(&self) -> Result<()> {
-        let action = CFString::from_static_str("AXRaise");
-        let status = unsafe { self.inner.perform_action(action.as_ref()) };
+        let status =
+            AX_RAISE_ACTION.with(|action| unsafe { self.inner.perform_action(action.as_ref()) });
         // Some apps (Rex, intermittently) refuse AXRaise. Nothing can raise such a
         // window, and a focus target is already brought front by its make-key
         // request. Failing here would leave the focus unconfirmed until the raise
@@ -356,8 +372,7 @@ impl AXUIElement {
 
     pub fn set_bool_attribute(&self, name: &'static str, value: bool) -> Result<()> {
         let cf_bool = CFBoolean::new(value);
-        let attr = CFString::from_static_str(name);
-        self.set_attribute_value(attr.as_ref(), cf_bool.as_ref())
+        with_attr(name, |attr| self.set_attribute_value(attr, cf_bool.as_ref()))
     }
 
     pub fn can_move(&self) -> Result<bool> { self.is_settable("AXPosition") }

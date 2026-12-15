@@ -701,6 +701,7 @@ pub fn spawn_app_thread(
         .name(format!("{}({pid})", info.bundle_id.as_deref().unwrap_or("")))
         .spawn(move || {
             let _guard = guard; // Also reports early initialization failures and panics.
+            crate::sys::dispatch::set_current_thread_user_interactive();
             let actor = handle.clone();
             let _exit_watch = crate::sys::dispatch::on_proc_exit(pid, move || {
                 wm_tx.send(WmEvent::AppTerminated(pid, actor));
@@ -1083,6 +1084,25 @@ fn is_post_animation_echo(
         && observed_frame.same_as(last_known_frame)
 }
 
+/// Reads post-animation geometry for non-viewport transitions via WindowServer
+/// (`CGSGetWindowBounds`) so ending a transition avoids synchronous target-app
+/// AX readbacks when the window already landed on target (or was cancelled).
+/// Falls back to AX `elem.frame()` whenever WindowServer bounds are unavailable
+/// or disagree with the intended target so reconciliation always verifies real
+/// AX geometry before repairing.
+fn read_animation_end_frame(
+    elem: &impl FrameTarget,
+    target: Option<CGRect>,
+    cgs_frame: Option<CGRect>,
+) -> Result<CGRect, AxError> {
+    if let Some(observed) = cgs_frame
+        && target.is_none_or(|desired| observed.same_as(desired))
+    {
+        return Ok(observed);
+    }
+    elem.frame()
+}
+
 /// Batch-scoped Enhanced UI suppression, acquired before the batch's first frame write.
 #[derive(Debug, PartialEq, Eq)]
 enum BatchEui {
@@ -1273,7 +1293,17 @@ impl State {
     ) {
         let mut batch = Vec::new();
         let mut notif_batch = Vec::new();
+        let mut eui_timer = crate::sys::timer::Timer::manual();
+        let mut armed_eui_deadline = None;
         loop {
+            let eui_deadline = self.enhanced_ui.restore_deadline();
+            if eui_deadline != armed_eui_deadline {
+                eui_timer.set_next_fire(
+                    eui_deadline
+                        .map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now())),
+                );
+                armed_eui_deadline = eui_deadline;
+            }
             select! {
                 biased;
                 req = requests_rx.recv() => {
@@ -1295,6 +1325,14 @@ impl State {
                             self.handle_notification(elem, notif, hinted_wid, observed_at)
                         });
                     }
+                    continue;
+                }
+                _ = &mut eui_timer, if eui_deadline.is_some() => {
+                    armed_eui_deadline = None;
+                    let app = self.app.clone();
+                    autoreleasepool(|_| {
+                        self.enhanced_ui.flush_deferred_restore(&app, Instant::now());
+                    });
                     continue;
                 }
             };
@@ -1360,8 +1398,7 @@ impl State {
         }
 
         if eui == BatchEui::Held {
-            let app = self.app.clone();
-            self.enhanced_ui.release(&app);
+            self.enhanced_ui.release_deferred();
         }
 
         should_terminate
@@ -1694,15 +1731,23 @@ impl State {
                 {
                     warn!(?wid, ?err, "Failed to flush animation frame on end");
                 }
-                let (elem, last_seen_txid, last_animation_frame, restore_observers) = match self
-                    .window_mut(wid)
-                {
+                let (
+                    elem,
+                    wsid,
+                    anim_source,
+                    last_seen_txid,
+                    last_animation_frame,
+                    restore_observers,
+                ) = match self.window_mut(wid) {
                     Ok(window) => {
-                        window.frame_source = FrameSource::Ordinary;
+                        let anim_source =
+                            std::mem::replace(&mut window.frame_source, FrameSource::Ordinary);
                         window.is_animating = false;
                         let restore_observers = std::mem::take(&mut window.observers_suppressed);
                         (
                             window.elem.clone(),
+                            window.window_server_id,
+                            anim_source,
                             window.last_seen_txid,
                             if window
                                 .last_animation_frame
@@ -1731,7 +1776,14 @@ impl State {
                 let txid = Self::some_txid(last_seen_txid);
                 let eui_held = std::mem::take(&mut self.window_mut(wid)?.animation_eui_held);
                 let finish_result = (|| -> Result<Option<CGRect>, AxError> {
-                    let result = trace("frame", &elem, || elem.frame());
+                    let cgs_frame = (anim_source != FrameSource::Viewport)
+                        .then_some(wsid)
+                        .flatten()
+                        .and_then(window_server::get_window_frame);
+                    let target_hint = last_animation_frame.as_ref().map(|(target, _)| *target);
+                    let result = trace("frame", &elem, || {
+                        read_animation_end_frame(&elem, target_hint, cgs_frame)
+                    });
                     let mut frame = match self.handle_frame_result(wid, last_seen_txid, result)? {
                         Some(frame) => frame,
                         None => return Ok(None),
@@ -1768,8 +1820,7 @@ impl State {
                     Ok(Some(frame))
                 })();
                 if eui_held {
-                    let app = self.app.clone();
-                    self.enhanced_ui.release(&app);
+                    self.enhanced_ui.release_deferred();
                 }
                 if restore_observers {
                     self.restart_notifications_after_animation(&elem);
@@ -2692,8 +2743,7 @@ impl State {
         self.elem_to_wid.remove(&window.elem);
         self.retire_window_notifications(&window.elem);
         if window.animation_eui_held {
-            let app = self.app.clone();
-            self.enhanced_ui.release(&app);
+            self.enhanced_ui.release_deferred();
         }
         Some(window)
     }
@@ -3228,6 +3278,52 @@ mod frame_tests {
             FrameSource::Viewport,
         );
         assert_eq!(viewport_window.calls.take(), ["size", "position", "size"]);
+    }
+
+    #[test]
+    fn animation_end_readback_uses_cgs_when_matched_and_falls_back_to_ax_on_mismatch() {
+        let target = rect(100., 50., 800., 600.);
+        let clamped = rect(100., 50., 760., 600.);
+
+        // Fast path: CGS bounds match target -> zero AX calls.
+        let matched = FakeWindow {
+            frame: Cell::new(target),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_animation_end_frame(&matched, Some(target), Some(target)).unwrap(),
+            target
+        );
+        assert!(matched.calls.borrow().is_empty());
+
+        // Cancel path (no target): CGS bounds used directly -> zero AX calls.
+        assert_eq!(
+            read_animation_end_frame(&matched, None, Some(clamped)).unwrap(),
+            clamped
+        );
+        assert!(matched.calls.borrow().is_empty());
+
+        // Mismatch path: falls back to AX `elem.frame()` before any repair decision.
+        let mismatch = FakeWindow {
+            frame: Cell::new(clamped),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_animation_end_frame(&mismatch, Some(target), Some(clamped)).unwrap(),
+            clamped
+        );
+        assert_eq!(*mismatch.calls.borrow(), vec!["frame"]);
+
+        // Missing CGS / scrolling path (`cgs_frame = None`): always reads AX `elem.frame()`.
+        let no_cgs = FakeWindow {
+            frame: Cell::new(target),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_animation_end_frame(&no_cgs, Some(target), None).unwrap(),
+            target
+        );
+        assert_eq!(*no_cgs.calls.borrow(), vec!["frame"]);
     }
 }
 
