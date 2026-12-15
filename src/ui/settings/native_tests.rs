@@ -1800,8 +1800,16 @@ fn keyboard_controls(
     let event = unsafe { objc2_app_kit::NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
         objc2_app_kit::NSEventType::MouseEntered, CGPoint::ZERO, none, 0.0, 0, None, 0, 0, std::ptr::null_mut(),
     ) }.unwrap();
-    unsafe { hover.superview() }.unwrap().mouseEntered(&event);
-    assert!(extra.isHidden());
+    let line = unsafe { hover.superview() }.unwrap();
+    let content = unsafe { line.superview() }.unwrap();
+    let card = unsafe { content.superview() }.unwrap();
+    let fill = card.subviews().firstObject().unwrap();
+    assert_eq!(fill.frame(), card.bounds());
+    fill.mouseEntered(&event);
+    assert!(fill.layer().unwrap().opacity() > 0.0);
+    assert!(extra.isHidden(), "row hover must leave the recorder action hidden");
+    fill.mouseExited(&event);
+    assert_eq!(fill.layer().unwrap().opacity(), 0.0);
     hover.mouseEntered(&event);
     assert!(!extra.isHidden());
     click(&extra);

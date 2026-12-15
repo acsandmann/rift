@@ -185,7 +185,6 @@ struct Row {
     /// Lowercased title, glyphs and key, for filtering.
     text: String,
     controls: std::cell::OnceCell<RowControls>,
-    divider_hidden: Cell<bool>,
     first: Cell<bool>,
     starts_action: Cell<bool>,
     last: Cell<bool>,
@@ -194,9 +193,7 @@ impl PartialEq for Row {
     fn eq(&self, other: &Self) -> bool { std::ptr::eq(self, other) }
 }
 struct RowControls {
-    view: Rc<cgs::ui::view::View>,
-    cell: cgs::ui::view::View,
-    divider: Rc<HStack>,
+    presentation: cgs::ui::settings::ShortcutRow,
     name: Rc<Label>,
     _recorder: Rc<KeyRecorder>,
     conflicts: Rc<VStack>,
@@ -205,13 +202,13 @@ struct RowControls {
 
 impl RowControls {
     fn present(&self, row: &Row) {
-        self.divider.set_hidden(row.divider_hidden.get());
         self.name.set_text(if row.starts_action.get() {
             template(&row.command).map_or("Custom command", |i| actions()[i].1)
         } else {
             ""
         });
-        self.view.set_card_edges(row.first.get(), row.last.get());
+        self.presentation
+            .set_group_position(row.first.get(), row.last.get(), row.starts_action.get());
     }
 }
 
@@ -727,9 +724,7 @@ impl Shortcuts {
         }
         unsafe { presentation.view.ns_view().setMenu(Some(menu.ns_menu())) };
         RowControls {
-            view: presentation.view,
-            cell: presentation.cell,
-            divider: presentation.divider,
+            presentation,
             name,
             conflicts,
             _recorder: recorder,
@@ -786,7 +781,6 @@ impl Shortcuts {
             hotkey,
             text,
             controls: std::cell::OnceCell::new(),
-            divider_hidden: Cell::new(false),
             first: Cell::new(false),
             starts_action: Cell::new(true),
             last: Cell::new(false),
@@ -903,7 +897,6 @@ impl Shortcuts {
                 });
                 row.first.set(visible && empty);
                 row.starts_action.set(starts_action);
-                row.divider_hidden.set(!visible || empty || !starts_action);
                 if visible {
                     previous = Some(row);
                 }
@@ -1170,7 +1163,8 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
                     ShortcutItem::Binding(row) => page.realize(row).map_or_else(
                         || Box::new(Label::new(&ui, "")) as Box<dyn NativeView>,
                         |controls| {
-                            Box::new(controls.cell.ns_view().retain()) as Box<dyn NativeView>
+                            Box::new(controls.presentation.cell.ns_view().retain())
+                                as Box<dyn NativeView>
                         },
                     ),
                     ShortcutItem::Welcome => {
