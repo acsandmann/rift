@@ -1807,7 +1807,10 @@ fn keyboard_controls(
     assert_eq!(fill.frame(), card.bounds());
     fill.mouseEntered(&event);
     assert!(fill.layer().unwrap().opacity() > 0.0);
-    assert!(extra.isHidden(), "row hover must leave the recorder action hidden");
+    assert!(
+        extra.isHidden(),
+        "row hover must leave the recorder action hidden"
+    );
     fill.mouseExited(&event);
     assert_eq!(fill.layer().unwrap().opacity(), 0.0);
     hover.mouseEntered(&event);

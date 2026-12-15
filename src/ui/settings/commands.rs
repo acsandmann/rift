@@ -207,8 +207,11 @@ impl RowControls {
         } else {
             ""
         });
-        self.presentation
-            .set_group_position(row.first.get(), row.last.get(), row.starts_action.get());
+        self.presentation.set_group_position(
+            row.first.get(),
+            row.last.get(),
+            row.starts_action.get(),
+        );
     }
 }
 
