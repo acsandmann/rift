@@ -309,6 +309,54 @@ impl Reactor {
         }
     }
 
+    pub(in crate::actor::reactor) fn cycle_workspace_windows(
+        &mut self,
+        changes: &mut Changes,
+        backwards: bool,
+    ) {
+        let Some(space) = self.workspace_command_space() else {
+            return;
+        };
+
+        let engine = &self.layout_manager.layout_engine;
+        let Some(workspace) = engine.workspaces().active_workspace(space) else {
+            return;
+        };
+
+        let mut windows: Vec<_> = self
+            .windows
+            .window_ids_for_workspace(workspace)
+            .filter(|&window| {
+                self.layout_focus_space(window) == Some(space)
+                    && self.windows.native_space(window).is_none_or(|native| native == space)
+            })
+            .filter_map(|window| {
+                let app = self.apps.get(&window.pid)?;
+
+                Some((app.info.localized_name.as_deref(), window))
+            })
+            .collect();
+
+        if windows.len() < 2 {
+            return;
+        }
+
+        windows.sort_unstable();
+
+        if backwards {
+            windows.reverse();
+        }
+
+        // WindowServer can lag behind repeated keypresses.
+        let focused = engine.focused_window().or_else(|| self.main_window());
+        let next = windows
+            .iter()
+            .position(|&(_, window)| Some(window) == focused)
+            .map_or(0, |index| (index + 1) % windows.len());
+
+        self.focus_window_in_space(changes, space, windows[next].1);
+    }
+
     pub(in crate::actor::reactor) fn focus_window(
         &mut self,
         changes: &mut Changes,

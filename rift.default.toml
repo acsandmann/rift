@@ -488,6 +488,8 @@ comb1 = "Alt + Shift"
 # - set_workspace_layout = { mode = "traditional"|"bsp"|"stack"|"master_stack"|"scrolling"|"floating" } (active workspace)
 # - set_workspace_layout = { workspace = N, mode = "traditional"|"bsp"|"stack"|"master_stack"|"scrolling"|"floating" }
 # - next_window / prev_window (focus wraps when it reaches last window in current workspace)
+# - cycle_workspace_windows = { backwards = true|false }
+#   Includes stacked and floating windows. Sorts by app name, then window ID.
 # - ascend / descend
 # - move_focus = "left"|"right"|"up"|"down"
 # - move_node = "left"|"right"|"up"|"down"

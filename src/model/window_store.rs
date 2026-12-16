@@ -1320,14 +1320,21 @@ impl WindowStore {
         self.windows.get(&window_id).and_then(|record| record.workspace)
     }
 
-    pub fn workspace_windows(&self, workspace_id: VirtualWorkspaceId) -> Vec<WindowId> {
-        let mut windows: Vec<_> = self
-            .workspace_windows
+    /// Iterates over workspace members in unspecified order.
+    pub(crate) fn window_ids_for_workspace(
+        &self,
+        workspace_id: VirtualWorkspaceId,
+    ) -> impl Iterator<Item = WindowId> + '_ {
+        self.workspace_windows
             .get(&workspace_id)
             .into_iter()
             .flat_map(|windows| windows.iter().copied())
-            .collect();
+    }
+
+    pub fn workspace_windows(&self, workspace_id: VirtualWorkspaceId) -> Vec<WindowId> {
+        let mut windows: Vec<_> = self.window_ids_for_workspace(workspace_id).collect();
         windows.sort_unstable_by_key(|wid| (wid.pid, wid.idx.get()));
+
         windows
     }
 

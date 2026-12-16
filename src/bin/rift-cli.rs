@@ -192,6 +192,12 @@ enum WindowCommands {
     Next,
     /// Focus the previous window
     Prev,
+    /// Cycle through all windows on the active workspace by app name and window ID
+    Cycle {
+        /// Visit windows in reverse order
+        #[arg(long)]
+        backwards: bool,
+    },
     /// Focus a window by direction or by a specific window ID
     Focus {
         /// Direction to focus (left, right, up, down)
@@ -815,6 +821,9 @@ fn map_window_command(cmd: WindowCommands) -> Result<CliCommand, String> {
         WindowCommands::Prev => Ok(CliCommand::Reactor(reactor::Command::Layout(
             LayoutCommand::PrevWindow,
         ))),
+        WindowCommands::Cycle { backwards } => Ok(CliCommand::Reactor(reactor::Command::Reactor(
+            reactor::ReactorCommand::CycleWorkspaceWindows { backwards },
+        ))),
         WindowCommands::Focus {
             direction,
             window_id,
@@ -1231,6 +1240,18 @@ mod tests {
             serde_json::json!({
                 "execute_command": { "command": { "layout": "next_window" } }
             })
+        );
+    }
+
+    #[test]
+    fn cycle_workspace_windows_accepts_backwards() {
+        let cli =
+            Cli::try_parse_from(["rift-cli", "execute", "window", "cycle", "--backwards"]).unwrap();
+        let request = build_request(cli.command).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["execute_command"]["command"]["reactor"],
+            serde_json::json!({ "cycle_workspace_windows": { "backwards": true } })
         );
     }
 
