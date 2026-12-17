@@ -2523,6 +2523,12 @@ impl Reactor {
                 }
                 return Ok(());
             }
+            Event::Command(Command::Reactor(ReactorCommand::CycleWorkspaceWindows {
+                backwards,
+            })) => {
+                self.cycle_workspace_windows(changes, backwards);
+                return Ok(());
+            }
             Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
                 window_id,
                 window_server_id,

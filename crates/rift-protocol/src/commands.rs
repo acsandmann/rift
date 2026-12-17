@@ -214,6 +214,12 @@ pub enum ReactorCommand {
     SwitchSpace(Direction),
     #[command(skip)]
     ToggleSpaceActivated,
+    /// Cycle through tiled, stacked and floating windows by app name and window ID.
+    #[command(group = 1, label = "Cycle workspace windows", order = 56)]
+    CycleWorkspaceWindows {
+        #[serde(default)]
+        backwards: bool,
+    },
     #[command(
         group = 1,
         label = "Focus specific window",

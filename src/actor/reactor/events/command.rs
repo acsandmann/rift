@@ -4,6 +4,7 @@ use super::super::*;
 use crate::actor::wm_controller::{WmCmd, WmCommand};
 use crate::common::config::LayoutMode;
 use crate::layout_engine::LayoutCommand;
+use crate::layout_engine::systems::LayoutSystem;
 use crate::model::space_activation::ToggleSpaceContext;
 
 impl Reactor {
@@ -307,6 +308,76 @@ impl Reactor {
         } else if matches!(command, WmCmd::DismissMissionControl) {
             self.set_mission_control_active(false);
         }
+    }
+
+    pub(in crate::actor::reactor) fn cycle_workspace_windows(
+        &mut self,
+        changes: &mut Changes,
+        backwards: bool,
+    ) {
+        if self.is_in_drag() {
+            return;
+        }
+        let Some(space) = self.workspace_command_space() else {
+            return;
+        };
+        let engine = &self.layout_manager.layout_engine;
+        let Some((workspace, layout)) = engine.workspaces().active_layout_for_space(space) else {
+            return;
+        };
+        let layout_system = &engine.workspaces()[workspace].layout_system;
+
+        let mut windows: Vec<_> = self
+            .windows
+            .workspace_windows(workspace)
+            .into_iter()
+            .filter(|&window| {
+                self.layout_focus_space(window) == Some(space)
+                    && self.windows.native_space(window).is_none_or(|native| native == space)
+                    && (engine.is_window_floating(window)
+                        || layout_system.contains_window(layout, window))
+            })
+            .filter_map(|window| {
+                Some((
+                    self.apps.get(&window.pid)?.info.localized_name.as_deref(),
+                    window,
+                ))
+            })
+            .collect();
+        if windows.is_empty() {
+            return;
+        }
+
+        windows.sort_by(|&(a, _), &(b, _)| {
+            a.unwrap_or("")
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+                .cmp(b.unwrap_or("").bytes().map(|byte| byte.to_ascii_lowercase()))
+                .then_with(|| a.cmp(&b))
+        });
+
+        // WindowServer can lag behind repeated keypresses.
+        let focused = engine.focused_window().or_else(|| self.main_window());
+        let len = windows.len();
+        let next = match windows.iter().position(|&(_, window)| Some(window) == focused) {
+            Some(index) if backwards => (index + len - 1) % len,
+            Some(index) => (index + 1) % len,
+            None if backwards => len - 1,
+            None => 0,
+        };
+        let target = windows[next].1;
+        if Some(target) == focused {
+            return;
+        }
+
+        let target_is_floating = engine.is_window_floating(target);
+        self.workspace_switch_manager.mark_workspace_switch_inactive();
+        self.cancel_focus();
+        self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, target));
+        if !target_is_floating && self.layout_manager.layout_engine.focus_changes_geometry(space) {
+            changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
+        }
+        self.stage_layout_focus(changes, Vec::new(), target, Quiet::No);
     }
 
     pub(in crate::actor::reactor) fn focus_window(
