@@ -1245,14 +1245,20 @@ mod tests {
 
     #[test]
     fn cycle_workspace_windows_accepts_backwards() {
-        let cli =
-            Cli::try_parse_from(["rift-cli", "execute", "window", "cycle", "--backwards"]).unwrap();
-        let request = build_request(cli.command).unwrap();
-
-        assert_eq!(
-            serde_json::to_value(request).unwrap()["execute_command"]["command"]["reactor"],
-            serde_json::json!({ "cycle_workspace_windows": { "backwards": true } })
-        );
+        for (args, expected) in [
+            (&["rift-cli", "execute", "window", "cycle"][..], false),
+            (
+                &["rift-cli", "execute", "window", "cycle", "--backwards"][..],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let request = build_request(cli.command).unwrap();
+            assert_eq!(
+                serde_json::to_value(request).unwrap()["execute_command"]["command"]["reactor"],
+                serde_json::json!({ "cycle_workspace_windows": { "backwards": expected } })
+            );
+        }
     }
 
     #[test]

@@ -4500,15 +4500,16 @@ fn handle_layout_response_groups_windows_by_app_and_screen() {
 }
 
 #[test]
-fn cycle_workspace_windows_wraps_in_app_order() {
+fn cycle_workspace_windows_wraps_in_app_order_including_floating() {
     use crate::actor::wm_controller::WmCommand;
 
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);
     reactor.handle_event(space_state_event(vec![shared_left()], vec![Some(space)]));
-
     for (pid, name) in [
         (3, None),
+        (5, Some("Safari")),
+        (6, Some("iTerm2")),
         (2, Some("Mail")),
         (4, Some("Mail")),
         (1, Some("mail")),
@@ -4516,13 +4517,15 @@ fn cycle_workspace_windows_wraps_in_app_order() {
         apps.make_app_and_settle(&mut reactor, pid, make_windows(1));
         reactor.apps.get_mut(&pid).unwrap().info.localized_name = name.map(str::to_owned);
     }
-
     reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
         workspace: None,
         mode: LayoutMode::Stack,
     });
+    let floating = WindowId::new(6, 1);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
     apps.simulate_until_quiet(&mut reactor);
-    reactor.handle_event(Event::WindowServerFocusChanged(WindowId::new(1, 1), space, None));
+    reactor.handle_event(Event::WindowServerFocusChanged(WindowId::new(5, 1), space, None));
 
     let config = Config::parse(
         r#"
@@ -4533,7 +4536,6 @@ fn cycle_workspace_windows_wraps_in_app_order() {
         "#,
     )
     .unwrap();
-
     let [
         (_, WmCommand::ReactorCommand(next)),
         (_, WmCommand::ReactorCommand(prev)),
@@ -4542,91 +4544,124 @@ fn cycle_workspace_windows_wraps_in_app_order() {
         panic!("expected both cycle bindings");
     };
 
-    for (command, pid) in [(next, 3), (prev, 1), (prev, 4), (prev, 2), (prev, 3)] {
+    // Order: None (3), "iTerm2" (6, floating), "Mail" (2), "Mail" (4), "mail" (1), "Safari" (5)
+    for (command, pid) in [
+        (next, 3),
+        (next, 6),
+        (prev, 3),
+        (prev, 5),
+        (prev, 1),
+        (prev, 4),
+        (prev, 2),
+    ] {
         reactor.handle_event(Event::Command(command.clone()));
-
         let target = WindowId::new(pid, 1);
-        let selected = reactor.layout_manager.layout_engine.selected_window(space);
-        let requests = apps.requests();
-        assert_eq!(selected, Some(target), "{command:?}");
-        assert!(
-            matches!(requests.as_slice(), [Request::Focus(id, ..)] if *id == target),
-            "expected one focus request for {target:?}, got {requests:?}"
+        assert_eq!(
+            reactor.layout_manager.layout_engine.focused_window(),
+            Some(target)
         );
+        assert!(matches!(apps.requests().as_slice(), [Request::Focus(id, ..)] if *id == target));
     }
 }
 
 #[test]
-fn cycle_workspace_windows_includes_floating_windows() {
-    let (mut apps, mut reactor, _, _) = stacked_reactor(false);
-    let space = SpaceId::new(1);
-    let floating = WindowId::new(2, 1);
-    apps.make_app_and_settle(&mut reactor, floating.pid, make_windows(1));
-    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
-    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
-    apps.simulate_until_quiet(&mut reactor);
-    assert!(reactor.layout_manager.layout_engine.is_window_floating(floating));
-
-    let before = stack_members(&active_container_tree(&reactor, space));
-    let first = WindowId::new(1, 1);
-    let second = WindowId::new(1, 2);
-    let third = WindowId::new(1, 3);
-    reactor.handle_event(Event::WindowServerFocusChanged(first, space, None));
-
-    for target in [second, third, floating, first] {
-        reactor.handle_event(Event::Command(Command::Reactor(
-            ReactorCommand::CycleWorkspaceWindows { backwards: false },
-        )));
-        apps.simulate_until_quiet(&mut reactor);
-
-        assert_eq!(reactor.main_window(), Some(target));
-    }
-
-    assert_eq!(stack_members(&active_container_tree(&reactor, space)), before);
-}
-
-#[test]
-fn cycle_workspace_windows_stays_on_the_active_workspace() {
-    let mut f = two_displays_with_tiles(2);
+fn cycle_workspace_windows_filters_workspace_visibility_and_drag() {
+    let mut f = two_displays_with_tiles(1);
     let reactor = &mut f.reactor;
     let first = WindowId::new(1, 1);
     let second = WindowId::new(1, 2);
-    let cycle = Command::Reactor(ReactorCommand::CycleWorkspaceWindows { backwards: true });
-    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(f.space_b, f.on_b[0]));
+    let cycle = |backwards| Command::Reactor(ReactorCommand::CycleWorkspaceWindows { backwards });
 
-    reactor.handle_event(Event::Command(cycle.clone()));
-    f.apps.simulate_until_quiet(reactor);
-    assert_eq!(reactor.main_window(), Some(second));
-
+    // Focus on another display cycles onto the active workspace (including when only one window remains).
     let inactive = reactor.test_workspace(f.space_a, 1);
-    assert!(reactor.assign_test_window_to_workspace(f.space_a, first, inactive));
-    reactor.handle_event(Event::Command(cycle));
-
+    assert!(reactor.assign_test_window_to_workspace(f.space_a, second, inactive));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(f.space_b, f.on_b[0]));
+    f.apps.requests();
+    reactor.handle_event(Event::Command(cycle(true)));
+    f.apps.simulate_until_quiet(reactor);
+    assert_eq!(reactor.main_window(), Some(first));
+    reactor.handle_event(Event::Command(cycle(false)));
     assert!(f.apps.requests().is_empty());
+
+    // Hidden, minimized, and dragged windows are skipped or ignored.
+    let active = reactor.test_workspace(f.space_a, 0);
+    assert!(reactor.assign_test_window_to_workspace(f.space_a, second, active));
+    let second_wsid = reactor.test_window_server_id(second);
+    reactor.windows.mark_window_hidden(second_wsid);
+    f.apps.requests();
+    reactor.handle_event(Event::Command(cycle(false)));
+    assert!(f.apps.requests().is_empty());
+
+    reactor.windows.mark_window_visible(second_wsid);
+    reactor.handle_event(Event::WindowMinimized(second));
+    f.apps.requests();
+    reactor.handle_event(Event::Command(cycle(false)));
+    assert!(f.apps.requests().is_empty());
+
+    reactor.handle_event(Event::WindowDeminiaturized(second));
+    let frame = reactor.windows.window(first).unwrap().frame_monotonic;
+    reactor.drag_manager.actor.begin_native(
+        crate::actor::drag::DragSource {
+            window: first,
+            origin_frame: frame,
+            last_frame: frame,
+            origin_space: Some(f.space_a),
+            current_space: Some(f.space_a),
+            tiled: true,
+        },
+        Default::default(),
+    );
+    f.apps.requests();
+    reactor.handle_event(Event::Command(cycle(false)));
+    assert!(f.apps.requests().is_empty());
+
+    reactor.drag_manager.reset();
+    reactor.handle_event(Event::Command(cycle(false)));
+    assert!(matches!(f.apps.requests().as_slice(), [Request::Focus(id, ..)] if *id == second));
 }
 
 #[test]
-fn cycle_workspace_windows_skips_hidden_and_minimized_windows() {
+fn cycle_workspace_windows_scrolling_warps_mouse() {
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);
-    let first = WindowId::new(1, 1);
-    let second = WindowId::new(1, 2);
-    let hidden = WindowId::new(1, 3);
-    let cycle = Command::Reactor(ReactorCommand::CycleWorkspaceWindows { backwards: false });
-    apps.make_app_and_settle_on_screen(&mut reactor, shared_left(), space, 1, make_windows(3));
-    reactor.windows.mark_window_hidden(reactor.test_window_server_id(hidden));
-    reactor.handle_event(Event::WindowServerFocusChanged(first, space, None));
-    reactor.handle_event(Event::WindowMinimized(second));
-    apps.requests();
+    let (first, second) = (WindowId::new(1, 1), WindowId::new(1, 2));
+    reactor.config.settings.layout.scrolling.column_width_ratio = 1.0;
+    reactor.config.settings.layout.scrolling.animate = Some(false);
+    reactor.config.settings.layout.scrolling.preserve_window_sizes = false;
+    reactor.config.settings.mouse_follows_focus = true;
+    reactor
+        .layout_manager
+        .layout_engine
+        .set_layout_settings(&reactor.config.settings.layout);
+    reactor.handle_event(space_state_event(
+        vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.))],
+        vec![Some(space)],
+    ));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    make_active_app(&mut apps, &mut reactor, 1, make_windows(2), Some(second));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, second));
+    apps.simulate_until_quiet(&mut reactor);
 
-    reactor.handle_event(Event::Command(cycle.clone()));
-    assert!(apps.requests().is_empty());
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.channels.input_tx = Some(input_tx);
+    reactor.handle_event(Event::Command(Command::Reactor(
+        ReactorCommand::CycleWorkspaceWindows { backwards: false },
+    )));
 
-    reactor.handle_event(Event::WindowDeminiaturized(second));
-    apps.requests();
-    reactor.handle_event(Event::Command(cycle));
-
-    assert!(matches!(apps.requests().as_slice(), [Request::Focus(id, ..)] if *id == second));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.selected_window(space),
+        Some(first)
+    );
+    let mut warps = Vec::new();
+    while let Ok((_, request)) = input_rx.try_recv() {
+        if let crate::actor::input::Request::Warp(point, _) = request {
+            warps.push(point);
+        }
+    }
+    assert_eq!(warps, vec![CGPoint::new(450.0, 500.0)]);
 }
 
 #[test]
