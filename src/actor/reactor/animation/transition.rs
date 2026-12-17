@@ -13,21 +13,19 @@ use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
 use crate::actor::reactor::TransactionId;
 use crate::common::config::AnimationEasing;
 
-/// Calibrates critically damped natural frequency so `duration` represents the
-/// full visual settle time (~99.88% complete at `t = duration`, matching Rift's
-/// `CameraSpring` stiffness ~800 at the default `0.3s` duration).
+/// At nine time constants a cold spring has covered 99.88% of the distance.
+/// A 215 ms settle time corresponds to a 150 ms response (2π / ω).
 const SPRING_OMEGA_PER_DURATION: f64 = 9.0;
 const MIN_DURATION_SECS: f64 = 0.001;
-const SETTLE_SIZE_PT: f64 = 0.5;
-const SETTLE_VELOCITY_PT_PER_SEC: f64 = 10.0;
+const MAX_STEP: Duration = Duration::from_nanos(33_333_333);
 
 /// Closed-form critically damped harmonic spring (`damping_ratio = 1.0`).
 ///
-/// Compute one transition matrix per display sample, then advance every window's
-/// geometry using the exact elapsed time — zero overshoot on cold starts,
-/// bit-for-bit framerate-independent, and momentum-preserving across retargets.
+/// One transition matrix per display sample. Normal samples use exact elapsed
+/// time. A stall discards excess time instead of replaying missed frames.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SpringStep {
+    omega: f64,
     xx: f64,
     xv: f64,
     vx: f64,
@@ -42,6 +40,7 @@ impl SpringStep {
         let omega_t = omega * t;
         let envelope = (-omega_t).exp();
         Self {
+            omega,
             xx: envelope * (1.0 + omega_t),
             xv: envelope * t,
             vx: -omega * omega_t * envelope,
@@ -56,14 +55,12 @@ impl SpringStep {
         velocity: &mut [f64; 4],
         scale: f64,
     ) -> CGRect {
-        let pos_tol = 0.25 / scale.max(1.0);
         let mut next = frame;
-        let mut settled = true;
-        for ((value, goal, tol), v) in [
-            (&mut next.origin.x, target.origin.x, pos_tol),
-            (&mut next.origin.y, target.origin.y, pos_tol),
-            (&mut next.size.width, target.size.width, SETTLE_SIZE_PT),
-            (&mut next.size.height, target.size.height, SETTLE_SIZE_PT),
+        for ((value, goal), v) in [
+            (&mut next.origin.x, target.origin.x),
+            (&mut next.origin.y, target.origin.y),
+            (&mut next.size.width, target.size.width),
+            (&mut next.size.height, target.size.height),
         ]
         .into_iter()
         .zip(velocity.iter_mut())
@@ -72,10 +69,19 @@ impl SpringStep {
             let offset = self.xx * delta + self.xv * *v;
             *v = self.vx * delta + self.vv * *v;
             *value = goal + offset;
-            // Crossing the target at speed is not the same as coming to rest.
-            settled &= offset.abs() < tol && v.abs() < SETTLE_VELOCITY_PT_PER_SEC;
         }
-        if settled {
+        // Future error is exp(-s) * (d + s * (d + v/ω)), s = ωt. Once both
+        // coefficients round inside the target pixel, this edge cannot leave it.
+        let rests = |d: f64, v: f64, tol: f64| d.abs() < tol && (d + v / self.omega).abs() < tol;
+        let [vx, vy, vw, vh] = *velocity;
+        let pixel = 0.5 / scale.max(1.0);
+        let dx = next.origin.x - target.origin.x;
+        let dy = next.origin.y - target.origin.y;
+        if rests(dx, vx, pixel)
+            && rests(dy, vy, pixel)
+            && rests(dx + (next.size.width - target.size.width), vx + vw, 0.5)
+            && rests(dy + (next.size.height - target.size.height), vy + vh, 0.5)
+        {
             *velocity = [0.0; 4];
             return target;
         }
@@ -91,56 +97,24 @@ pub(super) fn spring_timeout(duration: Duration) -> Duration {
     duration.saturating_mul(4).max(Duration::from_secs(1))
 }
 
-/// Aligns a spring frame for display without introducing size jitter or sub-point
-/// resize churn:
-/// - Non-resizing axes align origin to physical pixels (`1 / scale`) so pure moves
-///   glide at full Retina 120 Hz smoothness with zero `AXSize` writes.
-/// - Resizing axes align both edges to whole points so adjacent tiles share the
-///   exact same divider pixel without 1 pt gaps, screen-edge overshoot, or
-///   sub-point `AXSize` reflows.
-pub(super) fn align_spring_frame(
-    frame: CGRect,
-    target: CGRect,
-    velocity: [f64; 4],
-    scale: f64,
-) -> CGRect {
-    let scale = scale.max(1.0);
-    let pixel = |v: f64| (v * scale).round() / scale;
-    let (x, width) = if frame.size.width == target.size.width && velocity[2] == 0.0 {
-        (pixel(frame.origin.x), target.size.width)
-    } else {
-        let min = frame.origin.x.round();
-        let max = (frame.origin.x + frame.size.width).round();
-        (min, (max - min).max(0.0))
+/// Snap both edges of resizing tiles to the same whole-point dividers. Pure
+/// translations keep their size and can use every physical pixel.
+fn align_frame(frame: CGRect, target: CGRect, resizing: [bool; 2], scale: f64) -> CGRect {
+    let axis = |origin: f64, length: f64, final_length: f64, resize| {
+        if resize {
+            let min = origin.round();
+            (min, ((origin + length).round() - min).max(0.0))
+        } else {
+            ((origin * scale).round() / scale, final_length)
+        }
     };
-    let (y, height) = if frame.size.height == target.size.height && velocity[3] == 0.0 {
-        (pixel(frame.origin.y), target.size.height)
-    } else {
-        let min = frame.origin.y.round();
-        let max = (frame.origin.y + frame.size.height).round();
-        (min, (max - min).max(0.0))
-    };
-    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
-}
-
-/// Aligns both edges of resizing axes to whole points on fixed-duration curves so
-/// adjacent tiles stay locked to the exact same divider pixel without 1 pt gaps,
-/// screen-edge overshoot, or sub-point `AXSize` churn.
-fn align_curve_frame(frame: CGRect, from: CGRect, to: CGRect) -> CGRect {
-    let (x, width) = if from.size.width == to.size.width {
-        (frame.origin.x, to.size.width)
-    } else {
-        let min = frame.origin.x.round();
-        let max = (frame.origin.x + frame.size.width).round();
-        (min, (max - min).max(0.0))
-    };
-    let (y, height) = if from.size.height == to.size.height {
-        (frame.origin.y, to.size.height)
-    } else {
-        let min = frame.origin.y.round();
-        let max = (frame.origin.y + frame.size.height).round();
-        (min, (max - min).max(0.0))
-    };
+    let (x, width) = axis(frame.origin.x, frame.size.width, target.size.width, resizing[0]);
+    let (y, height) = axis(
+        frame.origin.y,
+        frame.size.height,
+        target.size.height,
+        resizing[1],
+    );
     CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
 }
 
@@ -150,7 +124,6 @@ pub(super) struct ActiveAnimation {
     pub(super) started: Instant,
     pub(super) sampled: Instant,
     pub(super) next_sample: Instant,
-    pub(super) complete: bool,
 }
 
 #[derive(Debug)]
@@ -175,7 +148,7 @@ pub(super) struct TransitionWindow {
     pub(super) frame: CGRect,
     // Spring velocities in points per second for x, y, width, height.
     pub(super) velocity: [f64; 4],
-    // Elapsed spring time since this window's target last changed.
+    // Elapsed motion time since this window's target last changed.
     pub(super) age: Duration,
     pub(super) txid: TransactionId,
     pub(super) leased: bool,
@@ -191,9 +164,12 @@ pub(super) enum TransitionSample {
         scale: f64,
     },
     Curve {
-        eased: f64,
-        finished: bool,
+        easing: AnimationEasing,
+        dt: Duration,
+        duration: Duration,
+        scale: f64,
     },
+    Finish,
 }
 
 impl TransitionWindow {
@@ -218,53 +194,61 @@ impl TransitionWindow {
         self.handle.cancel_window_animation(self.wid);
     }
 
-    pub(super) fn spring_settled(&self) -> bool {
-        self.from == self.to && self.velocity == [0.0; 4]
+    fn settled(&self) -> bool {
+        self.announced && self.from == self.to && self.velocity == [0.0; 4]
     }
 
     pub(super) fn sample(&mut self, sample: TransitionSample) -> Option<Frame> {
-        let (frame, set_size, force) = match sample {
+        if self.settled() {
+            return None;
+        }
+        let (raw, scale) = match sample {
             TransitionSample::Spring { step, dt, timeout, scale } => {
-                if self.announced && self.spring_settled() {
-                    return None;
-                }
-                self.age = self.age.saturating_add(dt);
+                self.age += dt;
                 if self.age >= timeout {
                     self.from = self.to;
                     self.velocity = [0.0; 4];
                 } else {
                     self.from = step.advance(self.from, self.to, &mut self.velocity, scale);
                 }
-                let settled = self.spring_settled();
-                let frame = if settled {
-                    self.to
-                } else {
-                    align_spring_frame(self.from, self.to, self.velocity, scale)
-                };
-                let force = settled && !self.announced;
-                (frame, frame.size != self.frame.size || force, force)
+                (self.from, scale)
             }
-            TransitionSample::Curve { eased, finished } => {
-                // Easing origin and size together keeps every edge between its
-                // endpoints. Whole-point edge alignment on resizing axes locks
-                // shared dividers and prevents sub-point AXSize churn while exact
-                // final frames reconcile cleanly.
-                let frame = if finished {
-                    self.to
+            TransitionSample::Curve { easing, dt, duration, scale } => {
+                self.age += dt;
+                if self.age >= duration {
+                    self.from = self.to;
+                    (self.to, scale)
                 } else {
-                    align_curve_frame(
-                        interpolate_frame(self.from, self.to, eased),
-                        self.from,
-                        self.to,
-                    )
-                };
-                let set_size = finished || frame.size != self.frame.size;
-                (frame, set_size, finished)
+                    let t = self.age.as_secs_f64() / duration.as_secs_f64();
+                    (interpolate_frame(self.from, self.to, ease(easing, t)), scale)
+                }
+            }
+            TransitionSample::Finish => {
+                self.from = self.to;
+                self.velocity = [0.0; 4];
+                (self.to, 1.0)
             }
         };
-        if !force && frame == self.frame {
+        let frame = if self.from == self.to && self.velocity == [0.0; 4] {
+            self.to
+        } else {
+            let resizing = [
+                self.from.size.width != self.to.size.width || self.velocity[2] != 0.0,
+                self.from.size.height != self.to.size.height || self.velocity[3] != 0.0,
+            ];
+            align_frame(raw, self.to, resizing, scale)
+        };
+        // All fixed curves are monotone. Once both rounded edges reach their
+        // destination no later sample can move them.
+        if matches!(sample, TransitionSample::Curve { .. }) && frame == self.to {
+            self.from = self.to;
+        }
+        // Even a stationary retarget needs one publication to acknowledge its
+        // transaction. The app actor skips attributes already at their goal.
+        if frame == self.frame && (self.announced || frame != self.to) {
             return None;
         }
+        let set_size = frame.size != self.frame.size;
         self.frame = frame;
         self.announced = true;
         Some((self.wid, frame, set_size, self.txid, FrameSource::Ordinary))
@@ -285,56 +269,48 @@ impl ActiveAnimation {
             started,
             sampled: started,
             next_sample,
-            complete: false,
         })
     }
 
     pub(super) fn replace_with(self, mut next: Animation) -> Self {
-        let continuing_spring = self.animation.easing == AnimationEasing::Spring
-            && next.easing == AnimationEasing::Spring;
-        for window in &mut next.windows {
-            if let Some(old) = self.animation.windows.iter().find(|old| old.wid == window.wid) {
-                window.from = old.frame;
+        let same_profile =
+            self.animation.easing == next.easing && self.animation.duration == next.duration;
+        for mut old in self.animation.windows {
+            if !old.leased {
+                continue;
+            }
+            if let Some(window) = next.windows.iter_mut().find(|w| w.wid == old.wid) {
+                window.leased = true;
                 window.frame = old.frame;
-                if continuing_spring {
+                let unchanged = same_profile && window.to == old.to;
+                if unchanged
+                    || (self.animation.easing == AnimationEasing::Spring
+                        && next.easing == AnimationEasing::Spring)
+                {
                     window.from = old.from;
                     window.velocity = old.velocity;
-                    window.age = if window.to == old.to {
-                        old.age
-                    } else {
-                        Duration::ZERO
-                    };
+                } else {
+                    window.from = old.frame;
                 }
-                window.leased = old.leased;
-                if !window.leased {
-                    window.begin();
+                if unchanged {
+                    window.age = old.age;
+                    window.announced = old.announced && old.txid == window.txid;
                 }
+            } else if next.handled_windows.contains(&old.wid) {
+                old.cancel();
             } else {
-                window.begin();
-            }
-        }
-        for mut old in self.animation.windows {
-            if !next.handled_windows.contains(&old.wid) {
-                if !continuing_spring {
+                if !same_profile {
                     old.from = old.frame;
                     old.velocity = [0.0; 4];
                     old.age = Duration::ZERO;
                 }
-                if !old.leased {
-                    continue;
-                }
                 next.windows.push(old);
-            } else if !next.windows.iter().any(|w| w.wid == old.wid) {
-                old.cancel();
             }
         }
         next.windows.sort_unstable_by_key(|w| w.wid.pid);
+        next.begin();
         let started = Instant::now();
-        // Preserve the display cadence under rapid retargets so repeated layout
-        // commands never starve frame publication.
-        let next_sample = if (continuing_spring || next.interval.is_zero())
-            && self.animation.interval == next.interval
-        {
+        let next_sample = if self.animation.interval == next.interval {
             self.next_sample
         } else {
             started + fallback_interval(next.interval)
@@ -342,64 +318,64 @@ impl ActiveAnimation {
         Self {
             animation: next,
             started,
-            sampled: if continuing_spring {
-                self.sampled
-            } else {
-                started
-            },
+            sampled: self.sampled,
             next_sample,
-            complete: false,
         }
     }
 
     pub(super) fn deadline(&self) -> Instant {
+        // A fixed curve can end between capped samples. Springs settle on
+        // samples, so a stall must never leave a timer deadline in the past.
         if self.animation.easing == AnimationEasing::Spring {
-            self.started + spring_timeout(self.animation.duration)
-        } else {
-            self.started + self.animation.duration
+            return self.next_sample;
         }
+        let remaining = self
+            .animation
+            .windows
+            .iter()
+            .filter(|w| !w.settled())
+            .map(|w| self.animation.duration.saturating_sub(w.age))
+            .min()
+            .unwrap_or_default();
+        self.sampled + remaining
     }
 
     pub(super) fn send_frame(&mut self, now: Instant, frames: &mut FrameBatch) {
-        let duration = self.animation.duration;
-        if duration.is_zero() {
-            self.animation.stage_frame(1.0, frames);
-            self.complete = true;
+        let Animation {
+            duration,
+            easing,
+            scale,
+            interval,
+            ..
+        } = self.animation;
+        // Bound stalls without slowing down deliberately capped motion. A
+        // requested interval can straddle two native refresh opportunities.
+        let limit = MAX_STEP.max(interval.saturating_mul(2));
+        let dt = now.saturating_duration_since(self.sampled).min(limit);
+        let sample = if duration.is_zero() {
+            TransitionSample::Finish
+        } else if dt.is_zero() {
             return;
-        }
-        if self.animation.easing == AnimationEasing::Spring {
-            let dt = now.saturating_duration_since(self.sampled);
-            if dt.is_zero() {
-                return;
+        } else if easing == AnimationEasing::Spring {
+            TransitionSample::Spring {
+                step: SpringStep::new(dt, duration),
+                dt,
+                timeout: spring_timeout(duration),
+                scale,
             }
-            let step = SpringStep::new(dt, duration);
-            let timeout = spring_timeout(duration);
-            stage_transition_windows(
-                &mut self.animation.windows,
-                TransitionSample::Spring {
-                    step,
-                    dt,
-                    timeout,
-                    scale: self.animation.scale,
-                },
-                frames,
-            );
-            self.sampled = now;
-            self.complete = self.animation.windows.iter().all(TransitionWindow::spring_settled);
-            return;
-        }
-        let elapsed = now.saturating_duration_since(self.started);
-        if elapsed >= duration {
-            self.animation.stage_frame(1.0, frames);
-            self.complete = true;
-        } else if now > self.sampled {
-            self.animation
-                .stage_frame(elapsed.as_secs_f64() / duration.as_secs_f64(), frames);
-            self.sampled = now;
-        }
+        } else {
+            TransitionSample::Curve { easing, dt, duration, scale }
+        };
+        self.sampled = now;
+        stage_transition_windows(&mut self.animation.windows, sample, frames);
     }
 
-    pub(super) fn is_complete(&self) -> bool { self.complete }
+    pub(super) fn is_complete(&self) -> bool {
+        self.animation
+            .windows
+            .iter()
+            .all(|w| w.settled() || !w.handle.can_write_frames())
+    }
 }
 
 impl Animation {
@@ -436,14 +412,9 @@ impl Animation {
             txid,
             leased: false,
         });
-        self.mark_handled(wid);
     }
 
-    pub(super) fn mark_handled(&mut self, wid: WindowId) {
-        if !self.handled_windows.contains(&wid) {
-            self.handled_windows.push(wid);
-        }
-    }
+    pub(super) fn mark_handled(&mut self, wid: WindowId) { self.handled_windows.push(wid); }
 
     pub fn skip_to_end(&self) {
         for window in &self.windows {
@@ -466,25 +437,20 @@ impl Animation {
 
     pub(super) fn finish_all(&mut self) {
         let mut frames = FrameBatch::default();
-        self.stage_frame(1.0, &mut frames);
+        stage_transition_windows(&mut self.windows, TransitionSample::Finish, &mut frames);
         frames.flush();
-        self.end();
+        self.end_settled();
     }
 
-    fn stage_frame(&mut self, t: f64, frames: &mut FrameBatch) {
-        stage_transition_windows(
-            &mut self.windows,
-            TransitionSample::Curve {
-                eased: ease(self.easing, t),
-                finished: t == 1.0,
-            },
-            frames,
-        );
-    }
-
-    pub(super) fn end(&mut self) {
-        for window in &mut self.windows {
-            window.end();
+    pub(super) fn end_settled(&mut self) {
+        // Reconcile only after flushing the final frame. Keep readbacks off an
+        // app's critical path while another of its tiles is still in motion.
+        for group in self.windows.chunk_by_mut(|a, b| a.wid.pid == b.wid.pid) {
+            if group.iter().all(|w| w.settled() || !w.handle.can_write_frames()) {
+                for window in group {
+                    window.end();
+                }
+            }
         }
     }
 

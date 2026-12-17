@@ -2037,7 +2037,7 @@ fn default_master_stack_new_window_placement() -> MasterStackNewWindowPlacement 
     MasterStackNewWindowPlacement::Master
 }
 
-fn default_animation_duration() -> f64 { 0.3 }
+fn default_animation_duration() -> f64 { 0.215 }
 
 fn valid_presentation_duration(seconds: f64) -> bool {
     Duration::try_from_secs_f64(seconds)

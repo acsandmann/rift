@@ -679,8 +679,8 @@ fn noop_config_edit_preserves_canonical_template() {
 fn scalar_edit_preserves_all_other_source_bytes_and_rolls_back_invalid_edits() {
     let original = include_str!("../../../rift.default.toml")
         .replace(
-            "animation_duration = 0.3",
-            "animation_duration = 0.3 # my timing",
+            "animation_duration = 0.215",
+            "animation_duration = 0.215 # my timing",
         )
         .replace("\n[keys]\n", "\n# custom key documentation\n[keys]\n");
     let mut document = ConfigDocument::parse(&original).unwrap();
@@ -688,7 +688,7 @@ fn scalar_edit_preserves_all_other_source_bytes_and_rolls_back_invalid_edits() {
     assert_eq!(runtime.settings.animation_duration, 0.2);
     assert_eq!(
         document.to_string(),
-        original.replace("animation_duration = 0.3", "animation_duration = 0.2")
+        original.replace("animation_duration = 0.215", "animation_duration = 0.2")
     );
     let saved = document.to_string();
     assert!(document.update(|source| source.settings.animation_duration = -1.0).is_err());

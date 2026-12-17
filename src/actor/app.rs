@@ -959,47 +959,29 @@ fn write_interactive_frame(
         frame = bounds.apply(CGRect::new(frame.origin, hint.size));
         set_size = false;
     }
-    if set_size || (source != FrameSource::Drag && !hint.size.same_as(frame.size)) {
-        if source != FrameSource::Ordinary {
-            let both = FrameWrites { position: true, size: true };
-            let _ = write_frame(elem, *hint, frame, both);
-            *hint = frame;
-            return;
+    if source == FrameSource::Ordinary {
+        // A coalesced resize flag describes skipped samples. Compare against
+        // the last actor write, including for stationary terminal transactions.
+        let writes = FrameWrites::between(*hint, frame, FrameMode::Full);
+        let move_first =
+            frame.size.width >= hint.size.width && frame.size.height >= hint.size.height;
+        if writes.position && move_first {
+            let _ = elem.set_position(frame.origin);
         }
-        let write_position = hint.origin != frame.origin;
-        let _ = write_transition_step(elem, *hint, frame, write_position);
-        if write_position {
-            *hint = frame;
-        } else {
-            hint.size = frame.size;
+        if writes.size {
+            let _ = elem.set_size(frame.size);
         }
+        if writes.position && !move_first {
+            let _ = elem.set_position(frame.origin);
+        }
+        *hint = frame;
+    } else if set_size || (source != FrameSource::Drag && !hint.size.same_as(frame.size)) {
+        let both = FrameWrites { position: true, size: true };
+        let _ = write_frame(elem, *hint, frame, both);
+        *hint = frame;
     } else {
         let _ = elem.set_position(frame.origin);
         hint.origin = frame.origin;
-    }
-}
-
-/// Lightweight mid-transition write for `FrameSource::Ordinary`: at most one
-/// `AXSize` and one `AXPosition`, avoiding double reflows on mixed-axis resizes.
-fn write_transition_step(
-    elem: &impl FrameTarget,
-    current: CGRect,
-    target: CGRect,
-    write_position: bool,
-) -> Result<(), AxError> {
-    if !write_position {
-        return elem.set_size(target.size);
-    }
-    let grows = target.size.width > current.size.width + 0.5
-        || target.size.height > current.size.height + 0.5;
-    let shrinks = target.size.width < current.size.width - 0.5
-        || target.size.height < current.size.height - 0.5;
-    if grows && !shrinks {
-        let _ = elem.set_position(target.origin);
-        elem.set_size(target.size)
-    } else {
-        let _ = elem.set_size(target.size);
-        elem.set_position(target.origin)
     }
 }
 
@@ -1292,6 +1274,8 @@ impl State {
         )>,
     ) {
         let mut batch = Vec::new();
+        let mut pending_frames = HashMap::default();
+        let mut ordered = Vec::new();
         let mut notif_batch = Vec::new();
         let mut eui_timer = crate::sys::timer::Timer::manual();
         let mut armed_eui_deadline = None;
@@ -1336,13 +1320,20 @@ impl State {
                     continue;
                 }
             };
-            if autoreleasepool(|_| self.handle_request_batch(&mut batch)) {
+            if autoreleasepool(|_| {
+                self.handle_request_batch(&mut batch, &mut pending_frames, &mut ordered)
+            }) {
                 break;
             }
         }
     }
 
-    fn handle_request_batch(&mut self, batch: &mut Vec<(Span, Request)>) -> bool {
+    fn handle_request_batch(
+        &mut self,
+        batch: &mut Vec<(Span, Request)>,
+        pending_frames: &mut HashMap<WindowId, PendingFrame>,
+        ordered: &mut Vec<(WindowId, PendingFrame)>,
+    ) -> bool {
         // All requests in this actor target the same application. Coalesce EUI
         // suppression across the entire drained burst instead of toggling the
         // app-level attribute once per window/request, and only once a write is
@@ -1350,7 +1341,6 @@ impl State {
         // refcount.
         let mut eui = BatchEui::new(batch.iter().any(|(_, req)| req.disables_enhanced_ui()));
 
-        let mut pending_frames = HashMap::default();
         let mut should_terminate = false;
         for (span, request) in batch.drain(..) {
             if matches!(&request,
@@ -1364,7 +1354,7 @@ impl State {
                 debug!(?self.bundle_id, ?self.pid, ?request, "Got request");
             }
             let request_kind: &'static str = (&request).into();
-            match self.handle_request(request, &mut pending_frames, &mut eui) {
+            match self.handle_request(request, pending_frames, &mut eui) {
                 Ok(true) => {
                     should_terminate = true;
                     break;
@@ -1383,14 +1373,16 @@ impl State {
         }
 
         if !should_terminate && !pending_frames.is_empty() {
-            let mut ordered: Vec<_> = pending_frames.into_iter().collect();
+            // Drain both buffers each batch, retaining capacity only. The
+            // window ID breaks every tie, so sorting needs no scratch buffer.
+            ordered.extend(pending_frames.drain());
             if ordered.len() > 1 {
-                ordered.sort_by_key(|(wid, frame)| {
+                ordered.sort_unstable_by_key(|(wid, frame)| {
                     let current = self.windows.get(wid).map(|w| w.last_known_frame);
                     (transition_batch_rank(current, frame), *wid)
                 });
             }
-            for (wid, frame) in ordered {
+            for (wid, frame) in ordered.drain(..) {
                 if let Err(err) = self.apply_interactive_frame(wid, frame, &mut eui) {
                     warn!(?wid, ?err, "Failed to apply animation frame");
                 }
@@ -3250,7 +3242,9 @@ mod frame_tests {
         };
         for (frame, resize, calls) in [
             (rect(10., 30., 744., 800.), true, &["size"][..]),
-            (rect(30., 30., 744., 800.), false, &["position"]),
+            (rect(30., 30., 744., 800.), true, &["position"]),
+            (rect(30., 30., 744., 800.), true, &[]),
+            (rect(30., 30., 744., 800.), false, &[]),
             (rect(50., 50., 724., 780.), true, &["size", "position"]),
             (rect(10., 30., 764., 800.), true, &["position", "size"]),
             // Mixed-axis resize during a transition uses a single AXSize instead of two reflows.

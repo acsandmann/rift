@@ -2770,12 +2770,16 @@ fn modifier_resize_moves_the_grabbed_edges_and_commits_the_split_on_release() {
         presenter.handle_message(command);
     }
     let now = Instant::now();
-    presenter.tick_at(now + Duration::from_millis(500));
+    for i in 1..=20 {
+        presenter.tick_at(now + Duration::from_millis(i * 25));
+    }
     apps.simulate_until_quiet(&mut reactor);
     let animating_y = apps.windows[&right].frame.origin.y;
     assert!(original_right.origin.y < animating_y && animating_y < live.origin.y);
 
-    presenter.tick_at(now + Duration::from_secs(3));
+    for i in 21..=120 {
+        presenter.tick_at(now + Duration::from_millis(i * 25));
+    }
     apps.simulate_until_quiet(&mut reactor);
     assert!(!reactor.is_in_drag());
     assert!(apps.windows[&left].frame.size.width > original_left.size.width);
@@ -7311,7 +7315,10 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
     });
     manager.handle_message(rx.commands.try_recv().unwrap());
     apps.simulate_until_quiet(&mut reactor);
-    manager.tick_at(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    let start = Instant::now();
+    for i in 1..=40 {
+        manager.tick_at(start + Duration::from_millis(i * 25));
+    }
     let final_frame = apps
         .requests()
         .into_iter()
@@ -14164,9 +14171,7 @@ fn overview_activation_arranges_and_focuses_under_cover() {
         assert!(
             animation_rx.commands.try_iter().all(|message| !matches!(
                 message,
-                super::animation::Message::Camera(_)
-                    | super::animation::Message::Replace(_)
-                    | super::animation::Message::SkipToEnd(_)
+                super::animation::Message::Camera(_) | super::animation::Message::Replace(_)
             )),
             "the overview must own the only visible transition"
         );
@@ -14285,9 +14290,7 @@ fn overview_activation_arranges_and_focuses_under_cover() {
         assert!(
             animation_rx.commands.try_iter().all(|message| !matches!(
                 message,
-                super::animation::Message::Camera(_)
-                    | super::animation::Message::Replace(_)
-                    | super::animation::Message::SkipToEnd(_)
+                super::animation::Message::Camera(_) | super::animation::Message::Replace(_)
             )),
             "late focus completion must place the final viewport without another scroll"
         );

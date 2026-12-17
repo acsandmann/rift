@@ -19,7 +19,6 @@ use super::{Presentation, TransactionId};
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::reactor::Reactor;
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::AnimationEasing;
 use crate::sys::display_link::DisplayLink;
 use crate::sys::geometry::{Round, SameAs};
 use crate::sys::power;
@@ -45,7 +44,7 @@ impl AnimationSender {
 
     pub fn send(&self, message: Message) -> Result<(), crossbeam_channel::SendError<Message>> {
         match &message {
-            Message::Replace(animation) | Message::SkipToEnd(animation) => {
+            Message::Replace(animation) => {
                 trace!(
                     display = animation.display,
                     count = animation.windows.len(),
@@ -99,7 +98,6 @@ pub struct AnimationReceiver {
 #[derive(Debug)]
 pub enum Message {
     Replace(Animation),
-    SkipToEnd(Animation),
     Stop(Vec<WindowId>),
     Camera(Box<CameraAnimation>),
     StopCamera(SpaceId),
@@ -250,7 +248,7 @@ impl AnimationManager {
                         }
                         mut message => {
                             let display = match &message {
-                                Message::Replace(a) | Message::SkipToEnd(a) => a.display,
+                                Message::Replace(a) => a.display,
                                 Message::Camera(c) => c.display,
                                 Message::Stop(..) | Message::StopCamera(..) | Message::Displays(..) => unreachable!(),
                             };
@@ -266,7 +264,7 @@ impl AnimationManager {
                             // A command queued before cancellation cannot resurrect its
                             // windows or replay an obsolete instant-layout target.
                             match &mut message {
-                                Message::Replace(a) | Message::SkipToEnd(a) => a.windows.retain(|w| !shared.cancelled.contains(&w.wid)),
+                                Message::Replace(a) => a.windows.retain(|w| !shared.cancelled.contains(&w.wid)),
                                 Message::Camera(c) => {
                                     c.windows.retain(|w| !shared.cancelled.contains(&w.wid));
                                     c.active = !c.windows.is_empty();
@@ -279,6 +277,7 @@ impl AnimationManager {
                                 entry.manager.refresh = Some(period);
                             }
                             let is_replace = matches!(&message, Message::Replace(_));
+                            let retarget = matches!(entry.manager.motions.as_slice(), [Motion::Transition(_)]);
                             entry.manager.handle_message(message);
                             entry.manager.publish_frames(&mut shared, true);
                             entry.manager.retire();
@@ -287,11 +286,12 @@ impl AnimationManager {
                             // `Instant::now()` deadline; give tiling transitions a brief
                             // grace window so native CADisplayLink delivers Frame 2
                             // without racing a fallback tick on the same iteration.
-                            entry.fallback_deadline = if is_replace {
-                                Instant::now() + entry.manager.refresh.unwrap_or(FALLBACK_INTERVAL) * 2
-                            } else {
-                                Instant::now()
-                            };
+                            if !is_replace {
+                                entry.fallback_deadline = Instant::now();
+                            } else if !retarget {
+                                // Repeated commands must not postpone an existing timer.
+                                entry.fallback_deadline = Instant::now() + entry.manager.refresh.unwrap_or(FALLBACK_INTERVAL) * 2;
+                            }
                         }
                     }
                 }
@@ -429,10 +429,7 @@ impl AnimationManager {
                     .iter()
                     .position(|m| matches!(m, Motion::Transition(_)))
                     .map(|idx| self.motions.swap_remove(idx));
-                let cold_start = (old.is_none() && animation.interval.is_zero())
-                    || (animation.easing == AnimationEasing::Spring
-                        && !matches!(&old, Some(Motion::Transition(active))
-                            if active.animation.easing == AnimationEasing::Spring));
+                let cold_start = old.is_none();
                 let next = match old {
                     Some(Motion::Transition(active)) => Some(active.replace_with(animation)),
                     None => ActiveAnimation::start(animation),
@@ -455,23 +452,10 @@ impl AnimationManager {
                             first_target + fallback_interval(next.animation.interval);
                         next.send_frame(first_target, &mut self.frames);
                         self.frames.flush();
-                        if next.is_complete() {
-                            next.animation.end();
-                        }
+                        next.animation.end_settled();
                     }
                     self.motions.push(Motion::Transition(next));
                 }
-            }
-            Message::SkipToEnd(animation) => {
-                self.motions.retain_mut(|m| {
-                    if let Motion::Transition(a) = m {
-                        a.animation.finish_all();
-                        false
-                    } else {
-                        true
-                    }
-                });
-                animation.skip_to_end();
             }
             _ => unreachable!("runner handles display control"),
         }
@@ -640,20 +624,10 @@ impl AnimationManager {
 
         if !anim.is_empty() {
             if let Some(tx) = &reactor.animation_tx {
-                let message = if !animate_camera {
-                    Message::SkipToEnd(anim)
-                } else {
-                    Message::Replace(anim)
-                };
-                if let Err(err) = tx.send(message) {
-                    match err.0 {
-                        Message::Replace(animation) => animation.skip_to_end(),
-                        Message::SkipToEnd(animation) => animation.skip_to_end(),
-                        Message::Stop(..)
-                        | Message::Camera(_)
-                        | Message::StopCamera(_)
-                        | Message::Displays(_) => {}
-                    }
+                if let Err(crossbeam_channel::SendError(Message::Replace(animation))) =
+                    tx.send(Message::Replace(anim))
+                {
+                    animation.skip_to_end();
                 }
             } else {
                 anim.skip_to_end();
@@ -809,7 +783,7 @@ impl Motion {
 
     fn has_work(&self) -> bool {
         match self {
-            Self::Transition(a) => !a.animation.is_empty() && !a.is_complete(),
+            Self::Transition(a) => !a.is_complete(),
             Self::Viewport(c) => c.active,
         }
     }
@@ -832,26 +806,27 @@ impl Motion {
                 c.active.then(|| next.saturating_duration_since(now))
             }
             Self::Transition(a) => {
-                if a.animation.is_empty() || a.is_complete() {
+                if a.is_complete() {
                     return None;
                 }
-                let end = a.deadline();
-                if now < end
-                    && let Some(wait) =
-                        sample_delay(now, a.next_sample, a.animation.interval, refresh)
+                if let Some(wait) = sample_delay(now, a.next_sample, a.animation.interval, refresh)
                 {
-                    return Some(wait.min(end - now));
+                    let end = a.deadline();
+                    if now < end {
+                        return Some(wait.min(end - now));
+                    }
                 }
                 a.next_sample = advance_sample(now, a.next_sample, a.animation.interval);
                 a.send_frame(now, frames);
-                (!a.is_complete()).then(|| a.next_sample.min(end).saturating_duration_since(now))
+                (!a.is_complete())
+                    .then(|| a.next_sample.min(a.deadline()).saturating_duration_since(now))
             }
         }
     }
 
     fn finish_frame(&mut self) {
         match self {
-            Self::Transition(a) if a.is_complete() => a.animation.end(),
+            Self::Transition(a) => a.animation.end_settled(),
             Self::Viewport(c) if !c.active => c.end(),
             _ => {}
         }
@@ -859,7 +834,7 @@ impl Motion {
 
     fn complete(&mut self) {
         match self {
-            Self::Transition(_) => {}
+            Self::Transition(a) => a.animation.end_settled(),
             Self::Viewport(c) => {
                 c.publish_state(Instant::now());
                 if let Some(events) = c.events.take() {
@@ -917,6 +892,7 @@ mod tests {
     use super::transition::{SpringStep, get_frame};
     use super::viewport::{CameraIdentity, PresentedCamera};
     use super::*;
+    use crate::common::config::AnimationEasing;
     use crate::layout_engine::{LayoutSystem, VirtualWorkspaceId};
     use crate::model::tx_store::WindowTxStore;
     use crate::sys::window_server::WindowServerId;
@@ -925,10 +901,7 @@ mod tests {
         CGRect::new(CGPoint::new(origin_x, origin_y), CGSize::new(width, height))
     }
 
-    fn empty_animation() -> Animation {
-        let settings = crate::common::config::Config::default().settings;
-        Animation::new(100.0, settings.animation_duration, AnimationEasing::EaseInOut)
-    }
+    fn empty_animation() -> Animation { Animation::new(100.0, 0.3, AnimationEasing::EaseInOut) }
 
     fn animation(handle: &AppThreadHandle, wid: WindowId, from: CGRect, to: CGRect) -> Animation {
         let mut animation = empty_animation();
@@ -1013,36 +986,6 @@ mod tests {
         requests
     }
 
-    fn assert_set_window_frame(request: &Observed, wid: WindowId, frame: CGRect) {
-        match request {
-            Observed::Request(Request::SetWindowFrames(frames, txid, FrameMode::Full, eui, _)) => {
-                let (req_wid, req_frame) = frames[0];
-                assert_eq!(req_wid, wid);
-                assert_eq!(req_frame, frame);
-                assert_eq!(*txid, TransactionId::default());
-                assert!(*eui);
-            }
-            _ => panic!("expected SetWindowFrame, got {request:?}"),
-        }
-    }
-
-    fn assert_animation_frame(request: &Observed, wid: WindowId, frame: CGRect) {
-        match request {
-            Observed::Frame {
-                wid: req_wid,
-                frame: req_frame,
-                set_size,
-                txid,
-            } => {
-                assert_eq!(*req_wid, wid);
-                assert_eq!(*req_frame, frame);
-                assert!(*set_size, "expected a set_size frame");
-                assert_eq!(*txid, TransactionId::default());
-            }
-            _ => panic!("expected coalesced frame, got {request:?}"),
-        }
-    }
-
     fn assert_animation_pos(request: &Observed, wid: WindowId, pos: CGPoint) {
         match request {
             Observed::Frame {
@@ -1090,14 +1033,15 @@ mod tests {
         let mut manager = AnimationManager::new();
         manager.handle_message(receiver.commands.try_recv().unwrap());
         let start = transition_state(&manager).unwrap().started;
-        manager.tick_at(start + Duration::from_millis(100));
+        for ms in [40, 70, 100] {
+            manager.tick_at(start + Duration::from_millis(ms));
+        }
         let frame = transition_state(&manager).unwrap().animation.windows[0].frame;
         assert_eq!(frame.origin.x, from.origin.x + 25.0);
     }
 
     #[test]
     fn native_and_fallback_sampling_use_elapsed_time_and_finish_exactly() {
-        let start = Instant::now();
         let mut results = Vec::new();
         for fps in [60.0, 120.0] {
             let (tx, mut rx) = crate::actor::channel();
@@ -1112,17 +1056,21 @@ mod tests {
             );
             let mut manager = AnimationManager::new();
             manager.handle_message(Message::Replace(a));
-            active_mut(&mut manager).unwrap().started = start;
+            let start = transition_state(&manager).unwrap().started;
             collect_requests(&mut rx);
             let mut frames = Vec::new();
-            for ms in [40, 150, 300] {
-                manager.tick_at(start + Duration::from_millis(ms));
+            for tick in 1..=18 {
+                let now = start + Duration::from_secs_f64(tick as f64 / 60.0);
+                manager.tick_at(now);
+                if !matches!(tick, 3 | 9 | 18) {
+                    continue;
+                }
                 frames.extend(collect_requests(&mut rx).into_iter().filter_map(|r| match r {
                     Observed::Frame { frame, .. } => Some(frame),
                     _ => None,
                 }));
                 // A duplicate wake must not advance time or replay a frame.
-                manager.tick_at(start + Duration::from_millis(ms));
+                manager.tick_at(now);
                 assert!(collect_requests(&mut rx).is_empty());
             }
             assert_eq!(frames.len(), 3);
@@ -1139,7 +1087,7 @@ mod tests {
         let start = Instant::now();
         for (fps, expected) in [(0.0, 120), (60.0, 60), (30.0, 30)] {
             let (handle, mut rx) = AppThreadHandle::channel();
-            let mut a = Animation::new(fps, 1.0, AnimationEasing::EaseInOut);
+            let mut a = Animation::new(fps, 1.0, AnimationEasing::Linear);
             let wid = WindowId::new(1, 1);
             a.add_window(
                 &handle,
@@ -1151,8 +1099,10 @@ mod tests {
             let mut manager = AnimationManager::new();
             manager.handle_message(Message::Replace(a));
             let active = active_mut(&mut manager).unwrap();
-            active.started = start;
+            // Test rate gating independently of the immediate lead sample.
             active.sampled = start;
+            active.animation.windows[0].age = Duration::ZERO;
+            active.animation.windows[0].frame = active.animation.windows[0].from;
             active.next_sample = start + fallback_interval(active.animation.interval);
             collect_requests(&mut rx);
             let mut count = 0;
@@ -1186,7 +1136,7 @@ mod tests {
         let mut manager = AnimationManager::new();
         manager.handle_message(Message::Replace(a));
         let active = active_mut(&mut manager).unwrap();
-        active.started = start;
+        active.sampled = start;
         active.next_sample = start;
         collect_requests(&mut rx);
         manager.tick_at(start + Duration::from_millis(200));
@@ -1994,7 +1944,8 @@ mod tests {
             [Observed::Request(Request::BeginWindowAnimation(req_wid, FrameSource::Ordinary, _))] if *req_wid == wid
         ));
 
-        manager.tick_at(transition_state(&manager).unwrap().started + Duration::from_millis(10));
+        let tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(30);
+        manager.tick_at(tick);
         let active = transition_state(&manager).unwrap();
         let continuing_frame = active.animation.windows[0].frame;
         assert_animation_pos(&collect_requests(&mut rx)[0], wid, continuing_frame.origin);
@@ -2012,8 +1963,9 @@ mod tests {
         manager.publish_frames(&mut control, true);
         assert_eq!(control.frame(wid, CGRect::ZERO), continuing_frame);
 
-        manager.tick_at(transition_state(&manager).unwrap().started + Duration::from_millis(10));
-        let expected_next = get_frame(resumed_start, rect(80.0, 90.0, 10.0, 10.0), 1.0 / 30.0);
+        let tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(30);
+        manager.tick_at(tick);
+        let expected_next = get_frame(resumed_start, rect(80.0, 90.0, 10.0, 10.0), 0.1).round();
         assert_animation_pos(&collect_requests(&mut rx)[0], wid, expected_next.origin);
     }
 
@@ -2083,6 +2035,45 @@ mod tests {
     }
 
     #[test]
+    fn repeated_targets_and_unrelated_retargets_keep_curve_progress_and_cadence() {
+        let (a, mut rx) = AppThreadHandle::channel();
+        let (b, _other) = AppThreadHandle::channel();
+        let first = WindowId::new(1, 1);
+        let other = WindowId::new(2, 1);
+        let tile = |x| rect(x, 0., 100., 100.);
+        let mut manager = AnimationManager::new();
+        let mut initial = Animation::new(50., 0.1, AnimationEasing::Linear);
+        initial.add_window(&a, first, tile(0.), tile(100.), TransactionId::default());
+        manager.handle_message(Message::Replace(initial));
+        let start = transition_state(&manager).unwrap().sampled;
+        let step = Duration::from_millis(20);
+        let initial = collect_requests(&mut rx);
+        assert!(matches!(initial[1], Observed::Frame { set_size: false, .. }));
+        for i in 1..=5 {
+            let mut next = Animation::new(50., 0.1, AnimationEasing::Linear);
+            if i % 2 == 0 {
+                next.add_window(&a, first, tile(100.), tile(100.), TransactionId::default());
+            }
+            next.add_window(
+                &b,
+                other,
+                tile(0.),
+                tile(i as f64 * 10.),
+                TransactionId::default(),
+            );
+            manager.handle_message(Message::Replace(next));
+            assert_eq!(transition_state(&manager).unwrap().next_sample, start + step * i);
+            manager.tick_at(start + step * i);
+        }
+        let requests = collect_requests(&mut rx);
+        assert_animation_pos(&requests[0], first, tile(100.).origin);
+        assert!(
+            matches!(requests.as_slice(), [_, Observed::Request(Request::EndWindowAnimation(w, _))] if *w == first)
+        );
+        assert!(manager.has_work());
+    }
+
+    #[test]
     fn replacement_does_not_carry_over_explicitly_handled_windows() {
         let (tx, mut rx) = crate::actor::channel();
         let handle = AppThreadHandle::new_for_test(tx);
@@ -2122,38 +2113,27 @@ mod tests {
     }
 
     #[test]
-    fn skip_to_end_finishes_active_animation_and_applies_new_layout() {
-        let (tx, mut rx) = crate::actor::channel();
-        let handle = AppThreadHandle::new_for_test(tx);
+    fn instant_retarget_supersedes_pending_motion_without_resizing() {
+        let (handle, mut rx) = AppThreadHandle::channel();
         let wid = WindowId::new(1, 1);
-        let first = animation(
-            &handle,
-            wid,
-            rect(0.0, 0.0, 10.0, 10.0),
-            rect(50.0, 60.0, 10.0, 10.0),
-        );
-        let second = animation(
-            &handle,
-            wid,
-            rect(50.0, 60.0, 10.0, 10.0),
-            rect(80.0, 90.0, 10.0, 10.0),
-        );
-
         let mut manager = AnimationManager::new();
+        let mut first = Animation::new(0., 0.3, AnimationEasing::Linear);
+        let from = rect(0., 0., 100., 100.);
+        let to = rect(300., 0., 100., 100.);
+        first.add_window(&handle, wid, from, to, TransactionId::default());
         manager.handle_message(Message::Replace(first));
-        manager.handle_message(Message::SkipToEnd(second));
+        let mut next = Animation::new(0., 0., AnimationEasing::Spring);
+        next.add_window(&handle, wid, to, from, TransactionId::default());
+        manager.handle_message(Message::Replace(next));
 
         let requests = collect_requests(&mut rx);
-        assert_eq!(requests.len(), 4);
-        assert!(matches!(
-            requests[0],
-            Observed::Request(Request::BeginWindowAnimation(req_wid, FrameSource::Ordinary, _)) if req_wid == wid
-        ));
-        assert_animation_frame(&requests[1], wid, rect(50.0, 60.0, 10.0, 10.0));
-        assert!(
-            matches!(requests[2], Observed::Request(Request::EndWindowAnimation(req_wid, _)) if req_wid == wid)
-        );
-        assert_set_window_frame(&requests[3], wid, rect(80.0, 90.0, 10.0, 10.0));
+        assert!(matches!(requests.as_slice(), [
+            Observed::Request(Request::BeginWindowAnimation(..)),
+            Observed::Frame { .. },
+            Observed::Request(Request::EndWindowAnimation(..)),
+        ]));
+        assert_animation_pos(&requests[1], wid, from.origin);
+        assert!(!manager.has_work());
     }
 
     #[test]
@@ -2199,7 +2179,7 @@ mod tests {
         let refresh = Duration::from_secs_f64(1.0 / 120.0);
 
         let mut widths = Vec::new();
-        for ms in [30, 60, 105, 150] {
+        for ms in [30, 60, 90, 120, 150] {
             manager.tick_near(start + Duration::from_millis(ms), Some(refresh));
             let frame = apps
                 .requests()
@@ -2226,8 +2206,8 @@ mod tests {
             widths.push(frame);
         }
         assert!(widths[0] > start_frame.size.width && widths[0] < screen.size.width);
-        assert!(widths[0] < widths[1] && widths[1] < widths[2] && widths[2] < widths[3]);
-        assert_eq!(widths[3], screen.size.width);
+        assert!(widths.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(widths[4], screen.size.width);
         assert!(!manager.has_work());
     }
 
@@ -2365,8 +2345,17 @@ mod tests {
             "momentum should curve smoothly rather than abruptly reversing"
         );
 
-        // Eventually curves back and settles at exact target 0.0.
-        manager.tick_near(t1 + Duration::from_millis(600), Some(refresh));
+        // A stalled display advances at most 1/30 s, then resumes at native cadence.
+        let stalled = t1 + Duration::from_millis(600);
+        manager.tick_near(stalled, Some(refresh));
+        let active = transition_state(&manager).unwrap();
+        assert_eq!(
+            active.animation.windows[0].age,
+            refresh + Duration::from_nanos(33_333_333)
+        );
+        for i in 1..=50 {
+            manager.tick_near(stalled + refresh * i, Some(refresh));
+        }
         assert!(!manager.has_work());
         let ended = collect_requests(&mut rx);
         assert!(ended.iter().any(|r| matches!(

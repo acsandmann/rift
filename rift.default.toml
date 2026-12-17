@@ -9,7 +9,7 @@
 # - animation_easing: ease_out_cubic (default) launches immediately and decelerates cleanly
 #   with minimal resize churn. Other options include spring (momentum-carrying), ease_in_out, and linear.
 animate = false
-animation_duration = 0.3
+animation_duration = 0.215
 animation_fps = 0.0
 animation_easing = "ease_out_cubic"
 
