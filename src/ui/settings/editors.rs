@@ -1908,7 +1908,19 @@ fn rule_dimension_rows(
     let current_num = Rc::new(Cell::new(None::<f64>));
     let resize_change = f.change(
         move |s| get(s).and_then(RuleDimension::resize_value),
-        move |s, value| set(s, false, value.map(RuleDimension::Resize)),
+        move |s, value| {
+            if let Some(v) = value
+                && !v.is_valid()
+            {
+                return Err(if v.is_relative() {
+                    "Percentage must be between 0 and 100"
+                } else {
+                    "Size must be greater than 0"
+                }
+                .into());
+            }
+            set(s, false, value.map(RuleDimension::Resize))
+        },
         Rc::downgrade(&resize_message),
     );
     let pct_for_num = is_percent.clone();

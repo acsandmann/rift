@@ -404,10 +404,12 @@ workspace_names = [
 #
 # Matching behavior (summary):
 #   1. All rules that match a window are evaluated in precedence order:
-#      higher specificity (more specified conditions) first, with earlier rules breaking ties.
+#      higher specificity (more specified conditions) first, then app/window-targeted rules ahead
+#      of generic geometry/resizability rules, with earlier rules breaking remaining ties.
 #   2. Non-conflicting effects merge across matching rules: the highest-precedence rule that
-#      specifies each property (`manage`, `workspace`, `floating`, `position`, `size`, `focus`)
-#      wins for that property. If the winning `manage` is `false`, the window is ignored.
+#      specifies each property (`manage`, `workspace`, `floating`, `position`, `size`, `focus`,
+#      `disable_focus_follows_mouse`) wins for that property. If the winning `manage` is `false`,
+#      the window is ignored (though `disable_focus_follows_mouse` still applies).
 #   3. Within a single rule, all specified fields are combined conjunctively:
 #      the rule matches only if every non-empty field matches the window.
 #

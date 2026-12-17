@@ -306,8 +306,6 @@ impl AppRuleEngine {
                 continue;
             }
             matched = true;
-            decision.disable_focus_follows_mouse =
-                decision.disable_focus_follows_mouse.or(rule.action.disable_focus_follows_mouse);
             if decision.manage.is_none()
                 && !(is_ax_dialog && rule.action.manage == Some(true) && !rule.targets_identity())
             {
@@ -316,13 +314,17 @@ impl AppRuleEngine {
             if decision.manage == Some(false) {
                 return Some(AppRuleDecision {
                     manage: Some(false),
-                    disable_focus_follows_mouse: decision.disable_focus_follows_mouse,
+                    disable_focus_follows_mouse: decision
+                        .disable_focus_follows_mouse
+                        .or(rule.action.disable_focus_follows_mouse),
                     ..Default::default()
                 });
             }
             if rule.action.manage == Some(false) {
                 continue;
             }
+            decision.disable_focus_follows_mouse =
+                decision.disable_focus_follows_mouse.or(rule.action.disable_focus_follows_mouse);
             decision.floating = decision.floating.or(rule.action.floating);
             let compatible_geometry =
                 !matches!((decision.floating, rule.action.floating), (Some(a), Some(b)) if a != b);
