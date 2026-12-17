@@ -1272,7 +1272,11 @@ fn rule_summary_with_conditions(rule: &AppWorkspaceRule, name: Option<String>) -
     }
     for (label, comparison) in ["Width", "Height"].into_iter().zip(sizes) {
         if let Some(c) = comparison {
-            parts.push(format!("{label} {} {} pt", <&str>::from(c.operator), c.threshold()));
+            parts.push(format!(
+                "{label} {} {} pt",
+                <&str>::from(c.operator),
+                c.threshold()
+            ));
         }
     }
     parts.join(" · ")
@@ -1851,8 +1855,10 @@ fn rule_dimension_rows(
         },
     ));
     popup.accessibility_label(&format!("{title} comparison"));
-    let resize_status =
-        Rc::new(Caption::new(&ui, "Used for resizing in Initial size and position."));
+    let resize_status = Rc::new(Caption::new(
+        &ui,
+        "Used for resizing in Initial size and position.",
+    ));
     let controls = Rc::new(HStack::new(&ui).push(popup.clone()).push(number.clone()));
     let status = resize_status.clone();
     f.sync_when(&controls, get, move |_, value| {
@@ -1883,6 +1889,7 @@ fn rule_dimension_rows(
                 Self::Percent => "1–100",
             }
         }
+
         fn wrap(self, value: f64) -> RuleSizeValue {
             match self {
                 Self::Points => RuleSizeValue::Points(value),
@@ -1966,8 +1973,9 @@ fn rule_dimension_rows(
         }
     });
     let condition = f.row(title, controls, message).suffix("pt").description_view(resize_status);
-    let resize =
-        f.row(resize_title, resize_controls, resize_message).description_view(match_status);
+    let resize = f
+        .row(resize_title, resize_controls, resize_message)
+        .description_view(match_status);
     (condition, resize)
 }
 

@@ -384,7 +384,12 @@ fn app_rule_validation_reports_invalid_regex_and_ignored_effects() {
     let issues = settings.validate();
     assert!(issues.iter().any(|issue| issue.contains("invalid title_regex")));
     assert!(!issues.iter().any(|issue| issue.contains("effects are ignored")));
-    assert!(settings.warnings().iter().any(|warning| warning.contains("effects are ignored")));
+    assert!(
+        settings
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("effects are ignored"))
+    );
 
     let ffm_rules: VirtualWorkspaceSettings = toml::from_str(
         r#"

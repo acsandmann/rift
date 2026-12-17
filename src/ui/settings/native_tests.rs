@@ -2446,7 +2446,10 @@ fn app_rule_editor_supports_resizable_floating_and_percentage_sizes(
     assert_eq!(floating.indexOfSelectedItem(), 0);
     let pos_x = named::<objc2_app_kit::NSTextField>(&content, "Horizontal position")
         .expect("Horizontal position field");
-    assert!(!pos_x.isEnabled(), "position is disabled when Floating is Unchanged");
+    assert!(
+        !pos_x.isEnabled(),
+        "position is disabled when Floating is Unchanged"
+    );
     choose(&floating, 1);
     assert_eq!(
         draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().floating,
@@ -2503,8 +2506,8 @@ fn app_rule_editor_supports_resizable_floating_and_percentage_sizes(
     assert!(!pos_x.isEnabled(), "position is disabled when Floating is Tile");
 
     // Focus follows mouse popup: Unchanged (0), Disable while active (1), Allow (2).
-    let ffm = named::<NSPopUpButton>(&content, "Focus follows mouse")
-        .expect("Focus follows mouse popup");
+    let ffm =
+        named::<NSPopUpButton>(&content, "Focus follows mouse").expect("Focus follows mouse popup");
     assert_eq!(ffm.indexOfSelectedItem(), 0);
     choose(&ffm, 1);
     assert_eq!(

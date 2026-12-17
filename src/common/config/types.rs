@@ -335,9 +335,7 @@ impl<'de> Deserialize<'de> for RuleDimension {
                     && !trimmed.starts_with(['<', '=', '>'])
                 {
                     let percent = raw_percent.trim().parse::<f64>().map_err(|_| {
-                        E::custom(
-                            "Size percentage must be a finite number between 0% and 100%",
-                        )
+                        E::custom("Size percentage must be a finite number between 0% and 100%")
                     })?;
                     let value = RuleSizeValue::Percent(percent);
                     if !value.is_valid() {
@@ -365,7 +363,8 @@ impl AppRuleDimensions {
     }
 
     pub fn resize(self) -> Option<AppRuleSize> {
-        let [w, h] = [self.w, self.h].map(|dimension| dimension.and_then(RuleDimension::resize_value));
+        let [w, h] =
+            [self.w, self.h].map(|dimension| dimension.and_then(RuleDimension::resize_value));
         w.or(h).map(|_| AppRuleSize { w, h })
     }
 }

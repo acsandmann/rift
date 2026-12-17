@@ -371,7 +371,11 @@ impl AppRuleEngine {
 
 impl CompiledRule {
     fn precedence(&self) -> (usize, bool, std::cmp::Reverse<usize>) {
-        (self.specificity, self.targets_identity(), std::cmp::Reverse(self.index))
+        (
+            self.specificity,
+            self.targets_identity(),
+            std::cmp::Reverse(self.index),
+        )
     }
 
     fn matches_title(&self) -> bool { self.title_regex.is_some() || self.title_substring.is_some() }
@@ -489,9 +493,7 @@ impl CompiledRule {
                 .is_none_or(|rule| title.is_some_and(|actual| actual.contains(rule)))
             && self.ax_role.as_deref().is_none_or(|rule| context.ax_role == Some(rule))
             && self.ax_subrole.as_deref().is_none_or(|rule| context.ax_subrole == Some(rule))
-            && self
-                .is_resizable
-                .is_none_or(|expected| context.is_resizable == Some(expected))
+            && self.is_resizable.is_none_or(|expected| context.is_resizable == Some(expected))
     }
 
     fn matches_size([width, height]: [Option<DimensionComparison>; 2], size: CGSize) -> bool {
@@ -735,10 +737,10 @@ mod tests {
             workspace: Some(WorkspaceSelector::Index(2)),
             ..Default::default()
         };
-        for rules in [
-            vec![non_resizable.clone(), app_workspace.clone()],
-            vec![app_workspace.clone(), non_resizable.clone()],
-        ] {
+        for rules in [vec![non_resizable.clone(), app_workspace.clone()], vec![
+            app_workspace.clone(),
+            non_resizable.clone(),
+        ]] {
             let engine = AppRuleEngine::new(&rules);
             let matched = engine
                 .evaluate(WindowRuleContext {
@@ -772,12 +774,11 @@ mod tests {
             assert_eq!(resizable.size, None);
 
             // Unknown resizability does not match is_resizable rules.
-            let unknown = engine
-                .evaluate(WindowRuleContext {
-                    app_bundle_id: Some("com.example.Other"),
-                    is_resizable: None,
-                    ..Default::default()
-                });
+            let unknown = engine.evaluate(WindowRuleContext {
+                app_bundle_id: Some("com.example.Other"),
+                is_resizable: None,
+                ..Default::default()
+            });
             assert!(unknown.is_none());
         }
 
@@ -888,10 +889,8 @@ mod tests {
         };
         assert!(placement.needs_screen());
         let screen = CGRect::new(CGPoint::new(100.0, 50.0), CGSize::new(1200.0, 800.0));
-        let resolved = placement.resolve_frame(
-            CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 200.0)),
-            screen,
-        );
+        let resolved =
+            placement.resolve_frame(CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 200.0)), screen);
         assert_eq!(resolved.size, CGSize::new(600.0, 320.0));
         assert_eq!(resolved.origin, CGPoint::new(400.0, 290.0));
     }

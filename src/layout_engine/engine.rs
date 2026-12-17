@@ -3509,9 +3509,7 @@ impl LayoutEngine {
                 ax_subrole: context
                     .ax_subrole
                     .or_else(|| window.and_then(|info| info.ax_subrole.as_deref())),
-                is_resizable: context
-                    .is_resizable
-                    .or_else(|| window.map(|info| info.is_resizable)),
+                is_resizable: context.is_resizable.or_else(|| window.map(|info| info.is_resizable)),
                 ..context
             };
             self.app_rules.evaluate_observation(context, reapply_workspace_rule, || {

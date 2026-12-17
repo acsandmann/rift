@@ -15369,8 +15369,14 @@ fn is_resizable_and_percentage_size_rules_compose_and_place_windows() {
     let fixed_wid = WindowId::new(1, 1);
     let resizable_wid = WindowId::new(1, 2);
     let target_ws = reactor.test_workspace(space, 1);
-    assert_eq!(reactor.test_workspace_for_window(space, fixed_wid), Some(target_ws));
-    assert_eq!(reactor.test_workspace_for_window(space, resizable_wid), Some(target_ws));
+    assert_eq!(
+        reactor.test_workspace_for_window(space, fixed_wid),
+        Some(target_ws)
+    );
+    assert_eq!(
+        reactor.test_workspace_for_window(space, resizable_wid),
+        Some(target_ws)
+    );
     assert!(
         reactor.layout_manager.layout_engine.is_window_floating(fixed_wid),
         "non-resizable window should float via composed rule"
