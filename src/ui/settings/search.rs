@@ -180,7 +180,7 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         None,
         "Rules",
         "App rules",
-        "application bundle identifier manage ignore floating window title match workspace assign desktop",
+        "application bundle identifier manage ignore floating tiled resizable percentage size focus follows mouse hover disable window title match workspace assign desktop",
     ),
     (
         Keyboard,

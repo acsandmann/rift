@@ -45,6 +45,7 @@ pub struct WindowRecord {
     ax_invalidated: bool,
     pending_transfer: Option<PendingWindowTransfer>,
     rule_floating: bool,
+    rule_suppresses_ffm: bool,
     floating_display_geometry: Option<FloatingDisplayGeometry>,
     claim: Option<WindowClaim>,
 }
@@ -270,10 +271,12 @@ impl WindowStore {
     }
 
     pub fn suppresses_focus_follows_mouse(&self, wid: Option<WindowId>) -> bool {
-        !self.claims.is_empty()
-            && wid.and_then(|wid| self.claim(wid)).is_some_and(|claim| {
-                claim.flags.contains(WindowClaimFlags::SUPPRESS_FOCUS_FOLLOWS_MOUSE)
-            })
+        wid.and_then(|wid| self.record(wid)).is_some_and(|record| {
+            record.rule_suppresses_ffm
+                || record.claim.is_some_and(|claim| {
+                    claim.flags.contains(WindowClaimFlags::SUPPRESS_FOCUS_FOLLOWS_MOUSE)
+                })
+        })
     }
 
     /// The window `owner` means by `wid`: its own claim by current, then original, id (an
@@ -862,6 +865,7 @@ impl WindowStore {
                 && record.window_server_id.is_none()
                 && record.workspace.is_none()
                 && !record.rule_floating
+                && !record.rule_suppresses_ffm
                 && record.claim.is_none()
         });
         if should_remove {
@@ -1377,16 +1381,18 @@ impl WindowStore {
             return;
         }
 
-        let (workspace, rule_floating, visibility, pending, geom) = match self.windows.get(&from) {
-            Some(record) => (
-                record.workspace,
-                record.rule_floating,
-                record.visibility,
-                record.pending_transfer,
-                record.floating_display_geometry,
-            ),
-            None => return,
-        };
+        let (workspace, rule_floating, rule_suppresses_ffm, visibility, pending, geom) =
+            match self.windows.get(&from) {
+                Some(record) => (
+                    record.workspace,
+                    record.rule_floating,
+                    record.rule_suppresses_ffm,
+                    record.visibility,
+                    record.pending_transfer,
+                    record.floating_display_geometry,
+                ),
+                None => return,
+            };
 
         let ax_invalidated = self.windows[&from].ax_invalidated;
 
@@ -1406,6 +1412,7 @@ impl WindowStore {
         }
         target.ax_invalidated |= ax_invalidated;
         target.rule_floating |= rule_floating;
+        target.rule_suppresses_ffm |= rule_suppresses_ffm;
         target.visibility = visibility;
         target.pending_transfer = pending;
         target.floating_display_geometry = geom;
@@ -1415,6 +1422,7 @@ impl WindowStore {
             source.workspace = None;
             source.ax_invalidated = false;
             source.rule_floating = false;
+            source.rule_suppresses_ffm = false;
             source.pending_transfer = None;
             source.floating_display_geometry = None;
         }
@@ -1475,6 +1483,15 @@ impl WindowStore {
             record.rule_floating = false;
         }
         self.prune_window_record(window_id);
+    }
+
+    pub fn replace_rule_suppresses_ffm(&mut self, window_id: WindowId, value: bool) {
+        if value {
+            self.windows.entry(window_id).or_default().rule_suppresses_ffm = true;
+        } else if let Some(record) = self.windows.get_mut(&window_id) {
+            record.rule_suppresses_ffm = false;
+            self.prune_window_record(window_id);
+        }
     }
 
     pub fn rule_floating(&self, window_id: WindowId) -> bool {

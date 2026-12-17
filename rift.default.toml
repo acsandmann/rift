@@ -377,37 +377,50 @@ workspace_names = [
 #   - app_id         : application bundle identifier (exact)
 #   - app_name       : substring match against application name
 #   - title_regex    : regular expression matched against the window title
-#   - title_substring: literal substring (case-sensitive) matched against the title
+#   - title_substring: literal substring matched against the title
 #   - ax_role / ax_subrole: exact match against macOS Accessibility (AX) role/subrole
+#   - is_resizable   : boolean matching whether macOS reports the window as resizable
 #
 # Rule options:
 #   - workspace (integer, 0-based): target workspace index. If omitted or invalid, uses the active workspace.
 #     Alternatively, `workspace` may be a workspace name string to target by name.
-#   - floating (boolean): whether matched windows should float by default.
+#   - floating (boolean, optional): `true` floats matching windows, `false` keeps them tiled,
+#     and omitting leaves the current floating state unchanged (or inherits from another matching rule).
 #   - position ({ x, y }): initial normalized position for floating windows. Values range from
 #     0.0 (top/left) to 1.0 (bottom/right); the window remains freely movable afterward.
-#   - size ({ w, h }): dimensions in logical points. Numbers resize once. Comparison strings
-#     (=, <, >, <=, >=) match the window's initial size before Rift arranges it. Either dimension
-#     may be omitted. When both dimensions specify comparisons, both must match.
-#     For example, size = { w = "<300", h = 500 } matches widths below 300 pt and sets height to 500 pt.
+#   - size ({ w, h }): resize dimensions or initial-size match comparisons.
+#     Resize values accept logical points (`640`), screen percentages (`"50%"`), or screen
+#     fractions in `(0, 1]` (`0.5`). Comparison strings (`=`, `<`, `>`, `<=`, `>=`) match the
+#     window's initial size in logical points before Rift arranges it. Either dimension may be
+#     omitted. When both dimensions specify comparisons, both must match.
+#     For example, size = { w = "<300", h = "60%" } matches widths below 300 pt and sets height to 60% of the screen.
 #   - focus (boolean): focus the window after applying the rule, switching to its virtual workspace.
+#   - disable_focus_follows_mouse (boolean, optional): `true` pauses focus-follows-mouse while a
+#     matching window is active, `false` allows it (overriding lower-precedence rules), and
+#     omitting leaves it unchanged.
 #   - manage (boolean): optional explicit management override. Set to false to ignore the
 #     matching window completely, or true to override Rift/macOS manageability heuristics
 #     for a visible window. When omitted, normal heuristics apply. Minimized windows remain unmanaged.
 #
 # Matching behavior (summary):
-#   1. All rules that match a window are evaluated.
-#   2. If multiple matching rules share the same non-empty `app_id`, the rule
-#      with the most specified conditions (the most non-empty fields) wins.
-#      If there's a tie, the earlier rule in the file wins.
-#   3. If matching rules do NOT share the same `app_id`, the rule with the
-#      highest specificity (most non-empty fields) is selected; ties are broken by order.
-#   4. Within a single rule, all specified fields are combined conjunctively:
+#   1. All rules that match a window are evaluated in precedence order:
+#      higher specificity (more specified conditions) first, then app/window-targeted rules ahead
+#      of generic geometry/resizability rules, with earlier rules breaking remaining ties.
+#   2. Non-conflicting effects merge across matching rules: the highest-precedence rule that
+#      specifies each property (`manage`, `workspace`, `floating`, `position`, `size`, `focus`,
+#      `disable_focus_follows_mouse`) wins for that property. If the winning `manage` is `false`,
+#      the window is ignored (though `disable_focus_follows_mouse` still applies).
+#   3. Within a single rule, all specified fields are combined conjunctively:
 #      the rule matches only if every non-empty field matches the window.
 #
 # Tips:
-#   - To make exceptions for a specific app, place a more specific rule before
-#     a general `app_id` rule. Example:
+#   - Float all non-resizable panels globally (and pause focus-follows-mouse while active)
+#     while still assigning specific apps to workspaces:
+#       app_rules = [
+#         { is_resizable = false, floating = true, disable_focus_follows_mouse = true },
+#         { app_id = "com.apple.systempreferences", workspace = 2 },
+#       ]
+#   - To override a broader floating rule for a specific window, set `floating = false`:
 #       app_rules = [
 #         { app_id = "com.example.X", title_regex = "Dialog", floating = true },
 #         { app_id = "com.example.X", floating = false },

@@ -2373,6 +2373,69 @@ fn late_runtime_populates_picker(
         Some("dev.test.Late"),
         "inventory refresh preserves the chosen matcher"
     );
+    // Verify resizable (primary), optional floating, percentage size, and FFM controls in the open rule sheet.
+    let content = settings
+        .model()
+        .sheet
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .ns_window()
+        .contentView()
+        .unwrap();
+    let rule = || draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().clone();
+    let resizable = named::<NSPopUpButton>(&content, "Resizable").unwrap();
+    assert!(
+        named::<objc2_app_kit::NSTextField>(&content, "Title regex").is_none(),
+        "Advanced matching starts collapsed when unused"
+    );
+    choose(&resizable, 2);
+    assert_eq!(rule().is_resizable, Some(false));
+    unsafe {
+        named::<NSButton>(&content, "Set initial size and position")
+            .unwrap()
+            .performClick(None)
+    };
+
+    let floating = named::<NSPopUpButton>(&content, "Floating").unwrap();
+    let pos_x = named::<objc2_app_kit::NSTextField>(&content, "Horizontal position").unwrap();
+    assert!(!pos_x.isEnabled());
+    choose(&floating, 1);
+    assert_eq!(rule().floating, Some(true));
+    assert!(pos_x.isEnabled());
+
+    let width_unit = named::<NSPopUpButton>(&content, "Width unit").unwrap();
+    let width_field = editable(&named::<NSView>(&content, "Width").unwrap()).unwrap();
+    choose(&width_unit, 1);
+    width_field.setStringValue(&objc2_foundation::NSString::from_str("50"));
+    unsafe {
+        let note = objc2_foundation::NSNotification::notificationWithName_object(
+            &objc2_foundation::NSString::from_str("NSControlTextDidEndEditingNotification"),
+            Some(&*width_field),
+        );
+        let _: () =
+            objc2::msg_send![&*width_field.delegate().unwrap(), controlTextDidEndEditing: &*note];
+    }
+    assert_eq!(
+        rule().size.and_then(|s| s.resize()).and_then(|s| s.w),
+        Some(crate::common::config::RuleSizeValue::Percent(50.0))
+    );
+    choose(&width_unit, 0);
+    assert_eq!(
+        rule().size.and_then(|s| s.resize()).and_then(|s| s.w),
+        Some(crate::common::config::RuleSizeValue::Points(50.0))
+    );
+
+    choose(&floating, 2);
+    assert_eq!(rule().floating, Some(false));
+    assert!(!pos_x.isEnabled());
+
+    let ffm = named::<NSPopUpButton>(&content, "Focus follows mouse").unwrap();
+    choose(&ffm, 1);
+    assert_eq!(rule().disable_focus_follows_mouse, Some(true));
+    choose(&ffm, 2);
+    assert_eq!(rule().disable_focus_follows_mouse, Some(false));
+
     settings.model().close_sheet();
     settings.router.navigate(Category::General);
     while let Ok(request) = pending.try_recv() {
@@ -2506,7 +2569,7 @@ pub fn render(
         .app_rules
         .push(crate::common::config::AppWorkspaceRule {
             app_id: Some("com.example.Tool".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
     snapshot

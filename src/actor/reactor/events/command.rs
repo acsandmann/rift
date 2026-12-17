@@ -252,6 +252,9 @@ impl Reactor {
             "configuration reload rejected: {}",
             issues.join("; ")
         );
+        for warning in new_config.warnings() {
+            warn!("{warning}");
+        }
         let migration = self
             .layout_manager
             .layout_engine
@@ -265,6 +268,8 @@ impl Reactor {
         }
         let rules_changed =
             self.config.virtual_workspaces.app_rules != new_config.virtual_workspaces.app_rules;
+        changes.refresh_ffm |=
+            self.config.settings.focus_follows_mouse != new_config.settings.focus_follows_mouse;
         self.config = new_config;
         self.layout_manager
             .layout_engine

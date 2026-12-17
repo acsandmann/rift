@@ -1057,7 +1057,7 @@ impl Reactor {
             Event::InstallIpc(request) => crate::ipc::install_mach_server(reactor.clone(), request),
             Event::ReleaseClaims(release) => release.apply(&mut reactor.borrow_mut()),
             Event::MouseFocusPending(publisher) => {
-                if reactor.borrow().transient_blocks_mouse_focus() {
+                if reactor.borrow().blocks_mouse_focus() {
                     publisher.take_latest();
                     return;
                 }
@@ -2254,7 +2254,7 @@ impl Reactor {
                 return Ok(());
             }
             Event::MouseMoved(wsid) => {
-                if self.transient_blocks_mouse_focus() {
+                if self.blocks_mouse_focus() {
                     return Ok(());
                 }
                 let window = self.windows.tracked_window_id(wsid);
@@ -2889,7 +2889,7 @@ impl Reactor {
         error: Option<anyhow::Error>,
     ) {
         if self.focus.pending().is_some_and(|intent| {
-            (intent.pointer && self.transient_blocks_mouse_focus())
+            (intent.pointer && self.blocks_mouse_focus())
                 || !self.windows.contains_window(intent.window)
                 || (intent.pointer && self.windows.is_temporarily_unavailable(intent.window))
                 || self.windows.is_window_native_fullscreen_suspended(intent.window)
@@ -4907,9 +4907,9 @@ impl Reactor {
         let Some(window) = self.windows.window(placement.window) else {
             return;
         };
-        let screen = if placement.position.is_some() {
+        let screen = if placement.needs_screen() {
             let Some(screen) = self.space_state.screen_by_space(placement.space) else {
-                warn!(window = ?placement.window, space = ?placement.space, "App-rule position needs screen geometry");
+                warn!(window = ?placement.window, space = ?placement.space, "App-rule placement needs screen geometry");
                 return;
             };
             screen.frame
@@ -4957,8 +4957,14 @@ impl Reactor {
         };
         let old_frame = window.frame_monotonic;
         let mut new_frame = old_frame;
-        new_frame.size.width = resize.size.w.unwrap_or(old_frame.size.width);
-        new_frame.size.height = resize.size.h.unwrap_or(old_frame.size.height);
+        new_frame.size.width = resize
+            .size
+            .w
+            .map_or(old_frame.size.width, |w| w.resolve(screen.frame.size.width));
+        new_frame.size.height = resize
+            .size
+            .h
+            .map_or(old_frame.size.height, |h| h.resolve(screen.frame.size.height));
         if old_frame.same_as(new_frame) {
             return false;
         }
@@ -4992,6 +4998,11 @@ impl Reactor {
             }
             _ => {}
         }
+    }
+
+    fn blocks_mouse_focus(&self) -> bool {
+        self.transient_blocks_mouse_focus()
+            || self.windows.suppresses_focus_follows_mouse(self.main_window())
     }
 
     fn transient_blocks_mouse_focus(&self) -> bool {
@@ -6238,7 +6249,7 @@ impl Reactor {
     }
 
     fn activate_empty_display_at_point(&mut self, point: CGPoint) -> bool {
-        if self.transient_blocks_mouse_focus()
+        if self.blocks_mouse_focus()
             || self.is_in_drag()
             || self.is_mission_control_active()
             || !matches!(self.menu_state, MenuState::Closed)

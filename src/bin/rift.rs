@@ -194,6 +194,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         }
         process::exit(1);
     }
+    for warning in config.warnings() {
+        tracing::warn!("Configuration warning in {}: {warning}", config_path.display());
+    }
     config.settings.animate &= !opt.no_animate;
     config.settings.default_disable |= opt.default_disable;
 

@@ -53,6 +53,9 @@ impl Config {
         issues
     }
 
+    /// Returns non-fatal configuration warnings that should be logged without blocking startup.
+    pub fn warnings(&self) -> Vec<String> { self.virtual_workspaces.warnings() }
+
     fn normalize_hotkey_string(key: &str) -> String {
         key.split('+')
             .map(|word| {

@@ -1904,8 +1904,10 @@ impl LayoutEngine {
             self.floating.remove_floating(window);
         }
 
-        app_rule_outcome.frame =
-            effects.floating_placement(window, space).map(AppRuleFrame::Place).or_else(|| {
+        app_rule_outcome.frame = effects
+            .floating_placement(window, space, was_floating)
+            .map(AppRuleFrame::Place)
+            .or_else(|| {
                 effects.tiled_resize(window, space, was_floating).map(AppRuleFrame::Resize)
             });
 
@@ -2055,6 +2057,7 @@ impl LayoutEngine {
                                 window_title: info.title.as_deref(),
                                 ax_role: info.ax_role.as_deref(),
                                 ax_subrole: info.ax_subrole.as_deref(),
+                                is_resizable: Some(info.is_resizable),
                                 window_tags: None,
                                 initial_size: None,
                             },
@@ -3506,6 +3509,7 @@ impl LayoutEngine {
                 ax_subrole: context
                     .ax_subrole
                     .or_else(|| window.and_then(|info| info.ax_subrole.as_deref())),
+                is_resizable: context.is_resizable.or_else(|| window.map(|info| info.is_resizable)),
                 ..context
             };
             self.app_rules.evaluate_observation(context, reapply_workspace_rule, || {
@@ -3518,6 +3522,12 @@ impl LayoutEngine {
             if let Some(window) = window_store.window_mut(window_id) {
                 window.manage_override = decision.as_ref().and_then(|rule| rule.manage);
             }
+            window_store.replace_rule_suppresses_ffm(
+                window_id,
+                decision
+                    .as_ref()
+                    .is_some_and(|rule| rule.disable_focus_follows_mouse == Some(true)),
+            );
             return Ok(None);
         }
         let workspace_context = workspace_context.into();

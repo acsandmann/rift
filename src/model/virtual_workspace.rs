@@ -1665,6 +1665,9 @@ impl WorkspaceStore {
         };
 
         let rule_override = rule_decision.as_ref().and_then(|decision| decision.manage);
+        let rule_suppresses_ffm = rule_decision
+            .as_ref()
+            .is_some_and(|decision| decision.disable_focus_follows_mouse == Some(true));
         let admitted = window_store
             .window(window_id)
             .map(|window| window.is_admitted_with_override(rule_override))
@@ -1674,6 +1677,10 @@ impl WorkspaceStore {
         if let Some(window) = window_store.window_mut(window_id) {
             window.manage_override = rule_override;
         }
+        window_store.replace_rule_suppresses_ffm(
+            window_id,
+            rule_suppresses_ffm && (admitted || rule_override == Some(false)),
+        );
         if !admitted {
             if !window_store.is_temporarily_unavailable(window_id) || rule_override == Some(false) {
                 window_store.clear_rule_floating(window_id);
@@ -1686,7 +1693,7 @@ impl WorkspaceStore {
         }
 
         let (workspace, floating, position, size, focus) =
-            rule_decision.map_or((None, false, None, None, false), |decision| {
+            rule_decision.map_or((None, None, None, None, false), |decision| {
                 (
                     decision.workspace,
                     decision.floating,
@@ -1724,10 +1731,11 @@ impl WorkspaceStore {
             error!("Failed to apply window workspace assignment");
             return Err(WorkspaceError::AssignmentFailed);
         }
-        let was_rule_floating = window_store.replace_rule_floating(window_id, floating);
+        let rule_floating = floating == Some(true);
+        let was_rule_floating = window_store.replace_rule_floating(window_id, rule_floating);
         // Focus is a placement side effect, not persistent state. Rediscovery may
         // reapply the same rule repeatedly, so only emit it for a real transition.
-        let focus = focus && (workspace_changed || was_rule_floating != floating);
+        let focus = focus && (workspace_changed || was_rule_floating != rule_floating);
         Ok(AppRuleResult::Managed(AppRuleEffects {
             source_workspace: prior_assignment,
             names_workspace: workspace.is_some(),
@@ -1759,6 +1767,7 @@ impl WorkspaceStore {
                 window_title,
                 ax_role,
                 ax_subrole,
+                is_resizable: None,
                 window_tags: None,
                 initial_size: None,
             },
@@ -2564,18 +2573,8 @@ mod tests {
         settings.default_workspace_count = 3;
         settings.app_rules = vec![AppWorkspaceRule {
             app_id: Some("com.example.unmanaged".into()),
-            workspace: None,
-            floating: false,
-            position: None,
-            size: None,
-            focus: false,
             manage: Some(false),
-            app_name: None,
-            title_regex: None,
-            title_substring: None,
-            ax_role: None,
-            ax_subrole: None,
-            window_tags: None,
+            ..Default::default()
         }];
         let mut manager = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
         let old_space = SpaceId::new(1);
@@ -2750,7 +2749,7 @@ mod tests {
             // Floating by app_id
             AppWorkspaceRule {
                 app_id: Some("com.example.test".into()),
-                floating: true,
+                floating: Some(true),
                 manage: Some(true),
                 ..Default::default()
             },
@@ -2780,7 +2779,7 @@ mod tests {
             // AX role + subrole floating
             AppWorkspaceRule {
                 app_id: Some("com.example.special".into()),
-                floating: true,
+                floating: Some(true),
                 manage: Some(true),
                 ax_role: Some("AXWindow".into()),
                 ax_subrole: Some("AXDialog".into()),
@@ -2803,7 +2802,7 @@ mod tests {
             AppWorkspaceRule {
                 app_id: Some("app.zen-browser.zen".into()),
                 workspace: Some(WorkspaceSelector::Index(3)),
-                floating: true,
+                floating: Some(true),
                 manage: Some(true),
                 title_substring: Some("bitwarden".into()),
                 ..Default::default()
@@ -2825,7 +2824,7 @@ mod tests {
             None,
             None,
         );
-        assert!(assignment.floating);
+        assert_eq!(assignment.floating, Some(true));
 
         manager.remove_window(&mut window_store, w_float);
 
@@ -2841,7 +2840,7 @@ mod tests {
             None,
             None,
         );
-        assert!(assignment_again.floating);
+        assert_eq!(assignment_again.floating, Some(true));
 
         // 2. Match by app_name
         let w_name = WindowId::new(20, 2);
@@ -2906,7 +2905,7 @@ mod tests {
             Some("AXWindow"),
             Some("AXDialog"),
         );
-        assert!(ax_assignment.floating);
+        assert_eq!(ax_assignment.floating, Some(true));
 
         // 5. Workspace name resolution
         let w_named = WindowId::new(50, 6);
@@ -2939,7 +2938,7 @@ mod tests {
             None,
             None,
         );
-        assert!(!bw2_initial_assignment.floating);
+        assert_eq!(bw2_initial_assignment.floating, None);
         let bw2_updated_assignment = assign(
             &mut manager,
             &mut window_store,
@@ -2955,7 +2954,7 @@ mod tests {
         let expected_updated = manager.list_workspaces(space2).get(3).unwrap().0;
         assert_eq!(bw2_initial_assignment.workspace_id, expected_initial);
         assert_eq!(bw2_updated_assignment.workspace_id, expected_updated);
-        assert!(bw2_updated_assignment.floating);
+        assert_eq!(bw2_updated_assignment.floating, Some(true));
     }
 
     #[test]
