@@ -153,9 +153,7 @@ pub struct AppWorkspaceRule {
     /// Target workspace index (0 based) OR workspace name. If None, window goes to active workspace.
     #[setting(custom)]
     pub workspace: Option<WorkspaceSelector>,
-    /// Optional floating override: `true` floats matching windows, `false` keeps them
-    /// tiled, and omitting leaves the current floating state unchanged (or inherits from
-    /// lower-precedence matching rules).
+    /// Optional floating override: `true` floats, `false` tiles, omitted leaves unchanged.
     #[serde(default)]
     #[setting(custom)]
     pub floating: Option<bool>,
@@ -163,17 +161,14 @@ pub struct AppWorkspaceRule {
     /// and `(1, 1)` is the bottom-right of the available screen area.
     #[setting(custom)]
     pub position: Option<AppRulePosition>,
-    /// Resize dimensions (logical points, screen fraction in `(0, 1]`, or percentage
-    /// string like `"50%"`) or comparison strings matching the initial size.
+    /// Resize dimensions (points, screen fraction in `(0, 1]`, or `"50%"`) or initial-size comparisons.
     #[setting(custom)]
     pub size: Option<AppRuleDimensions>,
     /// Focus the window after applying this rule, switching virtual workspaces if needed.
     #[serde(default)]
     #[setting(custom)]
     pub focus: bool,
-    /// Optional: Disable focus-follows-mouse while a matching window is active.
-    /// `true` pauses focus-follows-mouse while focused, `false` allows it (overriding
-    /// lower-precedence matching rules), and omitting leaves the behavior unchanged.
+    /// Optional: Pause focus-follows-mouse while a matching window is active.
     #[serde(default, alias = "disable_focus_follows_mouse_when_active")]
     #[setting(custom)]
     pub disable_focus_follows_mouse: Option<bool>,
@@ -228,15 +223,11 @@ pub struct AppRulePosition {
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum RuleSizeValue {
-    /// Absolute size in logical points (> 0).
     Points(f64),
-    /// Percentage of the available screen extent in `(0, 100]`.
     Percent(f64),
 }
 
 impl RuleSizeValue {
-    pub fn from_fraction(ratio: f64) -> Self { Self::Percent(round_percent(ratio * 100.0)) }
-
     pub fn resolve(self, screen_extent: f64) -> f64 {
         match self {
             Self::Points(points) => points,
@@ -248,13 +239,11 @@ impl RuleSizeValue {
 
     pub fn is_valid(self) -> bool {
         match self {
-            Self::Points(value) => value.is_finite() && value > 0.0,
-            Self::Percent(percent) => percent.is_finite() && percent > 0.0 && percent <= 100.0,
+            Self::Points(v) => v.is_finite() && v > 0.0,
+            Self::Percent(p) => p.is_finite() && p > 0.0 && p <= 100.0,
         }
     }
 }
-
-fn round_percent(value: f64) -> f64 { (value * 1_000_000.0).round() / 1_000_000.0 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct AppRuleSize {
@@ -276,84 +265,58 @@ pub struct AppRuleDimensions {
     pub h: Option<RuleDimension>,
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(try_from = "RawRuleDimension")]
 pub enum RuleDimension {
     Resize(RuleSizeValue),
     Match(DimensionComparison),
 }
 
-impl Serialize for RuleDimension {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match *self {
-            Self::Resize(RuleSizeValue::Points(value)) => serializer.serialize_f64(value),
-            Self::Resize(RuleSizeValue::Percent(percent)) => {
-                serializer.serialize_str(&format!("{percent}%"))
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRuleDimension {
+    Number(f64),
+    Text(String),
+}
+
+impl TryFrom<RawRuleDimension> for RuleDimension {
+    type Error = &'static str;
+
+    fn try_from(raw: RawRuleDimension) -> Result<Self, Self::Error> {
+        match raw {
+            RawRuleDimension::Number(v) if v.is_finite() && v > 0.0 && v <= 1.0 => {
+                Ok(Self::Resize(RuleSizeValue::Percent((v * 1e8).round() / 1e6)))
             }
-            Self::Match(comparison) => serializer.serialize_str(&comparison.to_string()),
+            RawRuleDimension::Number(v) => Ok(Self::Resize(RuleSizeValue::Points(v))),
+            RawRuleDimension::Text(text) => {
+                let s = text.trim();
+                if let Some(raw_pct) = s.strip_suffix('%')
+                    && !s.starts_with(['<', '=', '>'])
+                {
+                    let val = raw_pct
+                        .trim()
+                        .parse::<f64>()
+                        .map(RuleSizeValue::Percent)
+                        .ok()
+                        .filter(|v| v.is_valid())
+                        .ok_or("Size percentage must be a finite number between 0% and 100%")?;
+                    return Ok(Self::Resize(val));
+                }
+                s.parse::<DimensionComparison>().map(Self::Match).map_err(|_| {
+                    "expected a percentage (like \"50%\") or a size comparison (=, <, >, <=, >=) with a finite positive threshold"
+                })
+            }
         }
     }
 }
 
-impl<'de> Deserialize<'de> for RuleDimension {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RuleDimensionVisitor;
-
-        impl RuleDimensionVisitor {
-            fn from_number(value: f64) -> RuleDimension {
-                if value.is_finite() && value > 0.0 && value <= 1.0 {
-                    RuleDimension::Resize(RuleSizeValue::from_fraction(value))
-                } else {
-                    RuleDimension::Resize(RuleSizeValue::Points(value))
-                }
-            }
+impl Serialize for RuleDimension {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Resize(RuleSizeValue::Points(v)) => serializer.serialize_f64(v),
+            Self::Resize(RuleSizeValue::Percent(p)) => serializer.serialize_str(&format!("{p}%")),
+            Self::Match(c) => serializer.serialize_str(&c.to_string()),
         }
-
-        impl serde::de::Visitor<'_> for RuleDimensionVisitor {
-            type Value = RuleDimension;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(
-                    "a resize value (points, fraction in (0, 1], or percentage like \"50%\") or a size comparison (=, <, >, <=, >=) with a finite positive threshold",
-                )
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(Self::from_number(value as f64))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(Self::from_number(value as f64))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(Self::from_number(value))
-            }
-
-            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
-                let trimmed = text.trim();
-                if let Some(raw_percent) = trimmed.strip_suffix('%')
-                    && !trimmed.starts_with(['<', '=', '>'])
-                {
-                    let percent = raw_percent.trim().parse::<f64>().map_err(|_| {
-                        E::custom("Size percentage must be a finite number between 0% and 100%")
-                    })?;
-                    let value = RuleSizeValue::Percent(percent);
-                    if !value.is_valid() {
-                        return Err(E::custom(
-                            "Size percentage must be a finite number between 0% and 100%",
-                        ));
-                    }
-                    return Ok(RuleDimension::Resize(value));
-                }
-                trimmed.parse::<DimensionComparison>().map(RuleDimension::Match).map_err(|_| {
-                    E::custom(
-                        "expected a percentage (like \"50%\") or a size comparison (=, <, >, <=, >=) with a finite positive threshold",
-                    )
-                })
-            }
-        }
-
-        deserializer.deserialize_any(RuleDimensionVisitor)
     }
 }
 

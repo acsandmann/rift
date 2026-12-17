@@ -1877,66 +1877,42 @@ fn rule_dimension_rows(
         }
     });
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SizeUnit {
-        Points,
-        Percent,
-    }
-    impl SizeUnit {
-        fn placeholder(self) -> &'static str {
-            match self {
-                Self::Points => "Points",
-                Self::Percent => "1–100",
-            }
+    let placeholder = |percent: bool| if percent { "1–100" } else { "Points" };
+    let wrap = |percent: bool, v: f64| {
+        if percent {
+            RuleSizeValue::Percent(v)
+        } else {
+            RuleSizeValue::Points(v)
         }
-
-        fn wrap(self, value: f64) -> RuleSizeValue {
-            match self {
-                Self::Points => RuleSizeValue::Points(value),
-                Self::Percent => RuleSizeValue::Percent(value),
-            }
-        }
-    }
-
+    };
     let resize_message = Rc::new(ValidationMessage::new(&ui));
-    let resize_unit = Rc::new(Cell::new(SizeUnit::Points));
-    let resize_current = Rc::new(Cell::new(None::<f64>));
+    let is_percent = Rc::new(Cell::new(false));
+    let current_num = Rc::new(Cell::new(None::<f64>));
     let resize_change = f.change(
         move |s| get(s).and_then(RuleDimension::resize_value),
         move |s, value| set(s, false, value.map(RuleDimension::Resize)),
         Rc::downgrade(&resize_message),
     );
-    let unit_for_number = resize_unit.clone();
+    let pct_for_num = is_percent.clone();
     let edit_resize = resize_change.clone();
     let resize_number = Rc::new(NumberField::new(&ui).on_change_optional(move |value| {
-        let wrapped = value.map(|v| unit_for_number.get().wrap(v));
-        edit_resize(wrapped);
+        edit_resize(value.map(|v| wrap(pct_for_num.get(), v)));
     }));
     resize_number.accessibility_label(resize_title);
     resize_number.ns_number_formatter().setMaximumFractionDigits(6);
-    let unit_for_popup = resize_unit.clone();
-    let current_for_popup = resize_current.clone();
-    let number_for_popup = resize_number.clone();
-    let unit_popup = Rc::new(ChoicePopup::new(
-        &ui,
-        [("pt", SizeUnit::Points), ("%", SizeUnit::Percent)],
-        move |next_unit| {
-            unit_for_popup.set(next_unit);
-            if let Some(v) = current_for_popup.get() {
-                let candidate = match next_unit {
-                    SizeUnit::Points => Some(RuleSizeValue::Points(v)),
-                    SizeUnit::Percent if v <= 100.0 => Some(RuleSizeValue::Percent(v)),
-                    SizeUnit::Percent => None,
-                };
-                if candidate.is_none() {
-                    number_for_popup.set_inherited(next_unit.placeholder());
-                }
-                resize_change(candidate);
-            } else {
-                number_for_popup.set_inherited(next_unit.placeholder());
-            }
-        },
-    ));
+    let pct_for_popup = is_percent.clone();
+    let num_for_popup = current_num.clone();
+    let field_for_popup = resize_number.clone();
+    let unit_popup = Rc::new(ChoicePopup::new(&ui, [("pt", false), ("%", true)], move |pct| {
+        pct_for_popup.set(pct);
+        let next = num_for_popup.get().map(|v| wrap(pct, v)).filter(|v| v.is_valid());
+        if next.is_none() {
+            field_for_popup.set_inherited(placeholder(pct));
+        }
+        if num_for_popup.get().is_some() {
+            resize_change(next);
+        }
+    }));
     unit_popup.accessibility_label(&format!("{resize_title} unit"));
     let match_status = Rc::new(Caption::new(&ui, "Used for matching in Advanced matching."));
     let resize_controls =
@@ -1947,28 +1923,26 @@ fn rule_dimension_rows(
         match_status_sync.set_hidden(!matching);
         resize_number.set_enabled(!matching);
         WeakView::new(unit_popup.as_ref()).set_enabled(!matching);
-        match value {
-            Some(RuleDimension::Resize(RuleSizeValue::Points(v))) => {
-                resize_current.set(Some(*v));
-                resize_unit.set(SizeUnit::Points);
-                unit_popup.select_or_first(&SizeUnit::Points);
-                resize_number.set_value(*v);
+        match value.and_then(RuleDimension::resize_value) {
+            Some(v) => {
+                let (num, pct) = match v {
+                    RuleSizeValue::Points(n) => (n, false),
+                    RuleSizeValue::Percent(n) => (n, true),
+                };
+                current_num.set(Some(num));
+                is_percent.set(pct);
+                unit_popup.select_or_first(&pct);
+                resize_number.set_value(num);
             }
-            Some(RuleDimension::Resize(RuleSizeValue::Percent(percent))) => {
-                resize_current.set(Some(*percent));
-                resize_unit.set(SizeUnit::Percent);
-                unit_popup.select_or_first(&SizeUnit::Percent);
-                resize_number.set_value(*percent);
-            }
-            Some(RuleDimension::Match(_)) => {
-                resize_current.set(None);
+            None if matching => {
+                current_num.set(None);
                 resize_number.set_inherited("Used for matching");
             }
             None => {
-                resize_current.set(None);
-                let unit = resize_unit.get();
-                unit_popup.select_or_first(&unit);
-                resize_number.set_inherited(unit.placeholder());
+                current_num.set(None);
+                let pct = is_percent.get();
+                unit_popup.select_or_first(&pct);
+                resize_number.set_inherited(placeholder(pct));
             }
         }
     });

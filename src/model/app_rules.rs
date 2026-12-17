@@ -282,28 +282,22 @@ impl AppRuleEngine {
 
         let mut decision = AppRuleDecision::default();
         let mut matched = false;
-        let (mut wi, mut ai) = (0usize, 0usize);
-        while wi < self.wildcard_rules.len() || ai < app_rules.len() {
-            let rule = match (self.wildcard_rules.get(wi), app_rules.get(ai)) {
-                (Some(w), Some(a)) => {
-                    if w.precedence() >= a.precedence() {
-                        wi += 1;
-                        w
-                    } else {
-                        ai += 1;
-                        a
-                    }
-                }
-                (Some(w), None) => {
-                    wi += 1;
-                    w
-                }
-                (None, Some(a)) => {
-                    ai += 1;
-                    a
-                }
-                (None, None) => break,
-            };
+        let (mut wi, mut ai) = (0, 0);
+        while let Some(rule) = match (self.wildcard_rules.get(wi), app_rules.get(ai)) {
+            (Some(w), Some(a)) if w.precedence() >= a.precedence() => {
+                wi += 1;
+                Some(w)
+            }
+            (_, Some(a)) => {
+                ai += 1;
+                Some(a)
+            }
+            (Some(w), None) => {
+                wi += 1;
+                Some(w)
+            }
+            (None, None) => None,
+        } {
             if !rule.matches(context, app_id.as_deref(), app_name.as_deref(), title.as_deref())
                 || !rule
                     .window_tags
@@ -312,9 +306,8 @@ impl AppRuleEngine {
                 continue;
             }
             matched = true;
-            if decision.disable_focus_follows_mouse.is_none() {
-                decision.disable_focus_follows_mouse = rule.action.disable_focus_follows_mouse;
-            }
+            decision.disable_focus_follows_mouse =
+                decision.disable_focus_follows_mouse.or(rule.action.disable_focus_follows_mouse);
             if decision.manage.is_none()
                 && !(is_ax_dialog && rule.action.manage == Some(true) && !rule.targets_identity())
             {
@@ -330,25 +323,17 @@ impl AppRuleEngine {
             if rule.action.manage == Some(false) {
                 continue;
             }
-            if decision.floating.is_none() {
-                decision.floating = rule.action.floating;
-            }
-            let compatible_geometry = match (decision.floating, rule.action.floating) {
-                (Some(resolved), Some(rule_floating)) => resolved == rule_floating,
-                _ => true,
-            };
+            decision.floating = decision.floating.or(rule.action.floating);
+            let compatible_geometry =
+                !matches!((decision.floating, rule.action.floating), (Some(a), Some(b)) if a != b);
             if compatible_geometry {
-                if decision.position.is_none() && decision.floating != Some(false) {
-                    decision.position = rule.action.position;
+                if decision.floating != Some(false) {
+                    decision.position = decision.position.or(rule.action.position);
                 }
                 if let Some(rule_size) = rule.action.size {
                     let size = decision.size.get_or_insert(AppRuleSize { w: None, h: None });
-                    if size.w.is_none() {
-                        size.w = rule_size.w;
-                    }
-                    if size.h.is_none() {
-                        size.h = rule_size.h;
-                    }
+                    size.w = size.w.or(rule_size.w);
+                    size.h = size.h.or(rule_size.h);
                 }
             }
             // A title-independent fallback must not reassert initial placement.
@@ -721,34 +706,25 @@ mod tests {
     }
 
     #[test]
-    fn is_resizable_matches_and_composes_with_optional_floating_rules() {
+    fn is_resizable_composes_with_optional_floating_ffm_and_relative_placement() {
         use crate::common::config::RuleSizeValue;
 
-        // Rule order must not matter for non-conflicting properties across equal specificity.
-        let non_resizable = AppWorkspaceRule {
-            is_resizable: Some(false),
-            floating: Some(true),
-            position: Some(AppRulePosition { x: 0.5, y: 0.5 }),
-            size: Some(toml::from_str("w = '50%'\nh = 0.4").unwrap()),
-            ..Default::default()
-        };
-        let app_workspace = AppWorkspaceRule {
-            app_id: Some("com.example.Panel".into()),
-            workspace: Some(WorkspaceSelector::Index(2)),
-            ..Default::default()
-        };
-        for rules in [vec![non_resizable.clone(), app_workspace.clone()], vec![
-            app_workspace.clone(),
+        let parse = |s| toml::from_str::<AppWorkspaceRule>(s).unwrap();
+        let non_resizable = parse(
+            "is_resizable = false\nfloating = true\nposition = { x = 0.5, y = 0.5 }\nsize = { w = '50%', h = 0.4 }",
+        );
+        let app_ws = parse("app_id = 'com.example.Panel'\nworkspace = 2");
+        for rules in [vec![non_resizable.clone(), app_ws.clone()], vec![
+            app_ws.clone(),
             non_resizable.clone(),
         ]] {
             let engine = AppRuleEngine::new(&rules);
-            let matched = engine
-                .evaluate(WindowRuleContext {
-                    app_bundle_id: Some("com.example.Panel"),
-                    is_resizable: Some(false),
-                    ..Default::default()
-                })
-                .unwrap();
+            let ctx = |app, is_resizable| WindowRuleContext {
+                app_bundle_id: Some(app),
+                is_resizable,
+                ..Default::default()
+            };
+            let matched = engine.evaluate(ctx("com.example.Panel", Some(false))).unwrap();
             assert_eq!(matched.workspace, Some(WorkspaceSelector::Index(2)));
             assert_eq!(matched.floating, Some(true));
             assert_eq!(matched.position, Some(AppRulePosition { x: 0.5, y: 0.5 }));
@@ -760,37 +736,23 @@ mod tests {
                 })
             );
 
-            // A resizable window only gets the workspace rule; floating stays None.
-            let resizable = engine
-                .evaluate(WindowRuleContext {
-                    app_bundle_id: Some("com.example.Panel"),
-                    is_resizable: Some(true),
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(resizable.workspace, Some(WorkspaceSelector::Index(2)));
-            assert_eq!(resizable.floating, None);
-            assert_eq!(resizable.position, None);
-            assert_eq!(resizable.size, None);
-
-            // Unknown resizability does not match is_resizable rules.
-            let unknown = engine.evaluate(WindowRuleContext {
-                app_bundle_id: Some("com.example.Other"),
-                is_resizable: None,
-                ..Default::default()
-            });
-            assert!(unknown.is_none());
+            let resizable = engine.evaluate(ctx("com.example.Panel", Some(true))).unwrap();
+            assert_eq!(
+                (
+                    resizable.workspace,
+                    resizable.floating,
+                    resizable.position,
+                    resizable.size
+                ),
+                (Some(WorkspaceSelector::Index(2)), None, None, None)
+            );
+            assert!(engine.evaluate(ctx("com.example.Other", None)).is_none());
         }
 
-        // Higher-specificity floating = false overrides broader floating = true and suppresses
-        // floating-only geometry from the lower-precedence rule.
-        let force_tiled = AppWorkspaceRule {
-            app_id: Some("com.example.Panel".into()),
-            title_substring: Some("main".into()),
-            floating: Some(false),
-            ..Default::default()
-        };
-        let engine = AppRuleEngine::new(&[non_resizable, app_workspace, force_tiled]);
+        // Higher-specificity floating = false overrides broader floating = true and suppresses its geometry.
+        let force_tiled =
+            parse("app_id = 'com.example.Panel'\ntitle_substring = 'main'\nfloating = false");
+        let engine = AppRuleEngine::new(&[non_resizable, app_ws, force_tiled]);
         let decision = engine
             .evaluate(WindowRuleContext {
                 app_bundle_id: Some("com.example.Panel"),
@@ -799,31 +761,26 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(decision.workspace, Some(WorkspaceSelector::Index(2)));
-        assert_eq!(decision.floating, Some(false));
-        assert_eq!(decision.position, None);
-        assert_eq!(decision.size, None);
+        assert_eq!(
+            (
+                decision.workspace,
+                decision.floating,
+                decision.position,
+                decision.size
+            ),
+            (Some(WorkspaceSelector::Index(2)), Some(false), None, None)
+        );
 
-        // Generic is_resizable manage=true does not override AXDialog, and FFM option composes.
-        let generic_dialog_rule = AppWorkspaceRule {
-            is_resizable: Some(false),
-            manage: Some(true),
-            floating: Some(true),
-            disable_focus_follows_mouse: Some(true),
-            ..Default::default()
-        };
-        let allow_ffm = AppWorkspaceRule {
-            app_id: Some("com.example.Panel".into()),
-            disable_focus_follows_mouse: Some(false),
-            ..Default::default()
-        };
-        let ignored_game = AppWorkspaceRule {
-            app_id: Some("com.example.Game".into()),
-            manage: Some(false),
-            disable_focus_follows_mouse: Some(true),
-            ..Default::default()
-        };
-        let engine = AppRuleEngine::new(&[generic_dialog_rule, allow_ffm, ignored_game]);
+        // Generic manage = true does not override AXDialog; identity rules win ties and FFM composes.
+        let engine = AppRuleEngine::new(&[
+            parse(
+                "is_resizable = false\nmanage = true\nfloating = true\ndisable_focus_follows_mouse = true",
+            ),
+            parse("app_id = 'com.example.Panel'\ndisable_focus_follows_mouse = false"),
+            parse(
+                "app_id = 'com.example.Game'\nmanage = false\ndisable_focus_follows_mouse = true",
+            ),
+        ]);
         let ax_dialog = engine
             .evaluate(WindowRuleContext {
                 app_bundle_id: Some("com.example.Other"),
@@ -833,18 +790,18 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(ax_dialog.manage, None);
-        assert_eq!(ax_dialog.disable_focus_follows_mouse, Some(true));
-
-        let overridden_ffm = engine
+        assert_eq!(
+            (ax_dialog.manage, ax_dialog.disable_focus_follows_mouse),
+            (None, Some(true))
+        );
+        let panel = engine
             .evaluate(WindowRuleContext {
                 app_bundle_id: Some("com.example.Panel"),
                 is_resizable: Some(false),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(overridden_ffm.disable_focus_follows_mouse, Some(false));
-
+        assert_eq!(panel.disable_focus_follows_mouse, Some(false));
         let game = engine
             .evaluate(WindowRuleContext {
                 app_bundle_id: Some("com.example.Game"),
@@ -852,15 +809,13 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(game.manage, Some(false));
-        assert_eq!(game.disable_focus_follows_mouse, Some(true));
-    }
+        assert_eq!(
+            (game.manage, game.disable_focus_follows_mouse),
+            (Some(false), Some(true))
+        );
 
-    #[test]
-    fn optional_floating_effects_and_relative_placement_resolve_against_screen() {
-        use crate::common::config::RuleSizeValue;
-
-        let effects = |floating, was_rule_floating| AppRuleEffects {
+        // Optional floating semantics and percentage placement resolution.
+        let eff = |floating, was_rule_floating| AppRuleEffects {
             source_workspace: None,
             workspace_id: VirtualWorkspaceId::default(),
             names_workspace: false,
@@ -870,13 +825,10 @@ mod tests {
             focus: false,
             was_rule_floating,
         };
-        // Explicit true/false always wins, even over manual floating.
-        assert!(effects(Some(true), false).should_float(false));
-        assert!(!effects(Some(false), false).should_float(true));
-        // Unspecified (None) preserves manual floating but unfloats previous rule-floating.
-        assert!(effects(None, false).should_float(true));
-        assert!(!effects(None, true).should_float(true));
-        assert!(!effects(None, false).should_float(false));
+        assert!(eff(Some(true), false).should_float(false));
+        assert!(!eff(Some(false), false).should_float(true));
+        assert!(eff(None, false).should_float(true));
+        assert!(!eff(None, true).should_float(true));
 
         let placement = AppRulePlacement {
             window: WindowId::new(1, 1),
@@ -888,10 +840,13 @@ mod tests {
             }),
         };
         assert!(placement.needs_screen());
-        let screen = CGRect::new(CGPoint::new(100.0, 50.0), CGSize::new(1200.0, 800.0));
-        let resolved =
-            placement.resolve_frame(CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 200.0)), screen);
-        assert_eq!(resolved.size, CGSize::new(600.0, 320.0));
-        assert_eq!(resolved.origin, CGPoint::new(400.0, 290.0));
+        let resolved = placement.resolve_frame(
+            CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 200.0)),
+            CGRect::new(CGPoint::new(100.0, 50.0), CGSize::new(1200.0, 800.0)),
+        );
+        assert_eq!(
+            (resolved.origin, resolved.size),
+            (CGPoint::new(400.0, 290.0), CGSize::new(600.0, 320.0))
+        );
     }
 }
