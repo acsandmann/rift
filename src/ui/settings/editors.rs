@@ -1500,12 +1500,9 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
     let mut matches = Section::new(&ui, "Match windows").description(
         "All conditions must match. Leave the application unset to match across apps.",
     );
-    let existing = model
-        .source
-        .borrow()
-        .virtual_workspaces
-        .app_rules
-        .get(i)
+    let initial_rule = model.source.borrow().virtual_workspaces.app_rules.get(i).cloned();
+    let existing = initial_rule
+        .as_ref()
         .map(|r| (r.app_id.clone(), r.app_name.clone()))
         .unwrap_or_default();
     let weak = Rc::downgrade(model);
@@ -1581,10 +1578,10 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
         .footer(message);
     let mut advanced = Section::new(&ui, "");
     for (title, field) in [
-        ("Bundle identifier", 0),
-        ("Application name", 1),
         ("Window title contains", 2),
         ("Title regex", 3),
+        ("Bundle identifier", 0),
+        ("Application name", 1),
         ("Accessibility role", 4),
         ("Accessibility subrole", 5),
     ] {
@@ -1742,7 +1739,7 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
         });
         geometry = geometry.row(row);
     }
-    advanced = advanced.row(
+    matches = matches.row(
         f.popup(
             "Resizable",
             vec![
@@ -1772,14 +1769,35 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
         "Matches the window’s initial size, before Rift arranges it.",
     ));
     let raw_tags = Section::new(&ui, "").row(window_tag_picker(&mut f, model, i));
-    advanced = advanced.content(Disclosure::new(&ui, "Raw WindowServer tags", raw_tags).compact());
-    matches = matches.content(Disclosure::new(&ui, "Advanced matching", advanced));
+    let raw_tags_disclosure = Disclosure::new(&ui, "Raw WindowServer tags", raw_tags).compact();
+    if initial_rule.as_ref().is_some_and(|r| r.window_tags.is_some()) {
+        raw_tags_disclosure.set_expanded(true);
+    }
+    advanced = advanced.content(raw_tags_disclosure);
+    let advanced_disclosure = Disclosure::new(&ui, "Advanced matching", advanced);
+    if initial_rule.as_ref().is_some_and(|r| {
+        (r.app_id.is_some() && r.app_name.is_some())
+            || r.title_regex.is_some()
+            || r.ax_role.is_some()
+            || r.ax_subrole.is_some()
+            || r.window_tags.is_some()
+            || r.size.unwrap_or_default().comparisons() != [None, None]
+    }) {
+        advanced_disclosure.set_expanded(true);
+    }
+    matches = matches.content(advanced_disclosure);
+    let geometry_disclosure = Disclosure::new(&ui, "Set initial size and position", geometry);
+    if initial_rule.as_ref().is_some_and(|r| {
+        r.position.is_some() || r.size.and_then(AppRuleDimensions::resize).is_some()
+    }) {
+        geometry_disclosure.set_expanded(true);
+    }
     f.finish(
         VStack::new(&ui)
             .spacing(Metrics::SECTION_SPACING)
             .push(matches)
             .push(actions)
-            .push(Disclosure::new(&ui, "Set initial size and position", geometry)),
+            .push(geometry_disclosure),
     )
 }
 

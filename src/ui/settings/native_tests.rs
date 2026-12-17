@@ -2373,7 +2373,7 @@ fn late_runtime_populates_picker(
         Some("dev.test.Late"),
         "inventory refresh preserves the chosen matcher"
     );
-    // Verify resizable, optional floating, percentage size, and FFM controls in the open rule sheet.
+    // Verify resizable (primary), optional floating, percentage size, and FFM controls in the open rule sheet.
     let content = settings
         .model()
         .sheet
@@ -2384,12 +2384,18 @@ fn late_runtime_populates_picker(
         .contentView()
         .unwrap();
     let rule = || draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().clone();
-    for title in ["Advanced matching", "Set initial size and position"] {
-        unsafe { named::<NSButton>(&content, title).unwrap().performClick(None) };
-    }
     let resizable = named::<NSPopUpButton>(&content, "Resizable").unwrap();
+    assert!(
+        named::<objc2_app_kit::NSTextField>(&content, "Title regex").is_none(),
+        "Advanced matching starts collapsed when unused"
+    );
     choose(&resizable, 2);
     assert_eq!(rule().is_resizable, Some(false));
+    unsafe {
+        named::<NSButton>(&content, "Set initial size and position")
+            .unwrap()
+            .performClick(None)
+    };
 
     let floating = named::<NSPopUpButton>(&content, "Floating").unwrap();
     let pos_x = named::<objc2_app_kit::NSTextField>(&content, "Horizontal position").unwrap();
