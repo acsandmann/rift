@@ -118,6 +118,15 @@ pub struct VirtualWorkspaceSettings {
     )]
     pub reapply_app_rules_on_title_change: bool,
     #[serde(default)]
+    /// Float new windows that have no enabled fullscreen button, as AeroSpace does.
+    /// Rules with Manage keep them tiled.
+    #[setting(
+        label = "Float windows without a fullscreen button",
+        group = "rules",
+        aliases = "dialog automatic floating fixed size aerospace zoom maximize"
+    )]
+    pub float_windows_without_fullscreen_button: bool,
+    #[serde(default)]
     /// Assign matching applications and windows to workspaces.
     #[setting(label = "App rules", custom)]
     pub app_rules: Vec<AppWorkspaceRule>,
@@ -348,6 +357,7 @@ impl Default for VirtualWorkspaceSettings {
             workspace_names: default_workspace_names(),
             default_workspace: 0,
             reapply_app_rules_on_title_change: false,
+            float_windows_without_fullscreen_button: false,
             app_rules: Vec::new(),
             workspace_rules: Vec::new(),
         }
