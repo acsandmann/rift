@@ -7847,17 +7847,8 @@ fn fullscreen_startup_fixture(
         workspace_cfg.app_rules = vec![crate::common::config::AppWorkspaceRule {
             app_id: Some("com.testapp1".to_string()),
             workspace: Some(crate::common::config::WorkspaceSelector::Index(1)),
-            floating: false,
-            position: None,
-            size: None,
-            focus: false,
             manage: Some(true),
-            app_name: None,
-            title_regex: None,
-            title_substring: None,
-            ax_role: None,
-            ax_subrole: None,
-            window_tags: None,
+            ..Default::default()
         }];
     }
 
@@ -15336,4 +15327,121 @@ fn master_stack_master_area_survives_its_window_going_away() {
             "{away:?}: the returning window gets its master slot back"
         );
     }
+}
+
+#[test]
+fn is_resizable_and_percentage_size_rules_compose_and_place_windows() {
+    let settings = crate::common::config::VirtualWorkspaceSettings {
+        default_workspace_count: 2,
+        app_rules: vec![
+            crate::common::config::AppWorkspaceRule {
+                is_resizable: Some(false),
+                floating: Some(true),
+                position: Some(crate::common::config::AppRulePosition { x: 0.5, y: 0.5 }),
+                size: Some(toml::from_str("w = '50%'\nh = 0.4").unwrap()),
+                ..Default::default()
+            },
+            crate::common::config::AppWorkspaceRule {
+                app_id: Some("com.testapp1".into()),
+                workspace: Some(WorkspaceSelector::Index(1)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
+    reactor.config.virtual_workspaces = settings;
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+
+    let mut fixed = make_window(1);
+    fixed.is_resizable = false;
+    let resizable = make_window(2);
+    make_active_app(
+        &mut apps,
+        &mut reactor,
+        1,
+        vec![fixed, resizable],
+        Some(WindowId::new(1, 1)),
+    );
+
+    let fixed_wid = WindowId::new(1, 1);
+    let resizable_wid = WindowId::new(1, 2);
+    let target_ws = reactor.test_workspace(space, 1);
+    assert_eq!(reactor.test_workspace_for_window(space, fixed_wid), Some(target_ws));
+    assert_eq!(reactor.test_workspace_for_window(space, resizable_wid), Some(target_ws));
+    assert!(
+        reactor.layout_manager.layout_engine.is_window_floating(fixed_wid),
+        "non-resizable window should float via composed rule"
+    );
+    assert!(
+        !reactor.layout_manager.layout_engine.is_window_floating(resizable_wid),
+        "resizable window should remain tiled"
+    );
+    let fixed_frame = reactor.windows.window(fixed_wid).unwrap().frame_monotonic;
+    assert_eq!(fixed_frame.size, CGSize::new(500., 400.));
+    assert_eq!(fixed_frame.origin, CGPoint::new(250., 300.));
+}
+
+#[test]
+fn generic_is_resizable_preserves_ax_dialog_guard_and_ffm_rule_suppresses_hover() {
+    let settings = crate::common::config::VirtualWorkspaceSettings {
+        default_workspace_count: 2,
+        app_rules: vec![crate::common::config::AppWorkspaceRule {
+            is_resizable: Some(false),
+            manage: Some(true),
+            floating: Some(true),
+            disable_focus_follows_mouse: Some(true),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
+    reactor.config.settings.focus_follows_mouse = true;
+    reactor.config.virtual_workspaces = settings;
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.channels.input_tx = Some(input_tx);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+
+    // An AXDialog must stay unmanaged and keep blocking mouse focus despite generic manage = true.
+    let mut dialog = make_window(1);
+    dialog.ax_role = Some("AXWindow".into());
+    dialog.ax_subrole = Some("AXDialog".into());
+    dialog.is_standard = false;
+    dialog.is_resizable = false;
+    let dialog_wid = WindowId::new(1, 1);
+    make_active_app(&mut apps, &mut reactor, 1, vec![dialog], Some(dialog_wid));
+    assert!(!reactor.windows.is_admitted(dialog_wid));
+    assert!(reactor.transient_blocks_mouse_focus());
+
+    // A standard non-resizable window floats and suppresses FFM while active, restoring it on switch.
+    let mut panel = make_window(1);
+    panel.is_resizable = false;
+    let main = make_window(2);
+    let panel_wid = WindowId::new(2, 1);
+    let main_wid = WindowId::new(2, 2);
+    make_active_app(&mut apps, &mut reactor, 2, vec![panel, main], Some(panel_wid));
+    assert!(reactor.layout_manager.layout_engine.is_window_floating(panel_wid));
+    assert!(reactor.windows.suppresses_focus_follows_mouse(Some(panel_wid)));
+    let ffm_events: Vec<bool> = std::iter::from_fn(|| input_rx.try_recv().ok())
+        .filter_map(|(_, req)| match req {
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(enabled) => Some(enabled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ffm_events.last().copied(), Some(false));
+    assert!(reactor.blocks_mouse_focus());
+
+    reactor.handle_event(Event::WindowServerFocusChanged(main_wid, space, None));
+    assert!(!reactor.blocks_mouse_focus());
+    let restored: Vec<bool> = std::iter::from_fn(|| input_rx.try_recv().ok())
+        .filter_map(|(_, req)| match req {
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(enabled) => Some(enabled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored.last().copied(), Some(true));
 }

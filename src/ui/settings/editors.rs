@@ -1069,8 +1069,10 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
 fn rule_behavior(rule: &AppWorkspaceRule) -> String {
     let mut parts = vec![if rule.manage == Some(false) {
         "Ignore".into()
-    } else if rule.floating {
+    } else if rule.floating == Some(true) {
         "Floating".into()
+    } else if rule.floating == Some(false) {
+        "Tiled".into()
     } else if rule.manage == Some(true) {
         "Manage".into()
     } else {
@@ -1084,6 +1086,9 @@ fn rule_behavior(rule: &AppWorkspaceRule) -> String {
     }
     if rule.focus {
         parts.push("Focus".into());
+    }
+    if rule.disable_focus_follows_mouse == Some(true) {
+        parts.push("No hover focus".into());
     }
     parts.join(" · ")
 }
@@ -1235,7 +1240,7 @@ fn rule_name(model: &Model, rule: &AppWorkspaceRule) -> String {
         .and_then(|id| model.env.inventory.borrow().name_for_bundle(id).map(str::to_owned))
         .map_or_else(
             || rule_summary(rule),
-            |name| rule_summary_with_size(rule, Some(name)),
+            |name| rule_summary_with_conditions(rule, Some(name)),
         )
 }
 fn rule_summary(r: &AppWorkspaceRule) -> String {
@@ -1252,21 +1257,25 @@ fn rule_summary(r: &AppWorkspaceRule) -> String {
             r.window_tags
                 .map(|bits| format!("Raw window tags · {} selected", bits.count_ones()))
         });
-    rule_summary_with_size(r, name)
+    rule_summary_with_conditions(r, name)
 }
 
-fn rule_summary_with_size(rule: &AppWorkspaceRule, name: Option<String>) -> String {
+fn rule_summary_with_conditions(rule: &AppWorkspaceRule, name: Option<String>) -> String {
     let sizes = rule.size.unwrap_or_default().comparisons();
-    if sizes == [None, None] {
+    let resizable = rule.is_resizable.map(|v| if v { "Resizable" } else { "Not resizable" });
+    if sizes == [None, None] && resizable.is_none() {
         return name.unwrap_or_else(|| "Any application".into());
     }
     let mut parts: Vec<_> = name.into_iter().collect();
+    if let Some(label) = resizable {
+        parts.push(label.into());
+    }
     for (label, comparison) in ["Width", "Height"].into_iter().zip(sizes) {
         if let Some(c) = comparison {
-            parts.push(format!("{label} {} {}", <&str>::from(c.operator), c.threshold()));
+            parts.push(format!("{label} {} {} pt", <&str>::from(c.operator), c.threshold()));
         }
     }
-    format!("{} pt", parts.join(" · "))
+    parts.join(" · ")
 }
 /// Keep the long private-tag catalog out of the rule form.
 fn window_tag_picker(f: &mut FormBuilder, model: &Rc<Model>, i: usize) -> SettingsRow {
@@ -1626,18 +1635,26 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
     );
     let actions = Section::new(&ui, "Window behavior")
         .row(workspace)
-        .row(f.switch(
-            "Floating",
-            move |s| s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating),
-            move |s, v| {
-                if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
-                    r.floating = v;
-                    if !v {
-                        r.position = None;
+        .row(
+            f.popup(
+                "Floating",
+                vec![
+                    ("Unchanged", None),
+                    ("Float", Some(true)),
+                    ("Tile", Some(false)),
+                ],
+                move |s| s.virtual_workspaces.app_rules.get(i).and_then(|r| r.floating),
+                move |s, v| {
+                    if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
+                        r.floating = v;
+                        if v != Some(true) {
+                            r.position = None;
+                        }
                     }
-                }
-            },
-        ))
+                },
+            )
+            .help("Unchanged leaves the window’s floating state untouched (or inherits from other matching rules). Float keeps matching windows floating; Tile keeps them tiled."),
+        )
         .row(f.switch(
             "Focus window",
             move |s| s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.focus),
@@ -1647,6 +1664,28 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
                 }
             },
         ))
+        .row(
+            f.popup(
+                "Focus follows mouse",
+                vec![
+                    ("Unchanged", None),
+                    ("Disable while active", Some(true)),
+                    ("Allow", Some(false)),
+                ],
+                move |s| {
+                    s.virtual_workspaces
+                        .app_rules
+                        .get(i)
+                        .and_then(|r| r.disable_focus_follows_mouse)
+                },
+                move |s, v| {
+                    if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
+                        r.disable_focus_follows_mouse = v;
+                    }
+                },
+            )
+            .help("Disable while active pauses focus-follows-mouse while a matching window is focused so moving the pointer away does not steal focus."),
+        )
         .row(f.popup(
             "Management",
             vec![
@@ -1662,7 +1701,7 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
             },
         ).help("Automatic manages normal windows and ignores special windows when appropriate. Manage always includes matching windows; Ignore excludes them."));
     let mut geometry = Section::new(&ui, "Initial size and position").description(
-        "Leave blank to use the existing geometry. Position applies to floating windows.",
+        "Leave blank to use the existing geometry. Position applies when floating. Size accepts points (pt) or percent of screen (%).",
     );
     for (title, horizontal) in [
         ("Horizontal position (%)", true),
@@ -1695,13 +1734,30 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
             },
         );
         f.enabled(&row, move |s| {
-            s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating)
+            s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating == Some(true))
         });
         geometry = geometry.row(row);
     }
+    advanced = advanced.row(
+        f.popup(
+            "Resizable",
+            vec![
+                ("Any", None),
+                ("Resizable", Some(true)),
+                ("Not resizable", Some(false)),
+            ],
+            move |s| s.virtual_workspaces.app_rules.get(i).and_then(|r| r.is_resizable),
+            move |s, v| {
+                if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
+                    r.is_resizable = v;
+                }
+            },
+        )
+        .help("Matches whether macOS reports the window as resizable. Choose Not resizable to target fixed-size utility windows and panels."),
+    );
     for (title, resize_title, width) in [
-        ("Window width", "Width (points)", true),
-        ("Window height", "Height (points)", false),
+        ("Window width", "Width", true),
+        ("Window height", "Height", false),
     ] {
         let (condition, resize) = rule_dimension_rows(&mut f, i, width, title, resize_title);
         advanced = advanced.row(condition);
@@ -1795,7 +1851,8 @@ fn rule_dimension_rows(
         },
     ));
     popup.accessibility_label(&format!("{title} comparison"));
-    let resize_status = Rc::new(Caption::new(&ui, "Used for resizing in Window behavior."));
+    let resize_status =
+        Rc::new(Caption::new(&ui, "Used for resizing in Initial size and position."));
     let controls = Rc::new(HStack::new(&ui).push(popup.clone()).push(number.clone()));
     let status = resize_status.clone();
     f.sync_when(&controls, get, move |_, value| {
@@ -1813,18 +1870,104 @@ fn rule_dimension_rows(
             number.set_inherited("Enter size");
         }
     });
-    let can_resize = move |s: &ConfigSource| comparison(s).is_none();
-    let resize = f.text(
-        resize_title,
-        move |s| match get(s) {
-            Some(RuleDimension::Resize(value)) => value.to_string(),
-            Some(RuleDimension::Match(_)) => "Used for matching".into(),
-            None => String::new(),
-        },
-        move |s, value| set(s, false, optional_number(&value)?.map(RuleDimension::Resize)),
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SizeUnit {
+        Points,
+        Percent,
+    }
+    impl SizeUnit {
+        fn placeholder(self) -> &'static str {
+            match self {
+                Self::Points => "Points",
+                Self::Percent => "1–100",
+            }
+        }
+        fn wrap(self, value: f64) -> RuleSizeValue {
+            match self {
+                Self::Points => RuleSizeValue::Points(value),
+                Self::Percent => RuleSizeValue::Percent(value),
+            }
+        }
+    }
+
+    let resize_message = Rc::new(ValidationMessage::new(&ui));
+    let resize_unit = Rc::new(Cell::new(SizeUnit::Points));
+    let resize_current = Rc::new(Cell::new(None::<f64>));
+    let resize_change = f.change(
+        move |s| get(s).and_then(RuleDimension::resize_value),
+        move |s, value| set(s, false, value.map(RuleDimension::Resize)),
+        Rc::downgrade(&resize_message),
     );
-    f.enabled(&resize, can_resize);
+    let unit_for_number = resize_unit.clone();
+    let edit_resize = resize_change.clone();
+    let resize_number = Rc::new(NumberField::new(&ui).on_change_optional(move |value| {
+        let wrapped = value.map(|v| unit_for_number.get().wrap(v));
+        edit_resize(wrapped);
+    }));
+    resize_number.accessibility_label(resize_title);
+    resize_number.ns_number_formatter().setMaximumFractionDigits(6);
+    let unit_for_popup = resize_unit.clone();
+    let current_for_popup = resize_current.clone();
+    let number_for_popup = resize_number.clone();
+    let unit_popup = Rc::new(ChoicePopup::new(
+        &ui,
+        [("pt", SizeUnit::Points), ("%", SizeUnit::Percent)],
+        move |next_unit| {
+            unit_for_popup.set(next_unit);
+            if let Some(v) = current_for_popup.get() {
+                let candidate = match next_unit {
+                    SizeUnit::Points => Some(RuleSizeValue::Points(v)),
+                    SizeUnit::Percent if v <= 100.0 => Some(RuleSizeValue::Percent(v)),
+                    SizeUnit::Percent => None,
+                };
+                if candidate.is_none() {
+                    number_for_popup.set_inherited(next_unit.placeholder());
+                }
+                resize_change(candidate);
+            } else {
+                number_for_popup.set_inherited(next_unit.placeholder());
+            }
+        },
+    ));
+    unit_popup.accessibility_label(&format!("{resize_title} unit"));
+    let match_status = Rc::new(Caption::new(&ui, "Used for matching in Advanced matching."));
+    let resize_controls =
+        Rc::new(HStack::new(&ui).push(resize_number.clone()).push(unit_popup.clone()));
+    let match_status_sync = match_status.clone();
+    f.sync_when(&resize_controls, get, move |_, value| {
+        let matching = matches!(value, Some(RuleDimension::Match(_)));
+        match_status_sync.set_hidden(!matching);
+        resize_number.set_enabled(!matching);
+        WeakView::new(unit_popup.as_ref()).set_enabled(!matching);
+        match value {
+            Some(RuleDimension::Resize(RuleSizeValue::Points(v))) => {
+                resize_current.set(Some(*v));
+                resize_unit.set(SizeUnit::Points);
+                unit_popup.select_or_first(&SizeUnit::Points);
+                resize_number.set_value(*v);
+            }
+            Some(RuleDimension::Resize(RuleSizeValue::Percent(percent))) => {
+                resize_current.set(Some(*percent));
+                resize_unit.set(SizeUnit::Percent);
+                unit_popup.select_or_first(&SizeUnit::Percent);
+                resize_number.set_value(*percent);
+            }
+            Some(RuleDimension::Match(_)) => {
+                resize_current.set(None);
+                resize_number.set_inherited("Used for matching");
+            }
+            None => {
+                resize_current.set(None);
+                let unit = resize_unit.get();
+                unit_popup.select_or_first(&unit);
+                resize_number.set_inherited(unit.placeholder());
+            }
+        }
+    });
     let condition = f.row(title, controls, message).suffix("pt").description_view(resize_status);
+    let resize =
+        f.row(resize_title, resize_controls, resize_message).description_view(match_status);
     (condition, resize)
 }
 

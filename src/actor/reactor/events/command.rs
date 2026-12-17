@@ -251,6 +251,9 @@ impl Reactor {
             "configuration reload rejected: {}",
             issues.join("; ")
         );
+        for warning in new_config.warnings() {
+            warn!("{warning}");
+        }
         let migration = self
             .layout_manager
             .layout_engine

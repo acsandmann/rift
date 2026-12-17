@@ -166,7 +166,10 @@ fn app_rules_parse_placement_size_and_focus() {
     assert_eq!(rule.position, Some(AppRulePosition { x: 0.4, y: 0.7 }));
     assert_eq!(
         rule.size.unwrap().resize(),
-        Some(AppRuleSize { w: Some(640.0), h: Some(480.0) })
+        Some(AppRuleSize {
+            w: Some(RuleSizeValue::Points(640.0)),
+            h: Some(RuleSizeValue::Points(480.0)),
+        })
     );
     assert!(rule.focus);
     assert!(settings.validate().is_empty());
@@ -182,7 +185,10 @@ fn app_rules_parse_placement_size_and_focus() {
     .unwrap();
     assert_eq!(
         height_only.app_rules[0].size.unwrap().resize(),
-        Some(AppRuleSize { w: None, h: Some(320.0) })
+        Some(AppRuleSize {
+            w: None,
+            h: Some(RuleSizeValue::Points(320.0)),
+        })
     );
     assert!(height_only.validate().is_empty());
 }
@@ -193,19 +199,21 @@ fn app_rule_geometry_validation_rejects_invalid_values() {
     settings.app_rules.push(AppWorkspaceRule {
         app_id: Some("com.example.Tool".into()),
         workspace: None,
-        floating: false,
+        floating: Some(false),
         position: Some(AppRulePosition { x: -0.1, y: 1.1 }),
         size: Some(AppRuleDimensions {
-            w: Some(RuleDimension::Resize(0.0)),
-            h: Some(RuleDimension::Resize(f64::NAN)),
+            w: Some(RuleDimension::Resize(RuleSizeValue::Points(0.0))),
+            h: Some(RuleDimension::Resize(RuleSizeValue::Points(f64::NAN))),
         }),
         focus: false,
+        disable_focus_follows_mouse: None,
         manage: Some(true),
         app_name: None,
         title_regex: None,
         title_substring: None,
         ax_role: None,
         ax_subrole: None,
+        is_resizable: None,
         window_tags: None,
     });
 
@@ -263,12 +271,110 @@ fn app_rule_dimension_configuration_validates_and_round_trips() {
 }
 
 #[test]
+fn app_rules_parse_is_resizable_optional_floating_and_percentage_sizes() {
+    let settings: VirtualWorkspaceSettings = toml::from_str(
+        r#"
+        app_rules = [
+            { is_resizable = false, floating = true, size = { w = "50%", h = 0.75 }, position = { x = 0.5, y = 0.5 } },
+            { is_resizeable = true, app_id = "com.example.App", floating = false, size = { w = 0.57, h = 480 } },
+            { app_id = "com.example.WorkspaceOnly", workspace = 1, size = { w = 1.0 } },
+        ]
+    "#,
+    )
+    .unwrap();
+    assert!(settings.validate().is_empty(), "{:?}", settings.validate());
+
+    let first = &settings.app_rules[0];
+    assert_eq!(first.is_resizable, Some(false));
+    assert_eq!(first.floating, Some(true));
+    assert_eq!(
+        first.size.unwrap().resize(),
+        Some(AppRuleSize {
+            w: Some(RuleSizeValue::Percent(50.0)),
+            h: Some(RuleSizeValue::Percent(75.0)),
+        })
+    );
+
+    let second = &settings.app_rules[1];
+    assert_eq!(second.is_resizable, Some(true));
+    assert_eq!(second.floating, Some(false));
+    assert_eq!(
+        second.size.unwrap().resize(),
+        Some(AppRuleSize {
+            w: Some(RuleSizeValue::Percent(57.0)),
+            h: Some(RuleSizeValue::Points(480.0)),
+        })
+    );
+
+    let third = &settings.app_rules[2];
+    assert_eq!(third.floating, None);
+    assert_eq!(
+        third.size.unwrap().resize(),
+        Some(AppRuleSize {
+            w: Some(RuleSizeValue::Percent(100.0)),
+            h: None,
+        })
+    );
+
+    // Round-trip through ConfigDocument preserves semantics and formats percentages cleanly.
+    let mut document = ConfigDocument::parse("[settings]\n[keys]\n[virtual_workspaces]\n").unwrap();
+    let rules = &settings.app_rules;
+    document
+        .update(|source| source.virtual_workspaces.app_rules.clone_from(rules))
+        .unwrap();
+    let saved = document.to_string();
+    assert!(saved.contains("w = \"50%\""), "{saved}");
+    assert!(saved.contains("h = \"75%\""), "{saved}");
+    assert!(saved.contains("w = \"57%\""), "{saved}");
+    assert!(saved.contains("is_resizable = false"), "{saved}");
+    assert_eq!(
+        Config::parse(&saved).unwrap().virtual_workspaces.app_rules,
+        settings.app_rules
+    );
+
+    // Invalid percentages fail deserialization cleanly.
+    for invalid in ["0%", "-10%", "100.1%", "150%", "NaN%", "abc%"] {
+        assert!(
+            toml::from_str::<AppWorkspaceRule>(&format!("size = {{ w = '{invalid}' }}")).is_err(),
+            "expected '{invalid}' to be rejected"
+        );
+    }
+
+    // Duplicate detection distinguishes is_resizable values.
+    let mut distinct = VirtualWorkspaceSettings::default();
+    distinct.app_rules.push(AppWorkspaceRule {
+        is_resizable: Some(false),
+        floating: Some(true),
+        ..Default::default()
+    });
+    distinct.app_rules.push(AppWorkspaceRule {
+        is_resizable: Some(true),
+        floating: Some(false),
+        ..Default::default()
+    });
+    assert!(distinct.validate().is_empty());
+
+    // Position requires floating = true (None is rejected too).
+    let mut missing_float = VirtualWorkspaceSettings::default();
+    missing_float.app_rules.push(AppWorkspaceRule {
+        app_id: Some("com.example.App".into()),
+        position: Some(AppRulePosition { x: 0.5, y: 0.5 }),
+        ..Default::default()
+    });
+    assert!(
+        missing_float.validate().iter().any(|issue| issue.contains("only applies")),
+        "{:?}",
+        missing_float.validate()
+    );
+}
+
+#[test]
 fn app_rule_validation_reports_invalid_regex_and_ignored_effects() {
     let mut settings = VirtualWorkspaceSettings::default();
     settings.app_rules.push(AppWorkspaceRule {
         app_id: Some("com.example.Tool".into()),
         workspace: Some(WorkspaceSelector::Index(1)),
-        floating: true,
+        floating: Some(true),
         focus: true,
         manage: Some(false),
         title_regex: Some("[".into()),
@@ -277,7 +383,22 @@ fn app_rule_validation_reports_invalid_regex_and_ignored_effects() {
 
     let issues = settings.validate();
     assert!(issues.iter().any(|issue| issue.contains("invalid title_regex")));
-    assert!(issues.iter().any(|issue| issue.contains("effects are ignored")));
+    assert!(!issues.iter().any(|issue| issue.contains("effects are ignored")));
+    assert!(settings.warnings().iter().any(|warning| warning.contains("effects are ignored")));
+
+    let ffm_rules: VirtualWorkspaceSettings = toml::from_str(
+        r#"
+        app_rules = [
+            { app_id = "com.example.Ignored", manage = false, floating = false, disable_focus_follows_mouse = true },
+            { app_id = "com.example.Alias", disable_focus_follows_mouse_when_active = true },
+        ]
+    "#,
+    )
+    .unwrap();
+    assert!(ffm_rules.validate().is_empty(), "{:?}", ffm_rules.validate());
+    assert_eq!(ffm_rules.warnings().len(), 1);
+    assert_eq!(ffm_rules.app_rules[0].disable_focus_follows_mouse, Some(true));
+    assert_eq!(ffm_rules.app_rules[1].disable_focus_follows_mouse, Some(true));
 }
 
 #[test]
@@ -710,7 +831,7 @@ fn typed_collections_keep_source_aliases_and_inline_commands() {
             });
             source.virtual_workspaces.app_rules.push(AppWorkspaceRule {
                 app_id: Some("com.example.Tool".into()),
-                floating: true,
+                floating: Some(true),
                 position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
                 ..Default::default()
             });
@@ -1065,7 +1186,7 @@ fn app_rule_commas_stay_on_the_preceding_line() {
         .unwrap();
     check(&document, 4);
     document
-        .update(|source| source.virtual_workspaces.app_rules[1].floating = true)
+        .update(|source| source.virtual_workspaces.app_rules[1].floating = Some(true))
         .unwrap();
     check(&document, 4);
     document

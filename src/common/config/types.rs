@@ -153,20 +153,30 @@ pub struct AppWorkspaceRule {
     /// Target workspace index (0 based) OR workspace name. If None, window goes to active workspace.
     #[setting(custom)]
     pub workspace: Option<WorkspaceSelector>,
+    /// Optional floating override: `true` floats matching windows, `false` keeps them
+    /// tiled, and omitting leaves the current floating state unchanged (or inherits from
+    /// lower-precedence matching rules).
     #[serde(default)]
     #[setting(custom)]
-    pub floating: bool,
+    pub floating: Option<bool>,
     /// Initial normalized position for a floating window. `(0, 0)` is the top-left
     /// and `(1, 1)` is the bottom-right of the available screen area.
     #[setting(custom)]
     pub position: Option<AppRulePosition>,
-    /// Numeric dimensions resize in logical points. Comparison strings match the initial size.
+    /// Resize dimensions (logical points, screen fraction in `(0, 1]`, or percentage
+    /// string like `"50%"`) or comparison strings matching the initial size.
     #[setting(custom)]
     pub size: Option<AppRuleDimensions>,
     /// Focus the window after applying this rule, switching virtual workspaces if needed.
     #[serde(default)]
     #[setting(custom)]
     pub focus: bool,
+    /// Optional: Disable focus-follows-mouse while a matching window is active.
+    /// `true` pauses focus-follows-mouse while focused, `false` allows it (overriding
+    /// lower-precedence matching rules), and omitting leaves the behavior unchanged.
+    #[serde(default, alias = "disable_focus_follows_mouse_when_active")]
+    #[setting(custom)]
+    pub disable_focus_follows_mouse: Option<bool>,
     /// An explicit management override. `false` makes the window invisible to Rift;
     /// `true` overrides normal manageability heuristics for a visible window. When
     /// omitted, the matching rule leaves Rift's normal manageability decision intact.
@@ -199,6 +209,10 @@ pub struct AppWorkspaceRule {
     /// reported by the AX APIs for a window (exact string match).
     #[setting(custom)]
     pub ax_subrole: Option<String>,
+    /// Optional: Match whether macOS reports the window as resizable (`AXSize` settable).
+    #[serde(default, alias = "is_resizeable")]
+    #[setting(custom)]
+    pub is_resizable: Option<bool>,
     /// Required SLS window tags; all bits must be present.
     #[doc(hidden)]
     #[setting(ignore)]
@@ -213,9 +227,46 @@ pub struct AppRulePosition {
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
+pub enum RuleSizeValue {
+    /// Absolute size in logical points (> 0).
+    Points(f64),
+    /// Percentage of the available screen extent in `(0, 100]`.
+    Percent(f64),
+}
+
+impl RuleSizeValue {
+    pub fn from_fraction(ratio: f64) -> Self { Self::Percent(round_percent(ratio * 100.0)) }
+
+    pub fn resolve(self, screen_extent: f64) -> f64 {
+        match self {
+            Self::Points(points) => points,
+            Self::Percent(percent) => screen_extent * (percent / 100.0),
+        }
+    }
+
+    pub fn is_relative(self) -> bool { matches!(self, Self::Percent(_)) }
+
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Points(value) => value.is_finite() && value > 0.0,
+            Self::Percent(percent) => percent.is_finite() && percent > 0.0 && percent <= 100.0,
+        }
+    }
+}
+
+fn round_percent(value: f64) -> f64 { (value * 1_000_000.0).round() / 1_000_000.0 }
+
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub struct AppRuleSize {
-    pub w: Option<f64>,
-    pub h: Option<f64>,
+    pub w: Option<RuleSizeValue>,
+    pub h: Option<RuleSizeValue>,
+}
+
+impl AppRuleSize {
+    pub fn is_relative(self) -> bool {
+        self.w.is_some_and(RuleSizeValue::is_relative)
+            || self.h.is_some_and(RuleSizeValue::is_relative)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default)]
@@ -225,14 +276,87 @@ pub struct AppRuleDimensions {
     pub h: Option<RuleDimension>,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
-#[serde(
-    untagged,
-    expecting = "a resize number or a size comparison (=, <, >, <=, >=) with a finite positive threshold"
-)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum RuleDimension {
-    Resize(f64),
+    Resize(RuleSizeValue),
     Match(DimensionComparison),
+}
+
+impl Serialize for RuleDimension {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Resize(RuleSizeValue::Points(value)) => serializer.serialize_f64(value),
+            Self::Resize(RuleSizeValue::Percent(percent)) => {
+                serializer.serialize_str(&format!("{percent}%"))
+            }
+            Self::Match(comparison) => serializer.serialize_str(&comparison.to_string()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleDimension {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RuleDimensionVisitor;
+
+        impl RuleDimensionVisitor {
+            fn from_number(value: f64) -> RuleDimension {
+                if value.is_finite() && value > 0.0 && value <= 1.0 {
+                    RuleDimension::Resize(RuleSizeValue::from_fraction(value))
+                } else {
+                    RuleDimension::Resize(RuleSizeValue::Points(value))
+                }
+            }
+        }
+
+        impl serde::de::Visitor<'_> for RuleDimensionVisitor {
+            type Value = RuleDimension;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a resize value (points, fraction in (0, 1], or percentage like \"50%\") or a size comparison (=, <, >, <=, >=) with a finite positive threshold",
+                )
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(Self::from_number(value as f64))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(Self::from_number(value as f64))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(Self::from_number(value))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                let trimmed = text.trim();
+                if let Some(raw_percent) = trimmed.strip_suffix('%')
+                    && !trimmed.starts_with(['<', '=', '>'])
+                {
+                    let percent = raw_percent.trim().parse::<f64>().map_err(|_| {
+                        E::custom(
+                            "Size percentage must be a finite number between 0% and 100%",
+                        )
+                    })?;
+                    let value = RuleSizeValue::Percent(percent);
+                    if !value.is_valid() {
+                        return Err(E::custom(
+                            "Size percentage must be a finite number between 0% and 100%",
+                        ));
+                    }
+                    return Ok(RuleDimension::Resize(value));
+                }
+                trimmed.parse::<DimensionComparison>().map(RuleDimension::Match).map_err(|_| {
+                    E::custom(
+                        "expected a percentage (like \"50%\") or a size comparison (=, <, >, <=, >=) with a finite positive threshold",
+                    )
+                })
+            }
+        }
+
+        deserializer.deserialize_any(RuleDimensionVisitor)
+    }
 }
 
 impl AppRuleDimensions {
@@ -241,10 +365,7 @@ impl AppRuleDimensions {
     }
 
     pub fn resize(self) -> Option<AppRuleSize> {
-        let [w, h] = [self.w, self.h].map(|dimension| match dimension {
-            Some(RuleDimension::Resize(value)) => Some(value),
-            _ => None,
-        });
+        let [w, h] = [self.w, self.h].map(|dimension| dimension.and_then(RuleDimension::resize_value));
         w.or(h).map(|_| AppRuleSize { w, h })
     }
 }
@@ -252,6 +373,11 @@ impl AppRuleDimensions {
 impl RuleDimension {
     pub fn comparison(self) -> Option<DimensionComparison> {
         let Self::Match(value) = self else { return None };
+        Some(value)
+    }
+
+    pub fn resize_value(self) -> Option<RuleSizeValue> {
+        let Self::Resize(value) = self else { return None };
         Some(value)
     }
 }
@@ -452,6 +578,7 @@ impl VirtualWorkspaceSettings {
                 field(&rule.title_substring).map(str::to_lowercase),
                 field(&rule.ax_role).map(str::to_owned),
                 field(&rule.ax_subrole).map(str::to_owned),
+                rule.is_resizable,
                 rule.window_tags,
                 comparisons.map(|value| value.map(|c| (c.operator, c.threshold.to_bits()))),
             );
@@ -475,11 +602,12 @@ impl VirtualWorkspaceSettings {
                 && rule.title_substring.is_none()
                 && rule.ax_role.is_none()
                 && rule.ax_subrole.is_none()
+                && rule.is_resizable.is_none()
                 && rule.window_tags.is_none()
                 && comparisons == [None, None]
             {
                 issues.push(format!(
-                    "App rule {} needs at least one matching condition (application, title, Accessibility role, raw window tags, or size)",
+                    "App rule {} needs at least one matching condition (application, title, Accessibility role, resizability, raw window tags, or size)",
                     index
                 ));
             }
@@ -506,7 +634,7 @@ impl VirtualWorkspaceSettings {
                         index
                     ));
                 }
-                if !rule.floating {
+                if rule.manage != Some(false) && rule.floating != Some(true) {
                     issues.push(format!(
                         "App rule {} specifies position, but position only applies when floating = true",
                         index
@@ -522,10 +650,10 @@ impl VirtualWorkspaceSettings {
                     ));
                 }
                 if resize.is_some_and(|resize| {
-                    [resize.w, resize.h].into_iter().flatten().any(|v| !v.is_finite() || v <= 0.0)
+                    [resize.w, resize.h].into_iter().flatten().any(|v| !v.is_valid())
                 }) {
                     issues.push(format!(
-                        "App rule {} size dimensions must be finite positive values",
+                        "App rule {} size dimensions must be finite positive points or percentages between 0% and 100%",
                         index
                     ));
                 }
@@ -553,19 +681,6 @@ impl VirtualWorkspaceSettings {
                 }
             }
 
-            if rule.manage == Some(false)
-                && (rule.workspace.is_some()
-                    || rule.floating
-                    || rule.position.is_some()
-                    || resize.is_some()
-                    || rule.focus)
-            {
-                issues.push(format!(
-                    "App rule {} sets manage = false, so its workspace, floating, position, size, and focus effects are ignored",
-                    index
-                ));
-            }
-
             if rule.title_substring.as_deref() == Some("") {
                 issues.push(format!("App rule {} has empty title_substring", index));
             }
@@ -578,6 +693,26 @@ impl VirtualWorkspaceSettings {
         }
 
         issues
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (index, rule) in self.app_rules.iter().enumerate() {
+            let resize = rule.size.unwrap_or_default().resize();
+            if rule.manage == Some(false)
+                && (rule.workspace.is_some()
+                    || rule.floating.is_some()
+                    || rule.position.is_some()
+                    || resize.is_some()
+                    || rule.focus)
+            {
+                warnings.push(format!(
+                    "App rule {} sets manage = false, so its workspace, floating, position, size, and focus effects are ignored",
+                    index
+                ));
+            }
+        }
+        warnings
     }
 }
 

@@ -268,6 +268,7 @@ pub fn run(ui: Ui) {
             "startup does not construct the Layouts workspace"
         );
         late_runtime_populates_picker(&settings, &mut pending);
+        app_rule_editor_supports_resizable_floating_and_percentage_sizes(&settings, &mut pending);
         fn sidebar_search(view: &NSView) -> Option<Retained<objc2_app_kit::NSSearchField>> {
             if view.isHidden() {
                 return None;
@@ -2383,6 +2384,163 @@ fn late_runtime_populates_picker(
     }
 }
 
+fn app_rule_editor_supports_resizable_floating_and_percentage_sizes(
+    settings: &Settings,
+    pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+) {
+    fn add_button(view: &NSView) -> Option<Retained<objc2_app_kit::NSButton>> {
+        if let Some(button) = view.downcast_ref::<objc2_app_kit::NSButton>()
+            && button.title().to_string() == "Add"
+        {
+            return Some(button.retain());
+        }
+        view.subviews().iter().find_map(|child| add_button(&child))
+    }
+    fn commit_text(field: &objc2_app_kit::NSTextField, text: &str) {
+        field.setStringValue(&objc2_foundation::NSString::from_str(text));
+        unsafe {
+            let note = objc2_foundation::NSNotification::notificationWithName_object(
+                &objc2_foundation::NSString::from_str("NSControlTextDidEndEditingNotification"),
+                Some(field),
+            );
+            let _: () =
+                objc2::msg_send![&*field.delegate().unwrap(), controlTextDidEndEditing: &*note];
+        }
+    }
+
+    settings.router.navigate(Category::Rules);
+    let add = settings
+        .window
+        .toolbar()
+        .ns_toolbar()
+        .items()
+        .iter()
+        .filter_map(|item| item.view())
+        .find_map(|view| add_button(&view))
+        .expect("Add App Rule toolbar button");
+    assert!(unsafe { add.sendAction_to(add.action(), add.target().as_deref()) });
+    let sheet = settings.model().sheet.borrow().as_ref().unwrap().ns_window().retain();
+    let content = sheet.contentView().unwrap();
+    let draft = settings.model().sheet_model.borrow().as_ref().unwrap().clone();
+
+    // Expand "Advanced matching" and "Set initial size and position" disclosures.
+    for disclosure in ["Advanced matching", "Set initial size and position"] {
+        let button = named::<NSButton>(&content, disclosure)
+            .unwrap_or_else(|| panic!("missing disclosure: {disclosure}"));
+        unsafe {
+            button.performClick(None);
+        }
+    }
+
+    // Resizable popup: Any (0), Resizable (1), Not resizable (2).
+    let resizable = named::<NSPopUpButton>(&content, "Resizable").expect("Resizable popup");
+    assert_eq!(resizable.indexOfSelectedItem(), 0);
+    choose(&resizable, 2);
+    assert_eq!(
+        draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().is_resizable,
+        Some(false)
+    );
+
+    // Floating popup: Unchanged (0), Float (1), Tile (2).
+    let floating = named::<NSPopUpButton>(&content, "Floating").expect("Floating popup");
+    assert_eq!(floating.indexOfSelectedItem(), 0);
+    let pos_x = named::<objc2_app_kit::NSTextField>(&content, "Horizontal position")
+        .expect("Horizontal position field");
+    assert!(!pos_x.isEnabled(), "position is disabled when Floating is Unchanged");
+    choose(&floating, 1);
+    assert_eq!(
+        draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().floating,
+        Some(true)
+    );
+    assert!(pos_x.isEnabled(), "position is enabled when Floating is Float");
+
+    // Width unit popup: pt (0), % (1) and NumberField.
+    let width_unit = named::<NSPopUpButton>(&content, "Width unit").expect("Width unit popup");
+    let width_group = named::<NSView>(&content, "Width").expect("Width number field");
+    let width_field = editable(&width_group).expect("Width editable field");
+    choose(&width_unit, 1);
+    commit_text(&width_field, "50");
+    assert_eq!(
+        draft
+            .source
+            .borrow()
+            .virtual_workspaces
+            .app_rules
+            .last()
+            .unwrap()
+            .size
+            .and_then(|s| s.resize()),
+        Some(crate::common::config::AppRuleSize {
+            w: Some(crate::common::config::RuleSizeValue::Percent(50.0)),
+            h: None,
+        })
+    );
+
+    // Switching unit to pt keeps the valid numeric value as points.
+    choose(&width_unit, 0);
+    assert_eq!(
+        draft
+            .source
+            .borrow()
+            .virtual_workspaces
+            .app_rules
+            .last()
+            .unwrap()
+            .size
+            .and_then(|s| s.resize()),
+        Some(crate::common::config::AppRuleSize {
+            w: Some(crate::common::config::RuleSizeValue::Points(50.0)),
+            h: None,
+        })
+    );
+
+    // Switching Floating to Tile disables position again.
+    choose(&floating, 2);
+    assert_eq!(
+        draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().floating,
+        Some(false)
+    );
+    assert!(!pos_x.isEnabled(), "position is disabled when Floating is Tile");
+
+    // Focus follows mouse popup: Unchanged (0), Disable while active (1), Allow (2).
+    let ffm = named::<NSPopUpButton>(&content, "Focus follows mouse")
+        .expect("Focus follows mouse popup");
+    assert_eq!(ffm.indexOfSelectedItem(), 0);
+    choose(&ffm, 1);
+    assert_eq!(
+        draft
+            .source
+            .borrow()
+            .virtual_workspaces
+            .app_rules
+            .last()
+            .unwrap()
+            .disable_focus_follows_mouse,
+        Some(true)
+    );
+    choose(&ffm, 2);
+    assert_eq!(
+        draft
+            .source
+            .borrow()
+            .virtual_workspaces
+            .app_rules
+            .last()
+            .unwrap()
+            .disable_focus_follows_mouse,
+        Some(false)
+    );
+
+    settings.model().close_sheet();
+    settings.router.navigate(Category::General);
+    while let Ok(request) = pending.try_recv() {
+        assert!(
+            matches!(request.action, Action::RefreshRuntime),
+            "cancelled draft must not edit config"
+        );
+    }
+}
+
 /// Hidden-window visual fixture: captures actual AppKit content without activation or presentation.
 pub fn render(
     ui: Ui,
@@ -2506,7 +2664,7 @@ pub fn render(
         .app_rules
         .push(crate::common::config::AppWorkspaceRule {
             app_id: Some("com.example.Tool".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
     snapshot
