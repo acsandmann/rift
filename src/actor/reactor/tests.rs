@@ -10281,12 +10281,17 @@ fn directional_focus_arranges_the_fullscreen_source_display() {
 
     let before = reactor.layout_calculations.len();
     reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    assert_eq!(reactor.raw_command_space(), Some(right));
     assert_eq!(reactor.layout_calculations.len(), before);
     assert!(
         laid_out_frame(&mut reactor, left, left_screen, source)
             .unwrap()
             .same_as(left_screen)
     );
+    reactor.handle_event(focus_display_command(DisplaySelector::Direction(
+        Direction::Left,
+    )));
+    assert_eq!(reactor.raw_command_space(), Some(left));
 
     let target = WindowId::new(1, 2);
     let workspace = reactor.test_workspace(right, 0);
@@ -15567,4 +15572,71 @@ fn is_resizable_percentage_size_ffm_and_dialog_guard_behave_together() {
     reactor.handle_event(Event::WindowServerFocusChanged(resizable_wid, space, None));
     assert!(!reactor.blocks_mouse_focus());
     assert_eq!(last_ffm(&mut input_rx), Some(true));
+}
+
+fn empty_display_focus_fixture(mouse_follows_focus: bool) -> (Reactor, SpaceId, SpaceId, WindowId) {
+    let (mut reactor, left, right) = display_focus_context();
+    reactor.config.settings.mouse_follows_focus = mouse_follows_focus;
+    reactor.add_test_app(1);
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    let window = WindowId::new(1, 1);
+    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+    reactor.add_test_window(window, WindowServerId::new(101), Some(left), frame);
+    let workspace = reactor.test_workspace(left, 0);
+    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
+    (reactor, left, right, window)
+}
+
+#[test]
+fn move_focus_toward_empty_display_activates_it_and_respects_mouse_follows_focus() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    for mouse_follows_focus in [false, true] {
+        let (mut reactor, _left, right, _window) = empty_display_focus_fixture(mouse_follows_focus);
+        let (input_tx, mut input_rx) = actor::channel();
+        reactor.channels.input_tx = Some(input_tx);
+
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+
+        assert_eq!(reactor.raw_command_space(), Some(right));
+        assert_eq!(reactor.space_state.menu_bar_space, Some(right));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+        let warps: Vec<CGPoint> = std::iter::from_fn(|| input_rx.try_recv().ok())
+            .filter_map(|(_, req)| match req {
+                input::Request::Warp(point, _) => Some(point),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> =
+            mouse_follows_focus.then_some(CGPoint::new(1500., 500.)).into_iter().collect();
+        assert_eq!(warps, expected, "mouse_follows_focus={mouse_follows_focus}");
+    }
+}
+
+#[test]
+fn empty_display_round_trip_clears_and_restores_focus_when_desktop_focus_fails() {
+    let _guard = DesktopFocusTestGuard::new(false);
+    for use_focus_display in [false, true] {
+        let (mut reactor, left, right, window) = empty_display_focus_fixture(false);
+
+        for _ in 0..2 {
+            if use_focus_display {
+                reactor.handle_event(focus_display_command(DisplaySelector::Direction(
+                    Direction::Right,
+                )));
+            } else {
+                reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+            }
+            assert_eq!(reactor.raw_command_space(), Some(right));
+            assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+
+            reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Left));
+            assert_eq!(reactor.raw_command_space(), Some(left));
+            assert_eq!(
+                reactor.layout_manager.layout_engine.focused_window(),
+                Some(window)
+            );
+        }
+    }
 }

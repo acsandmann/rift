@@ -5601,7 +5601,8 @@ impl Reactor {
         let Some(screen) = self.space_state.screen_by_space(space) else {
             return false;
         };
-        if !window_server::focus_desktop_window(screen) {
+        if !window_server::focus_desktop_window(screen, &self.space_state.screens) {
+            warn!(?space, "Could not focus the desktop of an empty display");
             return false;
         }
         self.focus_input();
