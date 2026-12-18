@@ -237,6 +237,11 @@ impl NativeWindowIdentity {
     }
 }
 
+// AXSize can be settable even when SkyLight fixes one or both dimensions.
+fn has_fixed_axis(min: CGSize, max: CGSize) -> bool {
+    (min.width > 0.0 && min.width == max.width) || (min.height > 0.0 && min.height == max.height)
+}
+
 impl WindowInfo {
     pub fn from_ax_element(
         element: &AXUIElement,
@@ -272,7 +277,6 @@ impl WindowInfo {
         let id = server_info_hint
             .map(|info| info.id)
             .or_else(|| identity.resolve(|| WindowServerId::try_from(element).ok()));
-        let is_resizable = element.can_resize().unwrap_or(true);
 
         let (snapshot, attributes) = server_info_hint
             .map(|info| (Some(info), info.attributes))
@@ -284,6 +288,8 @@ impl WindowInfo {
         } else {
             server_info_hint
         };
+        let is_resizable = element.can_resize().unwrap_or(true)
+            && !server_info.is_some_and(|info| has_fixed_axis(info.min_frame, info.max_frame));
         let (bundle_id, path) = if is_window && let Some(info) = server_info {
             bundle_info_for_pid(info.pid)
         } else {
@@ -334,6 +340,29 @@ pub(crate) fn bundle_info_for_pid(pid: pid_t) -> (Option<String>, Option<PathBuf
             (bundle_id, path)
         })
         .unwrap_or((None, None))
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn either_fixed_dimension_prevents_resizing() {
+        let min = CGSize::new(404.0, 88.0);
+        assert!(has_fixed_axis(min, min));
+        assert!(has_fixed_axis(min, CGSize::new(404.0, 600.0)));
+        assert!(has_fixed_axis(min, CGSize::new(800.0, 88.0)));
+    }
+
+    #[test]
+    fn unknown_or_variable_dimensions_are_not_fixed() {
+        assert!(!has_fixed_axis(CGSize::ZERO, CGSize::ZERO));
+        assert!(!has_fixed_axis(CGSize::new(0.0, 88.0), CGSize::new(0.0, 600.0)));
+        assert!(!has_fixed_axis(
+            CGSize::new(404.0, 88.0),
+            CGSize::new(800.0, 600.0)
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -6,12 +6,12 @@
 # - animate: master switch for all window animations
 # - animation_duration: seconds per animation, or settling time for spring. 0.0 is instant.
 # - animation_fps: maximum frames per second. 0.0 follows each display’s refresh opportunities.
-# - animation_easing: ease_out_cubic (default) launches immediately and decelerates cleanly
-#   with minimal resize churn. Other options include spring (momentum-carrying), ease_in_out, and linear.
+# - animation_easing: spring (default) carries momentum through layout changes without overshoot
+#   and minimizes initial resize flash. Fixed-duration options include ease_out_cubic, ease_in_out, and linear.
 animate = false
-animation_duration = 0.215
+animation_duration = 0.18
 animation_fps = 0.0
-animation_easing = "ease_out_cubic"
+animation_easing = "spring"
 
 # Space activation behavior
 # - If true, spaces start inactive (rift does not manage windows there)
@@ -379,7 +379,7 @@ workspace_names = [
 #   - title_regex    : regular expression matched against the window title
 #   - title_substring: literal substring matched against the title
 #   - ax_role / ax_subrole: exact match against macOS Accessibility (AX) role/subrole
-#   - is_resizable   : boolean matching whether macOS reports the window as resizable
+#   - is_resizable   : false if macOS disables resizing or fixes either width or height
 #
 # Rule options:
 #   - workspace (integer, 0-based): target workspace index. If omitted or invalid, uses the active workspace.

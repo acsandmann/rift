@@ -2567,7 +2567,7 @@ mod tests {
 
     #[test]
     fn ease_out_cubic_cold_starts_immediately_locks_dividers_and_decelerates_monotonically() {
-        assert_eq!(AnimationEasing::default(), AnimationEasing::EaseOutCubic);
+        assert_eq!(AnimationEasing::default(), AnimationEasing::Spring);
 
         let (handle, mut rx) = AppThreadHandle::channel();
         let left = WindowId::new(1, 1);

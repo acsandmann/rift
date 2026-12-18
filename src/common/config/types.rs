@@ -741,7 +741,7 @@ pub struct Settings {
     )]
     pub animation_fps: f64,
     #[serde(default)]
-    /// Easing curve for layout transitions (`ease_out_cubic` default; `spring` carries momentum).
+    /// Easing curve for layout transitions (`spring` default; fixed curves include `ease_out_cubic`).
     #[setting(
         label = "Animation easing",
         group = "general",
@@ -2134,7 +2134,7 @@ fn default_master_stack_new_window_placement() -> MasterStackNewWindowPlacement 
     MasterStackNewWindowPlacement::Master
 }
 
-fn default_animation_duration() -> f64 { 0.215 }
+fn default_animation_duration() -> f64 { 0.18 }
 
 fn valid_presentation_duration(seconds: f64) -> bool {
     Duration::try_from_secs_f64(seconds)

@@ -311,6 +311,7 @@ pub enum ConfigCommand {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AnimationEasing {
+    #[default]
     Spring,
     EaseInOut,
     Linear,
@@ -321,7 +322,6 @@ pub enum AnimationEasing {
     EaseOutQuad,
     EaseInOutQuad,
     EaseInCubic,
-    #[default]
     EaseOutCubic,
     EaseInOutCubic,
     EaseInQuart,

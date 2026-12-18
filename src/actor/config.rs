@@ -442,7 +442,7 @@ mod tests {
         actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            external.replace("animation_duration = 0.215", "animation_duration = 0.2")
+            external.replace("animation_duration = 0.18", "animation_duration = 0.2")
         );
         assert_eq!(Config::read(&path).unwrap().settings.animation_duration, 0.2);
     }
