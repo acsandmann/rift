@@ -918,6 +918,12 @@ impl GroupLayouts {
         self.stacked_selection_container(layout).is_some()
     }
 
+    pub(super) fn focused_stack_orientation(&self, layout: LayoutId) -> Option<Orientation> {
+        let parent = self.selection(layout).parent(self.map())?;
+        let kind = self.layout(parent);
+        kind.is_stacked().then(|| kind.orientation())
+    }
+
     pub(super) fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
         match query {
             WindowQuery::All => self.windows_with_nodes(layout).map(|(_, window)| window).collect(),

@@ -627,7 +627,7 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
         LayoutMode::Stack => f
             .fields(
                 options(),
-                &["stack_offset", "default_orientation"],
+                &["stack_offset", "default_orientation", "prevent_focus_escape"],
                 |s| &s.settings.layout.stack,
                 |s| &mut s.settings.layout.stack,
             )

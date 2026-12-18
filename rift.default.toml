@@ -184,6 +184,10 @@ stack_offset = 40.0
 # - "horizontal"/"vertical": force a specific orientation
 default_orientation = "perpendicular"
 
+# Stop directional focus (`move_focus`) at the boundary of a stack instead of
+# escaping to another container, floating window, or display along the stack axis.
+prevent_focus_escape = false
+
 [settings.layout.gaps]
 # Gap configuration
 # - outer: space between windows and screen edges

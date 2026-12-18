@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{GapSettings, StackDefaultOrientation};
-use crate::layout_engine::{Direction, LayoutKind, ResizeOrientation, WindowDropAction};
+use crate::layout_engine::{
+    Direction, LayoutKind, Orientation, ResizeOrientation, WindowDropAction,
+};
 
 #[derive(Serialize, Deserialize)]
 struct SavedSlot<T> {
@@ -340,6 +342,8 @@ pub trait LayoutSystem: Serialize + for<'de> Deserialize<'de> {
     fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool;
 
     fn parent_of_selection_is_stacked(&self, _layout: LayoutId) -> bool { false }
+
+    fn focused_stack_orientation(&self, _layout: LayoutId) -> Option<Orientation> { None }
 
     fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId>;
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult;

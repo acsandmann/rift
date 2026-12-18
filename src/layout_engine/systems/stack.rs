@@ -14,7 +14,7 @@ use crate::common::config::{
 };
 use crate::layout_engine::systems::{LayoutSystem, WindowLayoutConstraints};
 use crate::layout_engine::utils::compute_tiling_area;
-use crate::layout_engine::{Direction, LayoutId, LayoutKind};
+use crate::layout_engine::{Direction, LayoutId, LayoutKind, Orientation};
 use crate::model::tree::{NodeId, Tree};
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -468,6 +468,12 @@ impl LayoutSystem for StackLayoutSystem {
     }
 
     fn parent_of_selection_is_stacked(&self, _layout: LayoutId) -> bool { true }
+
+    fn focused_stack_orientation(&self, layout: LayoutId) -> Option<Orientation> {
+        let s = &self.layouts[layout];
+        (!s.root_selected && s.active_index(&self.inactive).is_some())
+            .then(|| s.kind.orientation())
+    }
 
     fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
         match query {

@@ -549,6 +549,10 @@ impl LayoutSystem for MasterStackLayoutSystem {
         self.tiles.parent_of_selection_is_stacked(layout)
     }
 
+    fn focused_stack_orientation(&self, layout: LayoutId) -> Option<Orientation> {
+        self.tiles.focused_stack_orientation(layout)
+    }
+
     fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
         self.tiles.windows(layout, query)
     }

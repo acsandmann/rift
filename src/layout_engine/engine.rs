@@ -1171,9 +1171,22 @@ impl LayoutEngine {
             };
         }
 
+        let stack_boundary = self.layout_settings.stack.prevent_focus_escape
+            && self.workspaces[ws_id].layout_system.focused_stack_orientation(layout)
+                == Some(direction.orientation());
+        let stack_members = stack_boundary
+            .then(|| {
+                previous.map(|w| {
+                    self.workspaces[ws_id].layout_system.windows(layout, WindowQuery::Stack(w))
+                })
+            })
+            .flatten();
+
         let system = &mut self.workspaces[ws_id].layout_system;
         let focus = system.focus(layout, Focus::Direction(direction));
-        if let Some(window) = self.filter_active_workspace_window(window_store, space, focus.window)
+        if let Some(window) = self
+            .filter_active_workspace_window(window_store, space, focus.window)
+            .filter(|w| stack_members.as_ref().is_none_or(|m| m.contains(w)))
         {
             let raise = self.filter_active_workspace_windows(window_store, space, focus.raise);
             return commit(self, window_store, current, window, raise);
@@ -1181,11 +1194,12 @@ impl LayoutEngine {
         if let Some(window) = previous {
             self.workspaces[ws_id].layout_system.focus(layout, Focus::Select(window));
         }
-        if matches!(direction, Direction::Left | Direction::Right)
-            && matches!(
-                self.workspaces[ws_id].layout_system,
-                LayoutSystemKind::Scrolling(_)
-            )
+        if stack_boundary
+            || (matches!(direction, Direction::Left | Direction::Right)
+                && matches!(
+                    self.workspaces[ws_id].layout_system,
+                    LayoutSystemKind::Scrolling(_)
+                ))
         {
             return EventResponse::default();
         }
@@ -4693,5 +4707,75 @@ mod tests {
         // Leaving the layout for good still isn't the window's end.
         let _ = engine.handle_event(&mut window_store, LayoutEvent::WindowRemoved(fixed));
         assert!(engine.window_layout_constraints.windows.contains_key(&fixed));
+    }
+
+    #[test]
+    fn stack_prevent_focus_escape_stops_at_stack_boundaries() {
+        let mut settings = LayoutSettings::default();
+        settings.mode = LayoutMode::Stack;
+        settings.stack.default_orientation = crate::common::config::StackDefaultOrientation::Vertical;
+        settings.stack.prevent_focus_escape = true;
+
+        let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
+        let mut store = WindowStore::default();
+        let (top, bottom, right) = (SpaceId::new(101), SpaceId::new(102), SpaceId::new(103));
+        let frames = HashMap::from_iter([
+            (top, CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1000.0, 800.0))),
+            (bottom, CGRect::new(CGPoint::new(0.0, 800.0), CGSize::new(1000.0, 800.0))),
+            (right, CGRect::new(CGPoint::new(1000.0, 0.0), CGSize::new(1000.0, 800.0))),
+        ]);
+        let spaces = [top, bottom, right];
+        for (&space, &frame) in &frames {
+            let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, frame.size));
+        }
+
+        let (w1, w2, floating) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(1, 3));
+        let (bottom_win, right_win) = (WindowId::new(2, 1), WindowId::new(3, 1));
+        for (space, wid) in [
+            (top, w1),
+            (top, w2),
+            (top, floating),
+            (bottom, bottom_win),
+            (right, right_win),
+        ] {
+            let ws = engine.workspaces().active_workspace(space).unwrap();
+            store.insert_window(wid, live_window(CGSize::new(500.0, 500.0)));
+            store.assign_window_to_workspace(wid, ws);
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, wid));
+        }
+
+        let cmd = |engine: &mut LayoutEngine, store: &mut WindowStore, c| {
+            engine.handle_command(store, Some(top), &spaces, &frames, c)
+        };
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(top, floating));
+        let _ = cmd(&mut engine, &mut store, LayoutCommand::ToggleWindowFloating);
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(top, w2));
+
+        // Stack axis boundaries are no-ops (do not jump to bottom display or floating window).
+        assert_eq!(
+            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Down)),
+            EventResponse::default()
+        );
+        assert_eq!(
+            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Up)).focus_window,
+            Some(w1)
+        );
+        assert_eq!(
+            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Up)),
+            EventResponse::default()
+        );
+
+        // Perpendicular movement still crosses displays; disabling the setting allows escaping.
+        assert_eq!(
+            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Right)).focus_window,
+            Some(right_win)
+        );
+        settings.stack.prevent_focus_escape = false;
+        engine.set_layout_settings(&settings);
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(top, w2));
+        assert_eq!(
+            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Down)).focus_window,
+            Some(bottom_win)
+        );
     }
 }

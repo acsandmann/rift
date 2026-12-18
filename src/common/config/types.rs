@@ -1788,6 +1788,14 @@ pub struct StackSettings {
     #[serde(default = "default_stack_orientation")]
     #[setting(label = "Orientation", choices)]
     pub default_orientation: StackDefaultOrientation,
+
+    /// Stop directional focus at the edge of a stack instead of escaping to another container or display.
+    #[serde(default)]
+    #[setting(
+        label = "Keep focus inside stack",
+        aliases = "prevent focus escape boundary accordion"
+    )]
+    pub prevent_focus_escape: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
@@ -1844,6 +1852,7 @@ impl Default for StackSettings {
             base: BaseLayoutSettings::default(),
             stack_offset: default_stack_offset(),
             default_orientation: default_stack_orientation(),
+            prevent_focus_escape: false,
         }
     }
 }
