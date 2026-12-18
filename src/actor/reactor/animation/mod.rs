@@ -122,10 +122,20 @@ enum Motion {
 
 type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
 
+type BatchKey = (pid_t, bool, Option<u64>);
+
+fn batch_key(pid: pid_t, handle: &AppThreadHandle) -> BatchKey {
+    (
+        pid,
+        handle.constrains_scrolling(),
+        handle.free_right_edge().map(f64::to_bits),
+    )
+}
+
 /// Reusable presenter-local batches: all motions on a display publish through
 /// one lock/wake per application, and terminal leases follow that publication.
 #[derive(Debug, Default)]
-struct FrameBatch(HashMap<(pid_t, bool), (AppThreadHandle, Vec<Frame>)>);
+struct FrameBatch(HashMap<BatchKey, (AppThreadHandle, Vec<Frame>)>);
 impl FrameBatch {
     fn extend(
         &mut self,
@@ -138,7 +148,7 @@ impl FrameBatch {
         }
         let (actor, pending) = self
             .0
-            .entry((pid, handle.constrains_scrolling()))
+            .entry(batch_key(pid, handle))
             .or_insert_with(|| (handle.clone(), Vec::new()));
         if !actor.same_actor(handle) || !actor.can_write_frames() {
             *actor = handle.clone();
@@ -160,9 +170,9 @@ fn stage_viewport_windows(
     sample: ViewportSample<'_>,
     frames: &mut FrameBatch,
 ) {
-    for group in windows.chunk_by_mut(|a, b| {
-        a.wid.pid == b.wid.pid && a.handle.constrains_scrolling() == b.handle.constrains_scrolling()
-    }) {
+    for group in windows
+        .chunk_by_mut(|a, b| batch_key(a.wid.pid, &a.handle) == batch_key(b.wid.pid, &b.handle))
+    {
         let handle = group[0].handle.clone();
         frames.extend(
             &handle,
@@ -177,9 +187,9 @@ fn stage_transition_windows(
     sample: TransitionSample,
     frames: &mut FrameBatch,
 ) {
-    for group in windows.chunk_by_mut(|a, b| {
-        a.wid.pid == b.wid.pid && a.handle.constrains_scrolling() == b.handle.constrains_scrolling()
-    }) {
+    for group in windows
+        .chunk_by_mut(|a, b| batch_key(a.wid.pid, &a.handle) == batch_key(b.wid.pid, &b.handle))
+    {
         let handle = group[0].handle.clone();
         frames.extend(
             &handle,
@@ -555,6 +565,23 @@ impl AnimationManager {
         };
         anim.display = screen.id.as_u32();
         anim.scale = screen.backing_scale.max(1.0);
+        let has_right_display = reactor.space_state.screens.iter().any(|other| {
+            other.id != screen.id
+                && other.frame.max().y > screen.frame.origin.y
+                && other.frame.origin.y < screen.frame.max().y
+                && other.frame.max().x > screen.frame.max().x
+        });
+        let outer_right = reactor
+            .config
+            .settings
+            .layout
+            .gaps
+            .effective_for_display(screen.display_uuid_opt())
+            .outer
+            .right
+            .max(0.0);
+        let free_right_edge = (!has_right_display && outer_right <= 24.0)
+            .then_some(screen.frame.max().x - outer_right);
         let mut any_frame_changed = camera;
 
         for &(wid, target_frame) in layout {
@@ -592,9 +619,12 @@ impl AnimationManager {
                 .unwrap_or_default();
             let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
 
-            let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| {
-                is_active && !reactor.layout_manager.layout_engine.is_window_floating(wid)
-            }));
+            let handle = app_state
+                .handle
+                .with_scrolling_bounds(bounds.filter(|_| {
+                    is_active && !reactor.layout_manager.layout_engine.is_window_floating(wid)
+                }))
+                .with_free_right_edge(free_right_edge);
             let resize_already_at_target =
                 write.is_interactive_resize() && current_frame.same_as(target_frame);
             if animate_camera && is_active && !write.needs_full_retry() && !resize_already_at_target
