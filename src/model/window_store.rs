@@ -34,6 +34,14 @@ pub struct PendingWindowTransfer {
     pub status: TransferStatus,
 }
 
+/// Unsolicited frame observed before Rift re-parked a hidden window; corroborates
+/// the next complete native inventory rather than requesting a transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingExternalMove {
+    source_workspace: VirtualWorkspaceId,
+    observed_space: SpaceId,
+}
+
 /// The complete reactor-owned state for one AX window identity.
 #[derive(Debug, Default)]
 pub struct WindowRecord {
@@ -168,6 +176,7 @@ pub struct WindowStore {
     app_windows: HashMap<i32, HashSet<WindowId>>,
     window_servers: HashMap<WindowServerId, WindowServerRecord>,
     workspace_windows: HashMap<VirtualWorkspaceId, HashSet<WindowId>>,
+    pending_external_moves: HashMap<WindowId, PendingExternalMove>,
     native_fullscreen_records_by_original_window: HashMap<WindowId, NativeFullscreenRecord>,
     native_fullscreen_original_window_by_current_window: HashMap<WindowId, WindowId>,
     native_fullscreen_original_window_by_window_server: HashMap<WindowServerId, WindowId>,
@@ -202,6 +211,32 @@ impl WindowStore {
     pub(crate) fn accept_topology_revision(&mut self, revision: u64) {
         self.topology_revision = self.topology_revision.max(revision);
     }
+
+    pub(crate) fn observe_external_move(&mut self, wid: WindowId, target: Option<SpaceId>) {
+        if let Some(observed_space) = target
+            && let Some(source_workspace) = self.workspace_for_window(wid)
+        {
+            self.pending_external_moves.insert(wid, PendingExternalMove {
+                source_workspace,
+                observed_space,
+            });
+        } else {
+            self.pending_external_moves.remove(&wid);
+        }
+    }
+
+    pub(crate) fn matches_external_move(&self, wid: WindowId, space: SpaceId) -> bool {
+        self.pending_external_moves.get(&wid).is_some_and(|pending| {
+            pending.observed_space == space
+                && self.workspace_for_window(wid) == Some(pending.source_workspace)
+        })
+    }
+
+    pub(crate) fn has_pending_external_moves(&self) -> bool {
+        !self.pending_external_moves.is_empty()
+    }
+
+    pub(crate) fn clear_pending_external_moves(&mut self) { self.pending_external_moves.clear(); }
 
     /// Direct topology, live membership, and pending moves have different authority.
     /// A live conflict can supersede a pending move; otherwise its target wins
@@ -494,6 +529,10 @@ impl WindowStore {
             self.windows.get_mut(&wid).unwrap().pending_transfer = None;
         }
         let wsid = wsid?;
+        let pending = self
+            .tracked_window_id(wsid)
+            .filter(|old| *old != wid)
+            .and_then(|old| self.pending_external_moves.remove(&old));
         let previous = self.track_window_server_id(wsid, wid).filter(|old| *old != wid);
         if let Some(old) = previous {
             if !self.contains_window(wid) {
@@ -503,6 +542,11 @@ impl WindowStore {
                 }
             }
             self.replace_window_identity(old, wid);
+            if let Some(pending) = pending
+                && self.workspace_for_window(wid) == Some(pending.source_workspace)
+            {
+                self.pending_external_moves.insert(wid, pending);
+            }
         }
         self.clear_window_server_observed(wsid);
         previous
@@ -723,6 +767,7 @@ impl WindowStore {
         window_id: WindowId,
         assignment: VirtualWorkspaceId,
     ) {
+        self.pending_external_moves.remove(&window_id);
         let should_prune = if let Some(windows) = self.workspace_windows.get_mut(&assignment) {
             windows.remove(&window_id);
             windows.is_empty()
@@ -907,16 +952,19 @@ impl WindowStore {
             && let Some(record) = self.windows.get_mut(&old)
         {
             record.window_server_id = None;
+            self.pending_external_moves.remove(&old);
         }
         if let Some(previous_wsid) = self
             .windows
             .get(&window_id)
             .and_then(|record| record.window_server_id)
             .filter(|previous| *previous != wsid)
-            && let Some(record) = self.window_servers.get_mut(&previous_wsid)
         {
-            record.window_id = None;
-            self.prune_window_server_record(previous_wsid);
+            self.pending_external_moves.remove(&window_id);
+            if let Some(record) = self.window_servers.get_mut(&previous_wsid) {
+                record.window_id = None;
+                self.prune_window_server_record(previous_wsid);
+            }
         }
         let window = self.windows.entry(window_id).or_default();
         window.window_server_id = Some(wsid);
@@ -1070,6 +1118,7 @@ impl WindowStore {
             && let Some(record) = self.windows.get_mut(&wid)
         {
             record.window_server_id = None;
+            self.pending_external_moves.remove(&wid);
         }
         self.prune_window_server_record(wsid);
         wid
@@ -1657,6 +1706,7 @@ impl WindowStore {
         available: bool,
     ) -> bool {
         let available = available && self.can_place_window(window);
+        self.pending_external_moves.remove(&window);
         let record = self.windows.entry(window).or_default();
         if let Some(operation) = record.pending_transfer.as_mut()
             && operation.requested_space == target
@@ -1796,6 +1846,9 @@ impl WindowStore {
                 debug_assert!(record.workspace.is_none());
                 debug_assert!(self.owner_claims(claim.owner).contains(&wid));
             }
+        }
+        for (&wid, pending) in &self.pending_external_moves {
+            debug_assert_eq!(self.workspace_for_window(wid), Some(pending.source_workspace));
         }
         for (&owner, ids) in &self.claims {
             debug_assert!(!ids.is_empty());
@@ -2455,5 +2508,48 @@ mod tests {
             );
         }
         assert_eq!(store.workspace_window_count(workspace_id), 2);
+    }
+
+    #[test]
+    fn external_move_evidence_tracks_workspace_and_native_identity() {
+        let mut store = WindowStore::default();
+        let mut workspaces = WorkspaceStore::new();
+        let (home, target) = (SpaceId::new(1), SpaceId::new(2));
+        let a = workspaces.create_workspace(home, None).unwrap();
+        let b = workspaces.create_workspace(home, None).unwrap();
+        let (old, new) = (WindowId::new(42, 1), WindowId::new(42, 2));
+        let server = WindowServerId::new(70);
+
+        store.track_window_server_id(server, old);
+        store.assign_window_to_workspace(old, a);
+        store.observe_external_move(old, Some(target));
+        assert!(store.matches_external_move(old, target));
+        assert!(!store.matches_external_move(old, home));
+
+        // Preserved across AX rekey for the same native window, dropped on new wsid.
+        assert_eq!(store.reconcile_ax_identity(new, Some(server)), Some(old));
+        assert!(!store.matches_external_move(old, target));
+        assert!(store.matches_external_move(new, target));
+        store.reconcile_ax_identity(new, Some(WindowServerId::new(71)));
+        assert!(!store.has_pending_external_moves());
+
+        // Cleared by workspace reassignment, explicit clear, transfer, and app removal.
+        store.observe_external_move(new, Some(target));
+        store.assign_window_to_workspace(new, b);
+        store.assign_window_to_workspace(new, a);
+        assert!(!store.has_pending_external_moves());
+
+        store.observe_external_move(new, Some(target));
+        store.observe_external_move(new, None);
+        assert!(!store.has_pending_external_moves());
+
+        store.observe_external_move(new, Some(target));
+        store.request_transfer(new, None, home, true);
+        assert!(!store.has_pending_external_moves());
+
+        store.observe_external_move(new, Some(target));
+        store.remove_windows_for_app(new.pid);
+        assert!(!store.has_pending_external_moves());
+        store.debug_assert_invariants();
     }
 }

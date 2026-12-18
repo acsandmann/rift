@@ -90,6 +90,21 @@ impl ParkingOccluders {
         self.physical.get(&screen.id).copied().unwrap_or(screen.frame)
     }
 
+    pub(super) fn is_parked(
+        &self,
+        screen: &ScreenInfo,
+        space: SpaceId,
+        id: WindowId,
+        frame: CGRect,
+    ) -> bool {
+        self.displays
+            .get(&(screen.id, space))
+            .and_then(|display| display.windows.get(&id))
+            .is_some_and(|window| {
+                at_edge(window.location.corner, frame, self.physical_bounds(screen))
+            })
+    }
+
     pub(super) fn refresh_backgrounds(&self, windows: &WindowStore) {
         if cfg!(test) || self.displays.is_empty() {
             return;

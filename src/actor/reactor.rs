@@ -792,6 +792,42 @@ impl Reactor {
         membership
     }
 
+    fn space_for_snapshot_entry(
+        &self,
+        wsid: WindowServerId,
+        observed: Option<SpaceId>,
+        invalidated_spaces: &[SpaceId],
+    ) -> Option<SpaceId> {
+        let Some(wid) = self.windows.tracked_window_id(wsid) else {
+            return self.resolve_native_space(wsid, observed);
+        };
+        if self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_some()) {
+            return observed;
+        }
+        let target = self.resolve_native_space(wsid, observed)?;
+        // A parking write can leave a window below a neighboring display; keep its
+        // assigned space unless an unsolicited move corroborated `target`.
+        if let Some(home) = self.assigned_space_for_window_id(wid)
+            && home != target
+            && self.is_space_active(home)
+            && self.is_space_active(target)
+            && !invalidated_spaces.contains(&home)
+            && self.window_in_non_active_workspace(home, wid)
+            && let Some(screen) = self.space_state.screen_by_space(home)
+            && let Some(window) = self.windows.window(wid)
+            && self.layout_manager.parking_occluders.is_parked(
+                screen,
+                home,
+                wid,
+                window.frame_monotonic,
+            )
+            && !self.windows.matches_external_move(wid, target)
+        {
+            return Some(home);
+        }
+        Some(target)
+    }
+
     fn reconcile_authoritative_active_window_snapshot(
         &mut self,
         changes: &mut Changes,
@@ -820,19 +856,9 @@ impl Reactor {
         let native: Vec<_> = active_windows
             .iter()
             .map(|&(wsid, observed)| {
-                let pending = self
-                    .windows
-                    .tracked_window_id(wsid)
-                    .and_then(|wid| self.windows.record(wid))
-                    .and_then(|record| record.pending_transfer())
-                    .is_some();
                 (
                     wsid,
-                    if pending {
-                        observed
-                    } else {
-                        self.resolve_native_space(wsid, observed)
-                    },
+                    self.space_for_snapshot_entry(wsid, observed, invalidated_spaces),
                 )
             })
             .collect();
@@ -1938,6 +1964,26 @@ impl Reactor {
                     );
                 }
                 let dragging = self.is_dragging_window(wid);
+                if !dragging
+                    && let Some(home) = assigned_space
+                    && self.windows.can_place_window(wid)
+                    && self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_none())
+                    && self.window_in_non_active_workspace(home, wid)
+                    && let Some(screen) = self.space_state.screen_by_space(home)
+                    && !self
+                        .layout_manager
+                        .parking_occluders
+                        .is_parked(screen, home, wid, new_frame)
+                {
+                    let target = self
+                        .screen_for_point(new_frame.mid())
+                        .and_then(|screen| screen.space)
+                        .filter(|&space| space != home && self.is_space_active(space));
+                    self.windows.observe_external_move(wid, target);
+                    if target.is_some() {
+                        self.request_space_snapshot();
+                    }
+                }
                 let (old_space, new_space) =
                     if !dragging && assigned_space.is_some() && new_space != assigned_space {
                         self.request_space_snapshot();
@@ -3586,7 +3632,7 @@ impl Reactor {
         );
         self.space_state.fullscreen_spaces = fullscreen_spaces;
         self.space_state.active_spaces = active_spaces;
-        if command_space_only_update {
+        if command_space_only_update && !self.windows.has_pending_external_moves() {
             self.space_state.menu_bar_space = menu_bar_space;
             if self.focus.pending().is_none() {
                 self.space_state.command_space = command_space;
@@ -3634,6 +3680,10 @@ impl Reactor {
                 .screens
                 .iter()
                 .map(|s| (&s.display_uuid, s.frame)));
+        if force_frames {
+            self.layout_manager.parking_occluders.clear();
+            self.windows.clear_pending_external_moves();
+        }
         if invalidates_pending_targets {
             self.clear_pending_hidden_window_targets();
         }
@@ -3779,6 +3829,9 @@ impl Reactor {
             !membership_complete,
             &invalidated_spaces,
         );
+        if membership_complete {
+            self.windows.clear_pending_external_moves();
+        }
         self.handle_active_space_change(changes, &previously_active);
         self.try_apply_pending_space_change(changes);
         self.last_screen_frames.extend(

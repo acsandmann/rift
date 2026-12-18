@@ -15640,3 +15640,127 @@ fn empty_display_round_trip_clears_and_restores_focus_when_desktop_focus_fails()
         }
     }
 }
+
+#[test]
+fn parked_membership_requires_a_matching_external_move() {
+    for add_third in [false, true] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+        let (home, other, third) = (SpaceId::new(1), SpaceId::new(2), SpaceId::new(3));
+        let laptop = CGRect::new(CGPoint::new(-1728., 34.), CGSize::new(1728., 1083.));
+        let monitor = CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.));
+        let mut frames = vec![laptop, monitor];
+        let mut spaces = vec![Some(home), Some(other)];
+        if add_third {
+            frames.push(CGRect::new(CGPoint::new(1920., 31.), monitor.size));
+            spaces.push(Some(third));
+        }
+        reactor.handle_event(space_state_event(frames, spaces));
+        let wid = WindowId::new(1, 1);
+        let mut info = make_windows(1);
+        info[0].frame = CGRect::new(CGPoint::new(-1500., 100.), CGSize::new(800., 600.));
+        apps.make_app_and_settle(&mut reactor, 1, info);
+        let wsid = reactor.test_window_server_id(wid);
+        let original = reactor.windows.workspace_for_window(wid).unwrap();
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        assert!(reactor.window_in_non_active_workspace(home, wid));
+        let write = reactor.window_tx_store.get(&wsid).unwrap();
+        let parked = write.target().unwrap();
+        let clamped =
+            CGRect::new(CGPoint::new(parked.origin.x, parked.origin.y - 41.), parked.size);
+        reactor.handle_event(Event::WindowFrameChanged(
+            wid,
+            clamped,
+            Some(write.txid),
+            Requested(true),
+            Some(MouseState::Up),
+        ));
+        let report = |reactor: &mut Reactor, space: SpaceId| {
+            let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+            snapshot.membership_complete = true;
+            snapshot.active_window_spaces.insert(wsid, space);
+            window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+            reactor.handle_event(Event::SpaceStateChanged(snapshot));
+            window_server::set_window_spaces_override(wsid, None);
+        };
+        report(&mut reactor, other);
+        assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
+        assert_eq!(reactor.windows.window_server_space(wsid), Some(home));
+
+        let moved = CGRect::new(CGPoint::new(100., 100.), CGSize::new(800., 600.));
+        let move_elsewhere = |reactor: &mut Reactor| {
+            reactor.handle_event(Event::WindowFrameChanged(
+                wid,
+                moved,
+                None,
+                Requested(false),
+                Some(MouseState::Up),
+            ));
+            reactor.arrange_test(true, Some(home));
+            assert_ne!(reactor.windows.window(wid).unwrap().frame_monotonic, moved);
+        };
+        move_elsewhere(&mut reactor);
+        report(&mut reactor, if add_third { third } else { home });
+        assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
+        report(&mut reactor, other);
+        assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
+
+        move_elsewhere(&mut reactor);
+        report(&mut reactor, other);
+        assert_eq!(reactor.assigned_space_for_window_id(wid), Some(other));
+        assert_eq!(
+            reactor.windows.workspace_for_window(wid),
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(other)
+        );
+    }
+}
+
+#[test]
+fn shared_workspace_switch_does_not_undo_a_confirmed_cross_display_move() {
+    let mut settings = shared_settings();
+    settings.default_workspace_count = 10;
+    settings.workspace_rules = (0..10)
+        .map(|i| crate::common::config::WorkspaceLayoutRule {
+            workspace: WorkspaceSelector::Index(i),
+            layout: None,
+            display: Some(vec![format!("test-display-{}", usize::from(i >= 3))]),
+        })
+        .collect();
+    let (mut apps, mut reactor, laptop, external) = two_displays(settings);
+    let window = WindowId::new(1, 1);
+    let wsid = reactor.test_window_server_id(window);
+    let catalog: Vec<_> = reactor.layout_manager.layout_engine.workspaces().catalog().collect();
+    let report = |reactor: &mut Reactor, space: SpaceId| {
+        let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+        snapshot.membership_complete = true;
+        snapshot.active_window_spaces.insert(wsid, space);
+        window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+        reactor.handle_event(Event::SpaceStateChanged(snapshot));
+        window_server::set_window_spaces_override(wsid, None);
+    };
+    for (index, space) in [(3, external), (0, laptop)] {
+        reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+            workspace: WorkspaceSelector::Index(index),
+            follow: true,
+            window_id: Some(1),
+        });
+        report(&mut reactor, space);
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(
+            reactor.windows.workspace_for_window(window),
+            Some(catalog[index])
+        );
+        assert!(reactor.windows.record(window).unwrap().pending_transfer().is_none());
+    }
+    for index in [3, 1] {
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(index));
+        apps.simulate_until_quiet(&mut reactor);
+    }
+    assert!(reactor.window_in_non_active_workspace(laptop, window));
+    report(&mut reactor, external);
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(reactor.windows.workspace_for_window(window), Some(catalog[0]));
+    assert_eq!(reactor.assigned_space_for_window_id(window), Some(laptop));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(shared_left().contains(apps.windows[&window].frame.mid()));
+}
