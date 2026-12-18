@@ -4713,16 +4713,26 @@ mod tests {
     fn stack_prevent_focus_escape_stops_at_stack_boundaries() {
         let mut settings = LayoutSettings::default();
         settings.mode = LayoutMode::Stack;
-        settings.stack.default_orientation = crate::common::config::StackDefaultOrientation::Vertical;
+        settings.stack.default_orientation =
+            crate::common::config::StackDefaultOrientation::Vertical;
         settings.stack.prevent_focus_escape = true;
 
         let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
         let mut store = WindowStore::default();
         let (top, bottom, right) = (SpaceId::new(101), SpaceId::new(102), SpaceId::new(103));
         let frames = HashMap::from_iter([
-            (top, CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1000.0, 800.0))),
-            (bottom, CGRect::new(CGPoint::new(0.0, 800.0), CGSize::new(1000.0, 800.0))),
-            (right, CGRect::new(CGPoint::new(1000.0, 0.0), CGSize::new(1000.0, 800.0))),
+            (
+                top,
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1000.0, 800.0)),
+            ),
+            (
+                bottom,
+                CGRect::new(CGPoint::new(0.0, 800.0), CGSize::new(1000.0, 800.0)),
+            ),
+            (
+                right,
+                CGRect::new(CGPoint::new(1000.0, 0.0), CGSize::new(1000.0, 800.0)),
+            ),
         ]);
         let spaces = [top, bottom, right];
         for (&space, &frame) in &frames {
@@ -4753,7 +4763,11 @@ mod tests {
 
         // Stack axis boundaries are no-ops (do not jump to bottom display or floating window).
         assert_eq!(
-            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Down)),
+            cmd(
+                &mut engine,
+                &mut store,
+                LayoutCommand::MoveFocus(Direction::Down)
+            ),
             EventResponse::default()
         );
         assert_eq!(
@@ -4767,14 +4781,24 @@ mod tests {
 
         // Perpendicular movement still crosses displays; disabling the setting allows escaping.
         assert_eq!(
-            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Right)).focus_window,
+            cmd(
+                &mut engine,
+                &mut store,
+                LayoutCommand::MoveFocus(Direction::Right)
+            )
+            .focus_window,
             Some(right_win)
         );
         settings.stack.prevent_focus_escape = false;
         engine.set_layout_settings(&settings);
         let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(top, w2));
         assert_eq!(
-            cmd(&mut engine, &mut store, LayoutCommand::MoveFocus(Direction::Down)).focus_window,
+            cmd(
+                &mut engine,
+                &mut store,
+                LayoutCommand::MoveFocus(Direction::Down)
+            )
+            .focus_window,
             Some(bottom_win)
         );
     }

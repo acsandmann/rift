@@ -1941,6 +1941,56 @@ fn interface_controls(
     choose(&mode, 1);
     commit(&mut source, pending);
     assert_eq!(source.settings.ui.menu_bar.mode, MenuBarDisplayMode::Active);
+    source.virtual_workspaces.workspace_names = vec!["Code.Review".into(), "Reading Room".into()];
+    settings.synchronize(source.clone());
+    let code = named::<NSButton>(&root, "Code.Review").unwrap();
+    let reading = named::<NSButton>(&root, "Reading Room").unwrap();
+    assert!(!code.isEnabled() && !reading.isEnabled());
+    source.settings.ui.menu_bar.display_style = crate::common::config::WorkspaceDisplayStyle::Text;
+    settings.synchronize(source.clone());
+    assert!(code.isEnabled() && reading.isEnabled());
+    let window = settings.window.ns_window();
+    window.orderFront(None);
+    fn visible_button(view: &NSView, name: &str) -> Option<Retained<NSButton>> {
+        if let Some(button) = view.downcast_ref::<NSButton>()
+            && button.accessibilityLabel().is_some_and(|l| l.to_string() == name)
+        {
+            return Some(button.retain());
+        }
+        view.subviews().iter().find_map(|child| visible_button(&child, name))
+    }
+    let pick = |button: &NSButton, query: &str, name: &str| {
+        root.layoutSubtreeIfNeeded();
+        button.scrollRectToVisible(button.bounds());
+        unsafe { button.performClick(None) };
+        let field = NSApplication::sharedApplication(settings.router.ui.mtm())
+            .windows()
+            .iter()
+            .filter(|w| w.isVisible())
+            .filter_map(|w| w.contentView())
+            .find_map(|v| named::<objc2_app_kit::NSSearchField>(&v, "Search symbols"))
+            .expect("symbol popover");
+        let content = field.window().unwrap().contentView().unwrap();
+        if !query.is_empty() {
+            change_text(&field, query);
+        }
+        content.layoutSubtreeIfNeeded();
+        unsafe { visible_button(&content, name).expect(name).performClick(None) };
+    };
+    pick(&code, "HAMMER fill", "hammer.fill");
+    commit(&mut source, pending);
+    assert!(code.image().is_some());
+    pick(&reading, "", "book");
+    commit(&mut source, pending);
+    assert_eq!(code.title().to_string(), "hammer.fill");
+    pick(&code, "", "Use Name");
+    commit(&mut source, pending);
+    assert!(code.image().is_none());
+    window.orderOut(None);
+    assert_eq!(
+        source.settings.ui.menu_bar.workspace_symbols,
+        [("Reading Room".into(), "book".into())].into()
+    );
     toggle("Show menu bar indicator", false);
     commit(&mut source, pending);
     assert!(!mode.isEnabled());

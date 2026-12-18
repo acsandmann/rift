@@ -253,6 +253,12 @@ show_fullscreen_indicator = false
 # .ron files in this folder appear under Layout Files in the menu bar
 layout_folder = "~/.config/rift/layouts"
 
+# Optional SF Symbol names for display_style = "text". Match exact workspace names.
+# Missing or unavailable symbols and fullscreen brackets use the usual workspace text.
+# [settings.ui.menu_bar.workspace_symbols]
+# Development = "terminal"
+# "Reading Room" = "book"
+
 [settings.ui.stack_line]
 # native tabs beside stacked windows (defaults to on)
 enabled = true

@@ -358,6 +358,16 @@ fn catalog() -> &'static [Entry] {
         );
         append::<DragDropSettings>(&mut out, "", Mouse, None, "Mouse & Trackpad › Drag & Drop");
         append::<MenuBarSettings>(&mut out, "", MenuBar, None, "Menu Bar");
+        out.push(Draft {
+            title: "Workspace symbols",
+            location: "Menu Bar › Appearance".into(),
+            page: MenuBar,
+            layout: None,
+            key: "workspace_symbols",
+            identifier: None,
+            help: "Show an SF Symbol for a workspace in Text style.",
+            aliases: "icons".into(),
+        });
         append::<MissionControlSettings>(&mut out, "", Overview, None, "Overview");
         out.extend(super::interface::OVERVIEW_SHORTCUTS.map(|(_, title)| Draft {
             title,

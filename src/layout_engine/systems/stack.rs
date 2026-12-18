@@ -471,8 +471,7 @@ impl LayoutSystem for StackLayoutSystem {
 
     fn focused_stack_orientation(&self, layout: LayoutId) -> Option<Orientation> {
         let s = &self.layouts[layout];
-        (!s.root_selected && s.active_index(&self.inactive).is_some())
-            .then(|| s.kind.orientation())
+        (!s.root_selected && s.active_index(&self.inactive).is_some()).then(|| s.kind.orientation())
     }
 
     fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
