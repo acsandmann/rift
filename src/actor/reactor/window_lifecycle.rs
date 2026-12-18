@@ -410,13 +410,8 @@ impl Reactor {
             return;
         };
         self.project_observed_window(changes, space, window, effects);
-        if pointer_placement
-            && effects.source_workspace.is_none()
-            && !effects.names_workspace
-            && !self.is_dragging_window(window)
-            && let Some(owner) = self.assigned_space_for_window_id(window)
-        {
-            self.place_new_window_on_pointer_display(changes, window, owner);
+        if pointer_placement {
+            self.place_new_window_on_pointer_display(changes, window, effects, false);
         }
     }
 

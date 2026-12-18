@@ -8,6 +8,7 @@ use crate::sys::screen::SpaceId;
 
 pub(crate) struct WindowDiscovery<'a> {
     pub(crate) pid: pid_t,
+    pub(crate) pointer_candidate: Option<WindowId>,
     pub(crate) known_visible: &'a [WindowId],
     pub(crate) resumed: &'a HashSet<WindowId>,
     pub(crate) app_info: &'a Option<AppInfo>,
@@ -24,6 +25,7 @@ impl Reactor {
     ) {
         let WindowDiscovery {
             pid,
+            pointer_candidate,
             known_visible,
             resumed,
             app_info,
@@ -102,6 +104,9 @@ impl Reactor {
             };
             if active {
                 self.project_observed_window(changes, space, wid, effects);
+                if pointer_candidate == Some(wid) && !resumed.contains(&wid) {
+                    self.place_new_window_on_pointer_display(changes, wid, effects, true);
+                }
             }
         }
 
@@ -125,6 +130,7 @@ impl Reactor {
         }
 
         if let Some((space, main_window)) = focused_window {
+            let space = self.assigned_space_for_window_id(main_window).unwrap_or(space);
             self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, main_window));
         }
     }
