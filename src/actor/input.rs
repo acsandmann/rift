@@ -38,6 +38,9 @@ use crate::sys::{gesture, power, window_server};
 
 const MOUSE_MOVE_MIN_INTERVAL_NS_NORMAL: u64 = 16_000_000; // 16ms ~= 62 Hz
 const MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER: u64 = 32_000_000; // 32ms ~= 31 Hz
+// Each check is a synchronous tccd round trip on the input thread.
+const ACCESSIBILITY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const ACCESSIBILITY_CHECK_TOLERANCE: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub enum Request {
@@ -98,6 +101,8 @@ pub struct Input {
     state: RefCell<State>,
     event_mask: Cell<CGEventMask>,
     session_on_console: Cell<bool>,
+    /// macOS stops delivering events that an untrusted active tap passes on.
+    accessibility_trusted: Cell<bool>,
     mission_control_active: Cell<bool>,
     activate_on_hotkey_release: Cell<bool>,
     overview_hotkey: Cell<Option<OverviewHotkey>>,
@@ -194,6 +199,13 @@ enum Recovery {
     NativeGestureHeld,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessibilityCheck {
+    Trusted,
+    /// The tap is down; Rift cannot manage windows and must exit.
+    Revoked,
+}
+
 unsafe fn drop_input_ctx(ptr: *mut std::ffi::c_void) {
     unsafe { drop(Box::from_raw(ptr as *mut CallbackCtx)) };
 }
@@ -208,7 +220,7 @@ fn session_is_on_console() -> Option<bool> {
 
 impl Input {
     fn desired_event_mask(&self) -> CGEventMask {
-        if !self.session_on_console.get() {
+        if !self.session_on_console.get() || !self.accessibility_trusted.get() {
             return 0;
         }
         let state = self.state.borrow();
@@ -323,6 +335,19 @@ impl Input {
         self.event_mask.set(next_mask);
     }
 
+    fn on_accessibility_check(
+        &self,
+        trusted: bool,
+        recovery_tx: &tokio::sync::mpsc::UnboundedSender<Recovery>,
+    ) -> AccessibilityCheck {
+        if trusted {
+            return AccessibilityCheck::Trusted;
+        }
+        self.accessibility_trusted.set(false);
+        self.rebuild_event_tap_mask_if_needed(recovery_tx);
+        AccessibilityCheck::Revoked
+    }
+
     fn rebuild_invalidated_event_tap(
         &self,
         generation: u64,
@@ -369,6 +394,7 @@ impl Input {
             state: RefCell::new(state),
             event_mask: Cell::new(0),
             session_on_console: Cell::new(true),
+            accessibility_trusted: Cell::new(true),
             mission_control_active: Cell::new(false),
             activate_on_hotkey_release: Cell::new(
                 config.settings.ui.mission_control.activate_on_hotkey_release,
@@ -425,6 +451,9 @@ impl Input {
         // One reusable hold timer, rearmed only when the deadline changes.
         let mut hold_timer = Timer::manual();
         let mut armed = None;
+        let mut accessibility_timer =
+            Timer::repeating(ACCESSIBILITY_CHECK_INTERVAL, ACCESSIBILITY_CHECK_INTERVAL)
+                .with_tolerance(ACCESSIBILITY_CHECK_TOLERANCE);
         loop {
             let hold_deadline = this.gesture_filter.borrow().hold_deadline();
             if hold_deadline != armed {
@@ -447,6 +476,17 @@ impl Input {
                     if this.tap.borrow().is_none() && this.desired_event_mask() != 0 => {
                     this.rebuild_event_tap_mask_if_needed(&recovery_tx);
                     if this.tap.borrow().is_some() { this.reconcile_after_tap_reenabled(); }
+                }
+                Some(()) = accessibility_timer.next() => {
+                    let trusted = crate::sys::accessibility::ax_is_trusted();
+                    if this.on_accessibility_check(trusted, &recovery_tx)
+                        == AccessibilityCheck::Revoked
+                    {
+                        // Exit code 1 makes launchd restart Rift, which then waits
+                        // for the permission at startup.
+                        error!("Accessibility permission was revoked; exiting");
+                        std::process::exit(1);
+                    }
                 }
                 maybe_recovery = recovery_rx.recv() => {
                     let Some(recovery) = maybe_recovery else { break };
@@ -2093,6 +2133,35 @@ mod tests {
         input.mission_control_active.set(false);
         assert!(input.on_event(CGEventType::ScrollWheel, &event, None));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn revoked_accessibility_keeps_the_event_tap_down() {
+        let (input, _, _) = input();
+        assert_ne!(input.desired_event_mask(), 0);
+        input.accessibility_trusted.set(false);
+        assert_eq!(input.desired_event_mask(), 0);
+    }
+
+    #[test]
+    fn accessibility_check_tears_the_tap_down_only_when_revoked() {
+        let (input, _, _) = input();
+        let (recovery_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let installed = input.desired_event_mask();
+        input.event_mask.set(installed);
+
+        assert_eq!(
+            input.on_accessibility_check(true, &recovery_tx),
+            AccessibilityCheck::Trusted
+        );
+        assert_eq!(input.event_mask.get(), installed);
+
+        assert_eq!(
+            input.on_accessibility_check(false, &recovery_tx),
+            AccessibilityCheck::Revoked
+        );
+        assert_eq!(input.event_mask.get(), 0);
+        assert!(input.tap.borrow().is_none());
     }
 
     #[test]

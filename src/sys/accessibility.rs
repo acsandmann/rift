@@ -105,7 +105,7 @@ fn ax_is_trusted_with_options(prompt: bool) -> bool {
 }
 
 #[inline]
-fn ax_is_trusted() -> bool { ax_is_trusted_with_options(false) }
+pub(crate) fn ax_is_trusted() -> bool { ax_is_trusted_with_options(false) }
 
 fn permission_instructions(is_macos_27_3: bool) -> &'static str {
     if is_macos_27_3 {
