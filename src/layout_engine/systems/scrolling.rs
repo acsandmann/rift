@@ -1058,6 +1058,11 @@ impl LayoutState {
                 .is_some_and(|bookmark| self.restore(bookmark))
     }
 
+    fn active_column_width(&self) -> Option<f64> {
+        let column = self.arrangement.columns.get(self.arrangement.active_column)?;
+        self.geometry.as_ref()?.column(column.id).map(|c| c.width)
+    }
+
     fn prepare_geometry(
         &mut self,
         settings: &ScrollingLayoutSettings,
@@ -1069,23 +1074,6 @@ impl LayoutState {
     ) {
         let same_constraints =
             self.geometry.as_ref().is_some_and(|g| g.has_constraints(constraints, revision));
-        if let Some(g) = self.geometry.as_mut()
-            && g.screen == screen
-            && g.gaps == *gaps
-            && (same_constraints
-                || (!settings.preserve_window_sizes && g.same_projected_constraints(constraints)))
-        {
-            if !same_constraints {
-                // Edits may introduce a member before the next engine projection.
-                g.constraints.clone_from(constraints);
-            }
-            g.constraint_revision = revision;
-            return;
-        }
-        if self.camera.restored_view.is_none() {
-            self.camera.restored_view = self.bookmark();
-        }
-        let initial = matches!(self.camera.viewport, Viewport::Uninitialized);
         if settings.preserve_window_sizes {
             let tiling = compute_tiling_area(screen, gaps);
             for column in &mut self.arrangement.columns {
@@ -1107,6 +1095,24 @@ impl LayoutState {
                 }
             }
         }
+        if let Some(g) = self.geometry.as_mut()
+            && g.screen == screen
+            && g.gaps == *gaps
+            && (same_constraints
+                || (!settings.preserve_window_sizes && g.same_projected_constraints(constraints)))
+        {
+            if !same_constraints {
+                // Edits may introduce a member before the next engine projection.
+                g.constraints.clone_from(constraints);
+            }
+            g.constraint_revision = revision;
+            return;
+        }
+        let old_active_width = self.active_column_width();
+        if self.camera.restored_view.is_none() {
+            self.camera.restored_view = self.bookmark();
+        }
+        let initial = matches!(self.camera.viewport, Viewport::Uninitialized);
         let mut snapshot = self.geometry.take().map(|g| g.constraints).unwrap_or_default();
         if !same_constraints {
             snapshot.clone_from(constraints);
@@ -1131,6 +1137,15 @@ impl LayoutState {
                 self.reveal(settings);
             }
             self.camera.viewport = Viewport::Static(self.camera.viewport.offset());
+        } else if old_active_width
+            .zip(self.active_column_width())
+            .is_some_and(|(old, new)| (old - new).abs() > f64::EPSILON)
+            && !matches!(self.camera.viewport, Viewport::Gesture(_))
+            && !self.arrangement.columns.get(self.arrangement.active_column).is_some_and(|c| {
+                c.windows().any(|wid| self.arrangement.fullscreen.contains_key(wid))
+            })
+        {
+            self.reveal(settings);
         }
     }
 
@@ -1340,6 +1355,24 @@ impl ScrollingLayoutSystem {
             self.settings.min_column_width_ratio,
             self.settings.max_column_width_ratio,
         )
+    }
+
+    pub(in crate::layout_engine) fn insert_with_constraints(
+        &mut self,
+        layout: LayoutId,
+        wid: WindowId,
+        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
+        revision: Option<u64>,
+    ) {
+        if let Some(state) = self.layouts.get_mut(layout)
+            && state.arrangement.locate(wid).is_none()
+            && let Some(g) = state.geometry.as_mut()
+            && !g.has_constraints(constraints, revision)
+        {
+            g.constraints.clone_from(constraints);
+            g.constraint_revision = revision;
+        }
+        self.insert(layout, wid);
     }
 
     fn insert(&mut self, layout: LayoutId, wid: WindowId) {
@@ -2934,5 +2967,21 @@ pub(crate) mod tests {
         );
         system.update(WindowChange::Add(layout, wid(3), None));
         assert_ne!(system.container_tree(layout).children[1].node_id, 42);
+    }
+
+    #[test]
+    fn active_column_growth_from_constraints_keeps_right_edge_in_view() {
+        let mut f = Fixture::new(2);
+        f.select(2);
+        f.system.finish_viewport(f.layout);
+        f.constraints.insert(wid(2), WindowLayoutConstraints {
+            is_resizable: true,
+            min_width: 750.0,
+            ..Default::default()
+        });
+        f.prepare();
+        let frame = f.frame(2);
+        assert_eq!(frame.size.width, 750.0);
+        assert_eq!(frame.max().x, f.screen.max().x);
     }
 }
