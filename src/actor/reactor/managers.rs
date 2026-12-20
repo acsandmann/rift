@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGRect;
 use rift_protocol::StackInfo;
@@ -18,6 +19,7 @@ use crate::common::config::{DragDropSettings, LayoutMode};
 use crate::layout_engine::LayoutEngine;
 use crate::layout_engine::engine::GroupContainerInfo;
 use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
+use crate::model::virtual_workspace::VirtualWorkspaceId;
 use crate::sys::geometry::Round;
 use crate::sys::screen::SpaceId;
 
@@ -119,16 +121,32 @@ pub struct WindowInventoryManager {
     pub pending: HashSet<pid_t>,
 }
 
+const AUTO_SWITCH_ROLLBACK_WINDOW: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AutoSwitchRollback {
+    pub switched_space: SpaceId,
+    pub from_workspace: VirtualWorkspaceId,
+    pub to_workspace: VirtualWorkspaceId,
+    pub previous_workspace: Option<VirtualWorkspaceId>,
+    pub departing_window: WindowId,
+    pub departing_space: SpaceId,
+    pub at: Instant,
+}
+
 /// Manages workspace switching state
+#[derive(Default)]
 pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
     pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
+    auto_rollback: Option<AutoSwitchRollback>,
 }
 
 impl WorkspaceSwitchManager {
     pub fn start_workspace_switch(&mut self, space: SpaceId, origin: WorkspaceSwitchOrigin) {
         self.active_workspace_switch = Some(space);
         self.pending_workspace_switch_origin = Some(origin);
+        self.auto_rollback = None;
     }
 
     pub fn manual_switch_in_progress(&self) -> bool {
@@ -137,6 +155,34 @@ impl WorkspaceSwitchManager {
 
     pub fn mark_workspace_switch_inactive(&mut self) {
         self.pending_workspace_switch_origin = None;
+    }
+
+    pub(super) fn record_auto_rollback(&mut self, rollback: AutoSwitchRollback) {
+        self.auto_rollback = Some(rollback);
+    }
+
+    pub(super) fn clear_auto_rollback(&mut self) { self.auto_rollback = None; }
+
+    pub(super) fn take_matching_rollback(
+        &mut self,
+        window: Option<WindowId>,
+        pid: Option<pid_t>,
+    ) -> Option<AutoSwitchRollback> {
+        let record = self.auto_rollback?;
+        if record.at.elapsed() > AUTO_SWITCH_ROLLBACK_WINDOW {
+            self.auto_rollback = None;
+            return None;
+        }
+        let matches = window.is_some_and(|wid| wid == record.departing_window)
+            || pid.is_some_and(|pid| pid == record.departing_window.pid);
+        matches.then(|| self.auto_rollback.take()).flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_auto_rollback(&mut self) {
+        if let Some(record) = self.auto_rollback.as_mut() {
+            record.at -= AUTO_SWITCH_ROLLBACK_WINDOW + Duration::from_millis(50);
+        }
     }
 }
 

@@ -511,10 +511,7 @@ impl Reactor {
                 haptics_enabled: config.settings.drag_drop.haptics_enabled,
                 deferred_layouts: Vec::new(),
             },
-            workspace_switch_manager: managers::WorkspaceSwitchManager {
-                active_workspace_switch: None,
-                pending_workspace_switch_origin: None,
-            },
+            workspace_switch_manager: managers::WorkspaceSwitchManager::default(),
             record,
             channels: managers::Channels {
                 input_tx: None,
@@ -570,6 +567,7 @@ impl Reactor {
         }
         self.space_state.revision = revision;
         self.space_state.authoritative = false;
+        self.workspace_switch_manager.clear_auto_rollback();
         self.drag_manager.reset();
         self.defer_window_inventory_refresh();
     }
@@ -1362,11 +1360,13 @@ impl Reactor {
         if matches!(event, Event::FocusInput) {
             self.focus_input();
             self.suppress_auto_workspace_switch_until_input = false;
+            self.workspace_switch_manager.clear_auto_rollback();
             return;
         }
         self.expire_focus(Instant::now());
         if matches!(event, Event::KeyboardInput) {
             self.suppress_auto_workspace_switch_until_input = false;
+            self.workspace_switch_manager.clear_auto_rollback();
             self.record.on_event(&event);
             return;
         }
@@ -1497,6 +1497,9 @@ impl Reactor {
         ) {
             self.suppress_auto_workspace_switch_until_input = false;
         }
+        if matches!(event, Event::MouseUp(_) | Event::Command(_)) {
+            self.workspace_switch_manager.clear_auto_rollback();
+        }
 
         match event {
             Event::TopologyInvalidated(revision) => {
@@ -1506,12 +1509,14 @@ impl Reactor {
             Event::SystemWoke => {
                 self.drag_manager.reset();
                 self.suppress_auto_workspace_switch_until_input = true;
+                self.workspace_switch_manager.clear_auto_rollback();
                 changes.refresh_notifications = true;
                 return Ok(());
             }
             Event::SessionDidBecomeActive => {
                 self.focus_input();
                 self.suppress_auto_workspace_switch_until_input = true;
+                self.workspace_switch_manager.clear_auto_rollback();
                 return Ok(());
             }
             _ => {}
@@ -4871,11 +4876,18 @@ impl Reactor {
             LayoutEvent::WindowRemoved(window) => Some(window),
             _ => None,
         };
+        let departed_window =
+            removed.or(suspended.filter(|&w| self.windows.is_temporarily_unavailable(w)));
+        let departed_pid = match event {
+            LayoutEvent::AppClosed(pid) => Some(pid),
+            _ => None,
+        };
         let removes_assignment =
             removed.is_some_and(|window| self.windows.workspace_for_window(window).is_some());
-        let focus_desktop = removed.is_some_and(|window| {
-            self.layout_manager.layout_engine.focused_window() == Some(window)
-        });
+        let focus_desktop =
+            self.layout_manager.layout_engine.focused_window().is_some_and(|focused| {
+                departed_window == Some(focused) || departed_pid == Some(focused.pid)
+            });
         self.prepare_refocus_before_removal(&event);
         let admitted = match &event {
             LayoutEvent::WindowAdded(_, wid) => Some(*wid),
@@ -4959,6 +4971,11 @@ impl Reactor {
                 changes.arrange(Some(request.space), Presentation::WorkspaceSwitch);
             }
             self.reconcile_layout_response(changes, response, None);
+        }
+        if (departed_window.is_some() || departed_pid.is_some())
+            && self.maybe_rollback_auto_workspace_switch(changes, departed_window, departed_pid)
+        {
+            return;
         }
         if focus_desktop {
             changes.desktop_focus = self.workspace_command_space();
@@ -5335,6 +5352,7 @@ impl Reactor {
         }
 
         debug!(?workspace, pid, "Auto-switching to focused window's workspace");
+        let rollback = self.capture_auto_switch_rollback(space, workspace, window);
         self.store_current_floating_positions(space);
         self.workspace_switch_manager
             .start_workspace_switch(space, WorkspaceSwitchOrigin::Auto);
@@ -5344,9 +5362,134 @@ impl Reactor {
             workspace,
             Some(window),
         );
+        if response.changed
+            && let Some(rollback) = rollback
+        {
+            self.workspace_switch_manager.record_auto_rollback(rollback);
+        }
         changes.workspace_changed(space);
         changes.arrange(Some(space), Presentation::WorkspaceSwitch);
         self.reconcile_layout_response(changes, response, None);
+        true
+    }
+
+    fn capture_auto_switch_rollback(
+        &self,
+        space: SpaceId,
+        to_workspace: crate::model::virtual_workspace::VirtualWorkspaceId,
+        activated: WindowId,
+    ) -> Option<managers::AutoSwitchRollback> {
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        let from_workspace = workspaces.active_workspace(space)?;
+        let is_departing = |wid: WindowId| {
+            wid != activated
+                && self.windows.contains_window(wid)
+                && !self.windows.is_temporarily_unavailable(wid)
+        };
+        let departing_window = self
+            .layout_manager
+            .layout_engine
+            .focused_window()
+            .filter(|&wid| {
+                is_departing(wid) && self.windows.workspace_for_window(wid) != Some(to_workspace)
+            })
+            .or_else(|| {
+                workspaces
+                    .last_focused_window(space, from_workspace)
+                    .filter(|&wid| is_departing(wid))
+            })?;
+        let departing_space = self
+            .assigned_space_for_window_id(departing_window)
+            .or_else(|| self.best_space_for_window_id(departing_window))?;
+        Some(managers::AutoSwitchRollback {
+            switched_space: space,
+            from_workspace,
+            to_workspace,
+            previous_workspace: workspaces.last_workspace(space),
+            departing_window,
+            departing_space,
+            at: Instant::now(),
+        })
+    }
+
+    fn maybe_rollback_auto_workspace_switch(
+        &mut self,
+        changes: &mut Changes,
+        departed_window: Option<WindowId>,
+        departed_pid: Option<pid_t>,
+    ) -> bool {
+        let Some(record) = self
+            .workspace_switch_manager
+            .take_matching_rollback(departed_window, departed_pid)
+        else {
+            return false;
+        };
+        if self.refreshes_blocked()
+            || self.is_in_drag()
+            || self.is_mission_control_active()
+            || !self.is_space_active(record.switched_space)
+        {
+            return false;
+        }
+
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        if workspaces.active_workspace(record.switched_space) != Some(record.to_workspace)
+            || workspaces.workspace_space(record.from_workspace) != Some(record.switched_space)
+        {
+            return false;
+        }
+
+        let switch_back_target = (record.switched_space == record.departing_space
+            && workspaces.settings.enabled
+            && workspaces.settings.switch_back_when_empty
+            && !self.windows.workspace_has_active_window(record.from_workspace))
+        .then_some(record.previous_workspace)
+        .flatten()
+        .filter(|&prev| {
+            workspaces.workspace_space(prev) == Some(record.switched_space)
+                && self.windows.workspace_has_active_window(prev)
+        });
+
+        let (target_ws, restored_prev) = match switch_back_target {
+            Some(prev) if prev == record.to_workspace => return false,
+            Some(prev) => (prev, Some(record.from_workspace)),
+            None => (record.from_workspace, record.previous_workspace),
+        };
+
+        debug!(
+            space = ?record.switched_space,
+            target = ?target_ws,
+            from = ?record.from_workspace,
+            to = ?record.to_workspace,
+            departing = ?record.departing_window,
+            "Rolling back auto workspace switch after departing window left"
+        );
+        self.cancel_focus();
+        changes.focus = None;
+        self.store_current_floating_positions(record.switched_space);
+        self.workspace_switch_manager
+            .start_workspace_switch(record.switched_space, WorkspaceSwitchOrigin::Auto);
+        let response = self.layout_manager.layout_engine.activate_workspace(
+            &mut self.windows,
+            record.switched_space,
+            target_ws,
+            None,
+        );
+        self.layout_manager
+            .layout_engine
+            .workspaces_mut()
+            .set_last_workspace(record.switched_space, restored_prev);
+        changes.workspace_changed(record.switched_space);
+        changes.arrange(Some(record.switched_space), Presentation::WorkspaceSwitch);
+
+        if record.switched_space != record.departing_space
+            && self.is_space_active(record.departing_space)
+        {
+            self.activate_display_context(changes, record.departing_space);
+            changes.fallback_focus = Some((record.departing_space, None));
+        } else {
+            self.reconcile_layout_response(changes, response, None);
+        }
         true
     }
 
@@ -5655,13 +5798,10 @@ impl Reactor {
     }
 
     fn focus_desktop_if_active_workspace_empty(&mut self, space: SpaceId) -> bool {
+        let active_workspace =
+            self.layout_manager.layout_engine.workspaces().active_workspace(space);
         if !self.is_space_active(space)
-            || !self
-                .layout_manager
-                .layout_engine
-                .workspaces()
-                .windows_in_active_workspace(&self.windows, space)
-                .is_empty()
+            || active_workspace.is_none_or(|ws| self.windows.workspace_has_active_window(ws))
         {
             return false;
         }

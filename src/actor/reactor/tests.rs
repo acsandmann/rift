@@ -5978,6 +5978,295 @@ fn successor_of_a_gone_window_does_not_switch_workspace() {
 }
 
 #[test]
+fn auto_switch_rollback_lifecycle_on_activation_before_close() {
+    #[derive(Clone, Copy, Debug)]
+    enum Departure {
+        NativeClose,
+        AxDestroy,
+        AxInvalidated,
+        AppTerminated,
+        Minimized,
+        SameAppNativeFocus,
+    }
+
+    let _guard = DesktopFocusTestGuard::new(true);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+
+    let focus_on = |apps: &mut Apps, reactor: &mut Reactor, wid: WindowId| {
+        reactor.handle_event(Event::ApplicationGloballyActivated(wid.pid));
+        apps.simulate_until_quiet(reactor);
+        reactor.handle_event(Event::WindowServerFocusChanged(wid, space, None));
+        apps.simulate_until_quiet(reactor);
+    };
+
+    // 1. All departure paths roll back, preserve history, focus desktop, suppress follow-ups,
+    //    and still allow intentional switches after user input.
+    for departure in [
+        Departure::NativeClose,
+        Departure::AxDestroy,
+        Departure::AxInvalidated,
+        Departure::AppTerminated,
+        Departure::Minimized,
+        Departure::SameAppNativeFocus,
+    ] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(3);
+        let [ws0, ws1, ws2] = [0, 1, 2].map(|i| reactor.test_workspace(space, i));
+        let same_app = matches!(departure, Departure::SameAppNativeFocus);
+        if same_app {
+            apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 2, make_windows(2));
+            apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 3, make_windows(1));
+        } else {
+            for pid in [1, 2, 3] {
+                apps.make_app_and_settle_on_screen(
+                    &mut reactor,
+                    screen,
+                    space,
+                    pid,
+                    make_windows(1),
+                );
+            }
+        }
+        let fallback = WindowId::new(if same_app { 2 } else { 1 }, 1);
+        let closing = WindowId::new(2, if same_app { 2 } else { 1 });
+        let safari = WindowId::new(3, 1);
+
+        assert!(reactor.assign_test_window_to_workspace(space, fallback, ws0));
+        assert!(reactor.assign_test_window_to_workspace(space, closing, ws1));
+        assert!(reactor.assign_test_window_to_workspace(space, safari, ws2));
+
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(2));
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        apps.simulate_until_quiet(&mut reactor);
+        focus_on(&mut apps, &mut reactor, closing);
+
+        // User initiates close (Cmd+W/Cmd+Q); macOS activates fallback before closing disappears.
+        reactor.handle_event(Event::KeyboardInput);
+        if same_app {
+            reactor.handle_event(Event::WindowServerFocusChanged(fallback, space, None));
+        } else {
+            reactor.handle_event(Event::ApplicationGloballyActivated(fallback.pid));
+            apps.simulate_until_quiet(&mut reactor);
+        }
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
+            Some(ws0),
+            "{departure:?}"
+        );
+
+        let closing_wsid = reactor.test_window_server_id(closing);
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|d| d.borrow_mut().clear());
+        reactor.handle_event(Event::WindowServerHidden(closing_wsid));
+        match departure {
+            Departure::NativeClose | Departure::SameAppNativeFocus => {
+                reactor.handle_event(Event::WindowClosed(closing_wsid));
+            }
+            Departure::AxDestroy => reactor.handle_event(Event::WindowDestroyed(closing)),
+            Departure::AxInvalidated => reactor.handle_event(Event::WindowInvalidated(
+                closing,
+                WindowInvalidationSource::AxDestroyedNotification,
+            )),
+            Departure::AppTerminated => {
+                reactor.handle_event(Event::ApplicationThreadTerminated(closing.pid));
+            }
+            Departure::Minimized => reactor.handle_event(Event::WindowMinimized(closing)),
+        }
+
+        let ws = reactor.layout_manager.layout_engine.workspaces();
+        assert_eq!(ws.active_workspace(space), Some(ws1), "{departure:?}");
+        assert_eq!(ws.last_workspace(space), Some(ws2), "{departure:?}");
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|d| assert_eq!(d.borrow().len(), 1));
+        assert!(reactor.suppress_auto_workspace_switch_until_input);
+
+        // Follow-up activation without input stays suppressed; explicit input switches cleanly.
+        reactor.handle_event(Event::ApplicationGloballyActivated(safari.pid));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
+            Some(ws1),
+            "{departure:?}"
+        );
+
+        reactor.handle_event(Event::FocusInput);
+        reactor.handle_event(Event::ApplicationGloballyActivated(fallback.pid));
+        apps.simulate_until_quiet(&mut reactor);
+        if same_app {
+            reactor.handle_event(Event::WindowServerFocusChanged(fallback, space, None));
+        }
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
+            Some(ws0),
+            "{departure:?}"
+        );
+    }
+
+    // 2. Non-empty workspace rolls back and focuses survivor; post-switch input, unrelated
+    //    background closes, and expired windows do not falsely roll back.
+    for case in [
+        "survivor",
+        "background_close",
+        "typed_after_switch",
+        "expired",
+    ] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+        let [ws0, ws1] = [0, 1].map(|i| reactor.test_workspace(space, i));
+        for pid in [1, 2, 3] {
+            apps.make_app_and_settle_on_screen(&mut reactor, screen, space, pid, make_windows(1));
+        }
+        let (kitty, find_my, other) =
+            (WindowId::new(1, 1), WindowId::new(2, 1), WindowId::new(3, 1));
+        assert!(reactor.assign_test_window_to_workspace(space, kitty, ws0));
+        assert!(reactor.assign_test_window_to_workspace(space, find_my, ws1));
+        assert!(reactor.assign_test_window_to_workspace(space, other, ws1));
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        apps.simulate_until_quiet(&mut reactor);
+        focus_on(&mut apps, &mut reactor, find_my);
+
+        let (raise_tx, mut raise_rx) = actor::channel();
+        reactor.focus_plans = Some(raise_tx);
+        reactor.handle_event(Event::ApplicationGloballyActivated(kitty.pid));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
+            Some(ws0),
+            "{case}"
+        );
+        while raise_rx.try_recv().is_ok() {}
+
+        match case {
+            "typed_after_switch" => reactor.handle_event(Event::KeyboardInput),
+            "expired" => reactor.workspace_switch_manager.expire_auto_rollback(),
+            _ => {}
+        }
+
+        let closing = if case == "background_close" {
+            other
+        } else {
+            find_my
+        };
+        let wsid = reactor.test_window_server_id(closing);
+        reactor.handle_event(Event::WindowClosed(wsid));
+
+        let expected = if case == "survivor" { ws1 } else { ws0 };
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
+            Some(expected),
+            "{case}"
+        );
+        if case == "survivor" {
+            assert_eq!(
+                next_raise(&mut raise_rx).focus_window.map(|(w, _)| w),
+                Some(other)
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_switch_rollback_honors_switch_back_when_empty_and_cross_display() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+
+    // 1. switch_back_when_empty = true: jump to true previous workspace (ws2) rather than empty
+    //    ws1 or spurious ws0, or stay on ws0 when ws0 was already the true previous workspace.
+    for (prev_idx, expected_idx) in [(2usize, 2usize), (0usize, 0usize)] {
+        let settings: crate::common::config::VirtualWorkspaceSettings =
+            toml::from_str("switch_back_when_empty = true\ndefault_workspace_count = 3").unwrap();
+        let mut reactor = test_reactor_with_workspace_settings(&settings);
+        let mut apps = Apps::new();
+        for pid in [1, 2, 3] {
+            apps.make_app_and_settle_on_screen(&mut reactor, screen, space, pid, make_windows(1));
+        }
+        let [ws0, ws1, ws2] = [0, 1, 2].map(|i| reactor.test_workspace(space, i));
+        let (kitty, find_my, safari) =
+            (WindowId::new(1, 1), WindowId::new(2, 1), WindowId::new(3, 1));
+        assert!(reactor.assign_test_window_to_workspace(space, kitty, ws0));
+        assert!(reactor.assign_test_window_to_workspace(space, find_my, ws1));
+        assert!(reactor.assign_test_window_to_workspace(space, safari, ws2));
+
+        for idx in [prev_idx, 1] {
+            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(idx));
+            apps.simulate_until_quiet(&mut reactor);
+        }
+        reactor.handle_event(Event::ApplicationGloballyActivated(find_my.pid));
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::WindowServerFocusChanged(find_my, space, None));
+        apps.simulate_until_quiet(&mut reactor);
+
+        reactor.handle_event(Event::ApplicationGloballyActivated(kitty.pid));
+        apps.simulate_until_quiet(&mut reactor);
+        let find_my_wsid = reactor.test_window_server_id(find_my);
+        reactor.handle_event(Event::WindowClosed(find_my_wsid));
+
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(expected_idx as u64),
+            "prev_idx={prev_idx}"
+        );
+    }
+
+    // 2. Cross-display race: closing a window on left display after macOS activates a parked
+    //    window on right display rolls back right display AND focuses left display's survivor.
+    let mut settings = crate::common::config::VirtualWorkspaceSettings::default();
+    settings.mode = crate::common::config::WorkspaceMode::PerDisplay;
+    settings.default_workspace_count = 2;
+    let (mut apps, mut reactor, left, right) = two_displays(settings);
+
+    for (pid, x) in [(2, 500.), (3, 1100.), (4, 1500.)] {
+        let mut info = make_windows(1).pop().unwrap();
+        info.frame = CGRect::new(CGPoint::new(x, 100.), CGSize::new(500., 500.));
+        apps.make_app_and_settle(&mut reactor, pid, vec![info]);
+    }
+    let (left_ws0, right_ws0, right_ws1) = (
+        reactor.test_workspace(left, 0),
+        reactor.test_workspace(right, 0),
+        reactor.test_workspace(right, 1),
+    );
+    let (left_closing, left_survivor, right_visible, right_parked) = (
+        WindowId::new(1, 1),
+        WindowId::new(2, 1),
+        WindowId::new(3, 1),
+        WindowId::new(4, 1),
+    );
+    assert!(reactor.assign_test_window_to_workspace(left, left_closing, left_ws0));
+    assert!(reactor.assign_test_window_to_workspace(left, left_survivor, left_ws0));
+    assert!(reactor.assign_test_window_to_workspace(right, right_visible, right_ws0));
+    assert!(reactor.assign_test_window_to_workspace(right, right_parked, right_ws1));
+    apps.simulate_until_quiet(&mut reactor);
+
+    reactor.handle_event(Event::ApplicationGloballyActivated(left_closing.pid));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::WindowServerFocusChanged(left_closing, left, None));
+    apps.simulate_until_quiet(&mut reactor);
+
+    let (raise_tx, mut raise_rx) = actor::channel();
+    reactor.focus_plans = Some(raise_tx);
+    reactor.handle_event(Event::KeyboardInput);
+    reactor.handle_event(Event::ApplicationGloballyActivated(right_parked.pid));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(
+        reactor.layout_manager.layout_engine.workspaces().active_workspace(right),
+        Some(right_ws1)
+    );
+    while raise_rx.try_recv().is_ok() {}
+
+    let left_closing_wsid = reactor.test_window_server_id(left_closing);
+    reactor.handle_event(Event::WindowClosed(left_closing_wsid));
+
+    assert_eq!(
+        reactor.layout_manager.layout_engine.workspaces().active_workspace(right),
+        Some(right_ws0)
+    );
+    assert_eq!(reactor.raw_command_space(), Some(left));
+    assert_eq!(
+        next_raise(&mut raise_rx).focus_window.map(|(w, _)| w),
+        Some(left_survivor)
+    );
+}
+
+#[test]
 fn native_focus_race_waits_for_new_window_activation() {
     let (mut apps, mut reactor) = test_context();
     let (raise_tx, mut raise_rx) = actor::channel();

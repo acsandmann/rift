@@ -1293,6 +1293,12 @@ impl WorkspaceStore {
         self.active_workspace_per_space.get(&space)?.previous
     }
 
+    pub fn set_last_workspace(&mut self, space: SpaceId, previous: Option<VirtualWorkspaceId>) {
+        if let Some(activation) = self.active_workspace_per_space.get_mut(&space) {
+            activation.previous = previous;
+        }
+    }
+
     pub fn active_workspace(&self, space: SpaceId) -> Option<VirtualWorkspaceId> {
         self.active_workspace_per_space.get(&space)?.current
     }
