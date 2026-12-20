@@ -32,7 +32,7 @@ use crate::sys::event;
 use crate::sys::executor::Executor;
 use crate::sys::geometry::SameAs;
 use crate::sys::observer::Observer;
-use crate::sys::process::ProcessInfo;
+use crate::sys::process::{ProcessInfo, ProcessSerialNumber};
 use crate::sys::window_server::{self, WindowServerId, WindowServerInfo};
 
 const kAXApplicationActivatedNotification: &str = "AXApplicationActivated";
@@ -286,6 +286,8 @@ fn decode_notification_data(
 
 #[derive(Clone)]
 pub struct AppThreadHandle {
+    // Set on the handle sent to the reactor at registration.
+    registered_psn: Option<ProcessSerialNumber>,
     requests_tx: actor::Sender<Request>,
     interactive_frames: InteractiveFrameQueue,
     frame_authority: FrameAuthority,
@@ -448,9 +450,17 @@ pub struct WindowInventoryToken {
 }
 
 impl AppThreadHandle {
+    pub(crate) fn registered_psn(&self) -> Option<ProcessSerialNumber> {
+        if self.requests_tx.is_closed() {
+            return None;
+        }
+        self.registered_psn
+    }
+
     pub(crate) fn new_for_test(requests_tx: actor::Sender<Request>) -> Self {
         AppThreadHandle {
             requests_tx,
+            registered_psn: None,
             interactive_frames: Default::default(),
             frame_authority: Default::default(),
         }
@@ -461,6 +471,7 @@ impl AppThreadHandle {
         (
             Self {
                 requests_tx,
+                registered_psn: None,
                 interactive_frames: Default::default(),
                 frame_authority: Default::default(),
             },
@@ -2898,6 +2909,8 @@ pub(crate) async fn run_app(
         tx_store,
     };
 
+    let mut handle = handle;
+    handle.registered_psn = Some(process_info.psn);
     state.run(info, handle, requests_rx, notifications_rx).await;
 }
 
@@ -3454,6 +3467,17 @@ mod tests {
     use crate::layout_engine::LayoutCommand;
     use crate::sys::screen::SpaceId;
     use crate::sys::window_server::WindowServerId;
+
+    #[test]
+    fn registered_psn_expires_with_the_app_thread() {
+        let (mut handle, rx) = super::AppThreadHandle::channel();
+        assert!(handle.registered_psn().is_none());
+        handle.registered_psn = Some(Default::default());
+        let registered = handle.clone();
+        assert!(registered.registered_psn().is_some());
+        drop(rx);
+        assert!(registered.registered_psn().is_none());
+    }
 
     #[test]
     fn inventory_selection_keeps_the_canonical_handle_without_merging_other_windows() {

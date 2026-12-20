@@ -644,14 +644,36 @@ fn is_desktop_background_on(screen_frame: CGRect, layer: i32, frame: CGRect) -> 
 }
 
 #[cfg(not(test))]
-fn try_focus_desktop(screen_frame: CGRect, id: i64) -> bool {
+fn try_focus_desktop(
+    screen_frame: CGRect,
+    id: i64,
+    registered_psn: &impl Fn(pid_t) -> Option<ProcessSerialNumber>,
+) -> bool {
     let Some(wsid) = u32::try_from(id).ok().map(WindowServerId::new) else {
         return false;
     };
     get_window(wsid).is_some_and(|info| {
-        is_desktop_background_on(screen_frame, info.layer, info.frame)
-            && make_key_window(info.pid, wsid).is_ok()
+        if !is_desktop_background_on(screen_frame, info.layer, info.frame) {
+            return false;
+        }
+        let psn = desktop_psn(ProcessSerialNumber::for_pid(info.pid), || {
+            registered_psn(info.pid)
+        });
+        psn.is_some_and(|psn| make_key_window_with_psn(psn, wsid, || true).is_ok())
     })
+}
+
+// GetProcessForPID can return procNotFound for a still-running Finder.
+// Resolve the PSN before sending any focus events so we never replay a partial request.
+fn desktop_psn(
+    lookup: Result<ProcessSerialNumber, CGError>,
+    registered: impl FnOnce() -> Option<ProcessSerialNumber>,
+) -> Option<ProcessSerialNumber> {
+    match lookup {
+        Ok(psn) => Some(psn),
+        Err(CGError(-600)) => registered(),
+        Err(_) => None,
+    }
 }
 
 /// Focus the desktop background of `screen`.
@@ -659,8 +681,16 @@ fn try_focus_desktop(screen_frame: CGRect, id: i64) -> bool {
 /// `SLSManagedDisplaysCopyRoleWindows` can misattribute or omit per-display desktop
 /// windows across multiple displays, so query all displays and match by frame,
 /// falling back to Finder's on-screen desktop icon window on `screen`.
-#[cfg(not(test))]
 pub fn focus_desktop_window(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> bool {
+    focus_desktop_with_registered_psn(screen, all_screens, |_| None)
+}
+
+#[cfg(not(test))]
+pub(crate) fn focus_desktop_with_registered_psn(
+    screen: &ScreenInfo,
+    all_screens: &[ScreenInfo],
+    registered_psn: impl Fn(pid_t) -> Option<ProcessSerialNumber>,
+) -> bool {
     let role_focused = screen.display_uuid_opt().is_some() && {
         let uuids: Vec<_> = all_screens
             .iter()
@@ -679,9 +709,10 @@ pub fn focus_desktop_window(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> 
             })
             .is_some_and(|ptr| {
                 let windows = unsafe { CFRetained::from_raw(ptr) };
-                windows
-                    .iter()
-                    .any(|n| n.as_i64().is_some_and(|id| try_focus_desktop(screen.frame, id)))
+                windows.iter().any(|n| {
+                    n.as_i64()
+                        .is_some_and(|id| try_focus_desktop(screen.frame, id, &registered_psn))
+                })
             })
         }
     };
@@ -699,7 +730,7 @@ pub fn focus_desktop_window(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> 
     .any(|entry| {
         get_num(&entry, unsafe { kCGWindowLayer }) == Some(desktop_layer)
             && get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber })
-                .is_some_and(|id| try_focus_desktop(screen.frame, id))
+                .is_some_and(|id| try_focus_desktop(screen.frame, id, &registered_psn))
     })
 }
 
@@ -710,7 +741,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub fn focus_desktop_window(screen: &ScreenInfo, _all_screens: &[ScreenInfo]) -> bool {
+pub(crate) fn focus_desktop_with_registered_psn(
+    screen: &ScreenInfo,
+    _all_screens: &[ScreenInfo],
+    _registered_psn: impl Fn(pid_t) -> Option<ProcessSerialNumber>,
+) -> bool {
     let Some(display_uuid) = screen.display_uuid_opt() else {
         return false;
     };
@@ -1170,6 +1205,14 @@ pub(crate) fn make_key_window_while(
     wsid: WindowServerId,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
+    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, authorized)
+}
+
+fn make_key_window_with_psn(
+    psn: ProcessSerialNumber,
+    wsid: WindowServerId,
+    authorized: impl Fn() -> bool,
+) -> Result<(), CGError> {
     #[allow(non_upper_case_globals)]
     const kCPSUserGenerated: u32 = 0x200;
 
@@ -1182,8 +1225,6 @@ pub(crate) fn make_key_window_while(
 
     let mut event2 = event1;
     event2[0x08] = 0x02;
-
-    let psn = ProcessSerialNumber::for_pid(pid)?;
 
     unsafe {
         if authorized() {
@@ -1225,6 +1266,15 @@ mod tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::{SLSWindowTags, WindowServerId, is_desktop_background_on, key_window_in_z_order};
+
+    #[test]
+    fn desktop_psn_only_uses_registration_for_proc_not_found() {
+        use super::{CGError, desktop_psn};
+        assert!(desktop_psn(Ok(Default::default()), || panic!("live lookup succeeded")).is_some());
+        assert!(desktop_psn(Err(CGError(-600)), || Some(Default::default())).is_some());
+        assert!(desktop_psn(Err(CGError(-600)), || None).is_none());
+        assert!(desktop_psn(Err(CGError(-50)), || panic!("unrelated error")).is_none());
+    }
 
     #[test]
     fn desktop_background_is_chosen_by_where_it_is_drawn() {

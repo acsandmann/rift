@@ -5,6 +5,7 @@ use crate::sys::cg_ok;
 
 pub struct ProcessInfo {
     pub is_xpc: bool,
+    pub(crate) psn: ProcessSerialNumber,
 }
 
 impl ProcessInfo {
@@ -16,6 +17,7 @@ impl ProcessInfo {
         cg_ok(unsafe { GetProcessInformation(&psn, &mut info) })?;
 
         Ok(Self {
+            psn,
             is_xpc: info.processType.to_be_bytes() == *b"XPC!",
         })
     }
@@ -48,7 +50,7 @@ const _: () = if size_of::<ProcessInfoRec>() != 72 {
 };
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct ProcessSerialNumber {
     high: u32,
     low: u32,
