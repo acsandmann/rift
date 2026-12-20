@@ -2327,6 +2327,7 @@ fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
     let orientation = f.inherited_popup(
         "Scrolling orientation",
         vec![
+            ("Auto", ScrollingOrientation::Auto),
             ("Horizontal", ScrollingOrientation::Horizontal),
             ("Vertical", ScrollingOrientation::Vertical),
         ],
@@ -2352,7 +2353,8 @@ fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
                 scrolling.per_display.remove(&orientation_set);
             }
         },
-    );
+    )
+    .tooltip("Auto follows this display's shape: portrait uses vertical, landscape or square horizontal.");
     section = section.row(orientation);
     const WIDTHS: [&str; 3] = ["Default", "Minimum", "Maximum"];
     fn width_mut(o: &mut ScrollingWidthOverride, field: usize) -> &mut Option<f64> {

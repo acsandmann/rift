@@ -190,11 +190,18 @@ impl LayoutEngine {
                 .remove(source)
                 .expect("workspace sources were validated before installation");
             self.native_layouts.remove(&target);
-            let display = self.space_display_map.get(&self.workspaces[target].space);
-            let display = display.and_then(Option::as_deref);
+            let display = self
+                .space_display_map
+                .get(&self.workspaces[target].space)
+                .cloned()
+                .unwrap_or_default();
             let workspace = &mut self.workspaces[target];
             workspace.restore_contents(saved);
-            workspace.apply_layout_settings(layout_settings, display);
+            workspace.apply_layout_settings(
+                layout_settings,
+                display.uuid.as_deref(),
+                display.frame,
+            );
         }
         if request.scope != RestoreScope::Workspace {
             for (space, active) in actives {

@@ -2,6 +2,7 @@ use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 
 use super::*;
+use crate::layout_engine::engine::SpaceDisplay;
 use crate::layout_engine::systems::{WindowChange, WindowQuery};
 
 pub(super) const CURRENT_SCHEMA_VERSION: u32 = 5;
@@ -263,7 +264,11 @@ impl PersistedLayout {
             window_layout_constraints: Default::default(),
             workspaces: self.workspaces,
             layout_settings: LayoutSettings::default(),
-            space_display_map: self.space_display_map,
+            space_display_map: self
+                .space_display_map
+                .into_iter()
+                .map(|(space, display)| (space, SpaceDisplay { uuid: display, frame: None }))
+                .collect(),
             display_last_space: self.display_last_space,
             persistence: PersistenceState {
                 pending: self.pending,
@@ -312,12 +317,17 @@ impl LayoutEngine {
                 floating.store(workspace, window, stored.unwrap_or(state.frame_monotonic));
             }
         }
+        let space_display_map: HashMap<_, _> = self
+            .space_display_map
+            .iter()
+            .map(|(&space, display)| (space, display.uuid.clone()))
+            .collect();
         ron::ser::to_string(&PersistedLayoutRef {
             schema_version: CURRENT_SCHEMA_VERSION,
             floating: &self.floating.persisted_view(floating.positioned_windows()),
             floating_positions: &floating,
             workspaces: &self.workspaces,
-            space_display_map: &self.space_display_map,
+            space_display_map: &space_display_map,
             display_last_space: &self.display_last_space,
             identities: &identities,
         })

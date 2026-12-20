@@ -267,7 +267,7 @@ pub struct LayoutEngine {
     window_layout_constraints: LayoutConstraints,
     workspaces: WorkspaceStore,
     layout_settings: LayoutSettings,
-    space_display_map: HashMap<SpaceId, Option<String>>,
+    space_display_map: HashMap<SpaceId, SpaceDisplay>,
     display_last_space: HashMap<String, SpaceId>,
     persistence: PersistenceState,
     /// Legacy strip commands report boundary excess; workspace arbitration lives here.
@@ -284,6 +284,12 @@ pub struct LayoutEngine {
 
 /// Where a display departure moved a window from, so the display's return can put it back
 /// at the same workspace position instead of the active one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct SpaceDisplay {
+    pub(super) uuid: Option<String>,
+    pub(super) frame: Option<CGRect>,
+}
+
 #[derive(Debug)]
 struct EvictedWindow {
     display: String,
@@ -671,10 +677,16 @@ impl LayoutEngine {
             }
         }
 
+        let display = self.space_display(space);
         let Some(workspace) = self.workspaces.workspaces.get_mut(workspace_id) else {
             return false;
         };
-        let new_layout = workspace.replace_layout_mode(mode, &self.layout_settings);
+        let new_layout = workspace.replace_layout_mode(
+            mode,
+            &self.layout_settings,
+            display.uuid.as_deref(),
+            display.frame,
+        );
 
         for wid in window_order {
             workspace.layout_system.update(WindowChange::Add(new_layout, wid, None));
@@ -805,8 +817,8 @@ impl LayoutEngine {
         self.layout_settings = settings.clone();
 
         for (_, ws) in self.workspaces.workspaces.iter_mut() {
-            let display = self.space_display_map.get(&ws.space).and_then(Option::as_deref);
-            ws.apply_layout_settings(settings, display);
+            let display = self.space_display_map.get(&ws.space).cloned().unwrap_or_default();
+            ws.apply_layout_settings(settings, display.uuid.as_deref(), display.frame);
         }
     }
 
@@ -1205,7 +1217,7 @@ impl LayoutEngine {
                 == Some(direction.orientation());
         let scrolling_boundary = match &self.workspaces[ws_id].layout_system {
             LayoutSystemKind::Scrolling(system) => match system.orientation() {
-                ScrollingOrientation::Horizontal => {
+                ScrollingOrientation::Auto | ScrollingOrientation::Horizontal => {
                     matches!(direction, Direction::Left | Direction::Right)
                 }
                 ScrollingOrientation::Vertical => {
@@ -1751,7 +1763,7 @@ impl LayoutEngine {
                     .normalized()
                 });
             match orientation {
-                ScrollingOrientation::Horizontal => {
+                ScrollingOrientation::Auto | ScrollingOrientation::Horizontal => {
                     constraints.locked_width = window.frame_monotonic.size.width;
                 }
                 ScrollingOrientation::Vertical => {
@@ -1821,23 +1833,32 @@ impl LayoutEngine {
         Some((workspace_id, self.workspaces[workspace_id].name.clone()))
     }
 
-    pub fn update_space_display(&mut self, space: SpaceId, display_uuid: Option<&str>) {
+    pub fn update_space_display(
+        &mut self,
+        space: SpaceId,
+        display_uuid: Option<&str>,
+        display_frame: Option<CGRect>,
+    ) {
         // An unchanged topology mapping is a no-op.
         if display_uuid.is_none() && !self.space_display_map.contains_key(&space) {
             return;
         }
-        if let Some(uuid) = display_uuid
-            && self.display_uuid_for_space(space) == Some(uuid)
-            && self.display_last_space.get(uuid) == Some(&space)
-            && !self
-                .workspaces
-                .workspaces
-                .values()
-                .any(|ws| ws.space == space && ws.preferred_display.is_none())
-        {
-            return;
-        }
         if let Some(uuid) = display_uuid {
+            let previous = self.space_display_map.get(&space).cloned().unwrap_or_default();
+            let frame = display_frame.or_else(|| {
+                (previous.uuid.as_deref() == Some(uuid)).then_some(previous.frame).flatten()
+            });
+            let unchanged = previous.uuid.as_deref() == Some(uuid)
+                && previous.frame == frame
+                && self.display_last_space.get(uuid) == Some(&space)
+                && !self
+                    .workspaces
+                    .workspaces
+                    .values()
+                    .any(|ws| ws.space == space && ws.preferred_display.is_none());
+            if unchanged {
+                return;
+            }
             for workspace in self
                 .workspaces
                 .workspaces
@@ -1849,7 +1870,10 @@ impl LayoutEngine {
                     workspace.home_space = Some(space);
                 }
             }
-            self.space_display_map.insert(space, Some(uuid.to_owned()));
+            self.space_display_map.insert(space, SpaceDisplay {
+                uuid: Some(uuid.to_owned()),
+                frame,
+            });
             // An unresolved saved Space still needs this display's evidence.
             if !self.saved_space_is_unresolved(self.display_last_space.get(uuid).copied()) {
                 self.display_last_space.insert(uuid.to_owned(), space);
@@ -1860,10 +1884,16 @@ impl LayoutEngine {
         self.sync_scrolling_settings_for_space(space);
     }
 
+    fn space_display(&self, space: SpaceId) -> SpaceDisplay {
+        self.space_display_map.get(&space).cloned().unwrap_or_default()
+    }
+
     fn sync_scrolling_settings_for_space(&mut self, space: SpaceId) {
-        let display =
-            self.space_display_map.get(&space).and_then(Option::as_deref).map(str::to_owned);
-        let mut settings = self.layout_settings.scrolling.effective_for_display(display.as_deref());
+        let display = self.space_display(space);
+        let mut settings = self
+            .layout_settings
+            .scrolling
+            .effective_for_display(display.uuid.as_deref(), display.frame);
         settings.base = self.layout_settings.resolved_base_for(LayoutMode::Scrolling);
         for (_, ws) in self.workspaces.workspaces.iter_mut() {
             if ws.space == space {
@@ -1875,8 +1905,12 @@ impl LayoutEngine {
     }
 
     pub(crate) fn scrolling_orientation_for_space(&self, space: SpaceId) -> ScrollingOrientation {
-        let display = self.display_uuid_for_space(space);
-        self.layout_settings.scrolling.orientation_for_display(display)
+        let display = self.space_display_map.get(&space);
+        let display_uuid = display.and_then(|d| d.uuid.as_deref());
+        let display_frame = display.and_then(|d| d.frame);
+        self.layout_settings
+            .scrolling
+            .orientation_for_display(display_uuid, display_frame)
     }
 
     pub fn last_space_for_display_uuid(&self, display_uuid: &str) -> Option<SpaceId> {
@@ -1884,7 +1918,7 @@ impl LayoutEngine {
     }
 
     pub(crate) fn display_uuid_for_space(&self, space: SpaceId) -> Option<&str> {
-        self.space_display_map.get(&space).and_then(Option::as_deref)
+        self.space_display_map.get(&space).and_then(|display| display.uuid.as_deref())
     }
 
     /// Move all per-space layout state from `old_space` to `new_space`.
@@ -1906,8 +1940,8 @@ impl LayoutEngine {
             self.forget_workspace(deleted);
         }
 
-        if let Some(uuid) = self.space_display_map.remove(&old_space) {
-            self.space_display_map.insert(new_space, uuid);
+        if let Some(display) = self.space_display_map.remove(&old_space) {
+            self.space_display_map.insert(new_space, display);
         }
 
         for (_uuid, space) in self.display_last_space.iter_mut() {
@@ -3754,13 +3788,13 @@ impl LayoutEngine {
                 ..EventResponse::default()
             };
         }
-        let display = self.space_display_map.get(&target_space).cloned().flatten();
+        let display = self.space_display(target_space);
         self.transfer_workspace(
             window_store,
             id,
             target_space,
             target_screen_size,
-            display.as_deref(),
+            display.uuid.as_deref(),
             crate::model::virtual_workspace::WorkspaceTransferReason::Explicit,
         )
     }
@@ -3788,8 +3822,8 @@ impl LayoutEngine {
             self.ensure_workspace_layouts(source, source_size);
         }
         if reason == crate::model::virtual_workspace::WorkspaceTransferReason::Explicit {
-            let display = self.display_uuid_for_space(source).map(str::to_owned);
-            self.update_space_display(source, display.as_deref());
+            let display = self.space_display(source);
+            self.update_space_display(source, display.uuid.as_deref(), display.frame);
         }
         self.sync_scrolling_settings_for_space(target);
         self.workspaces[id].ensure_layout_for_size(size);
@@ -4858,6 +4892,66 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_auto_orientation_follows_live_display_geometry_and_overrides() {
+        let mut settings = LayoutSettings {
+            mode: LayoutMode::Scrolling,
+            ..LayoutSettings::default()
+        };
+        let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
+        let mut store = WindowStore::default();
+        let space = SpaceId::new(210);
+        let display = "display-auto";
+        let portrait = CGRect::new(CGPoint::ZERO, CGSize::new(600.0, 1000.0));
+        let landscape = CGRect::new(CGPoint::ZERO, CGSize::new(1400.0, 800.0));
+        let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, portrait.size));
+        let system_orientation = |engine: &LayoutEngine| {
+            let ws = engine.workspaces().active_workspace(space).unwrap();
+            match &engine.workspaces()[ws].layout_system {
+                LayoutSystemKind::Scrolling(system) => system.orientation(),
+                _ => panic!("expected scrolling layout"),
+            }
+        };
+
+        engine.update_space_display(space, Some(display), Some(portrait));
+        assert_eq!(
+            engine.scrolling_orientation_for_space(space),
+            ScrollingOrientation::Vertical
+        );
+        assert_eq!(system_orientation(&engine), ScrollingOrientation::Vertical);
+        engine.update_space_display(space, Some(display), Some(landscape));
+        assert_eq!(
+            engine.scrolling_orientation_for_space(space),
+            ScrollingOrientation::Horizontal
+        );
+        assert_eq!(system_orientation(&engine), ScrollingOrientation::Horizontal);
+
+        settings.scrolling.orientation = ScrollingOrientation::Vertical;
+        engine.set_layout_settings(&settings);
+        assert_eq!(system_orientation(&engine), ScrollingOrientation::Vertical);
+
+        settings.scrolling.orientation = ScrollingOrientation::Auto;
+        settings.scrolling.per_display.insert(
+            display.into(),
+            crate::common::config::ScrollingWidthOverride {
+                orientation: Some(ScrollingOrientation::Horizontal),
+                ..Default::default()
+            },
+        );
+        engine.set_layout_settings(&settings);
+        engine.update_space_display(space, Some(display), Some(portrait));
+        assert_eq!(system_orientation(&engine), ScrollingOrientation::Horizontal);
+
+        settings.scrolling.per_display.get_mut(display).unwrap().orientation =
+            Some(ScrollingOrientation::Auto);
+        settings.scrolling.orientation = ScrollingOrientation::Vertical;
+        engine.set_layout_settings(&settings);
+        engine.update_space_display(space, Some(display), Some(portrait));
+        assert_eq!(system_orientation(&engine), ScrollingOrientation::Vertical);
+        engine.update_space_display(space, Some(display), Some(landscape));
+        assert_eq!(system_orientation(&engine), ScrollingOrientation::Horizontal);
+    }
+
+    #[test]
     fn scrolling_focus_blocks_only_primary_axis_display_escape() {
         for orientation in [
             ScrollingOrientation::Horizontal,
@@ -4903,6 +4997,7 @@ mod tests {
             let (primary, perpendicular, destination) = match orientation {
                 ScrollingOrientation::Horizontal => (Direction::Right, Direction::Down, bottom_win),
                 ScrollingOrientation::Vertical => (Direction::Down, Direction::Right, right_win),
+                ScrollingOrientation::Auto => unreachable!("test uses explicit orientations"),
             };
             let focus = |engine: &mut LayoutEngine, store: &mut WindowStore, direction| {
                 engine.handle_command(

@@ -82,6 +82,9 @@ fn overview_shortcut_edits_persist_and_keep_an_explicit_empty_map() {
 
 #[test]
 fn scrolling_display_widths_merge_and_validate() {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    let portrait = CGRect::new(CGPoint::ZERO, CGSize::new(800.0, 1200.0));
+    let landscape = CGRect::new(CGPoint::ZERO, CGSize::new(1600.0, 900.0));
     let settings: ScrollingLayoutSettings = toml::from_str(
         r#"
             orientation = "vertical"
@@ -96,15 +99,15 @@ fn scrolling_display_widths_merge_and_validate() {
     .unwrap();
     assert_eq!(settings.orientation, ScrollingOrientation::Vertical);
     assert_eq!(
-        settings.orientation_for_display(Some("display-a")),
+        settings.orientation_for_display(Some("display-a"), Some(portrait)),
         ScrollingOrientation::Horizontal
     );
     assert_eq!(
-        settings.orientation_for_display(Some("other")),
+        settings.orientation_for_display(Some("other"), Some(landscape)),
         ScrollingOrientation::Vertical
     );
     assert_eq!(
-        settings.orientation_for_display(None),
+        settings.orientation_for_display(None, Some(portrait)),
         ScrollingOrientation::Vertical
     );
     assert_eq!(settings.preset_column_widths, vec![1.0 / 3.0, 0.5, 2.0 / 3.0]);
@@ -112,11 +115,11 @@ fn scrolling_display_widths_merge_and_validate() {
     assert_eq!(settings.widths_for_display(Some("other")), (0.7, 0.3, 0.9));
     assert_eq!(settings.widths_for_display(None), (0.7, 0.3, 0.9));
     assert!(settings.validate().is_empty());
-    let effective = settings.effective_for_display(Some("display-a"));
+    let effective = settings.effective_for_display(Some("display-a"), Some(portrait));
     assert_eq!(effective.orientation, ScrollingOrientation::Horizontal);
     assert!(effective.per_display.is_empty());
     let default: ScrollingLayoutSettings = toml::from_str("").unwrap();
-    assert_eq!(default.orientation, ScrollingOrientation::Horizontal);
+    assert_eq!(default.orientation, ScrollingOrientation::Auto);
     assert!(toml::from_str::<ScrollingLayoutSettings>("orientation = \"diagonal\"").is_err());
     assert_eq!(
         toml::from_str::<ScrollingLayoutSettings>("alignment = \"top\"")
@@ -139,6 +142,86 @@ fn scrolling_display_widths_merge_and_validate() {
             .iter()
             .any(|issue| issue.contains("per_display[display-a].column_width_ratio"))
     );
+}
+
+#[test]
+fn scrolling_auto_orientation_resolves_from_display_shape() {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    let frame = |width, height| CGRect::new(CGPoint::ZERO, CGSize::new(width, height));
+    let portrait = frame(800.0, 1200.0);
+    let landscape = frame(1600.0, 900.0);
+    let square = frame(1000.0, 1000.0);
+    assert_eq!(
+        ScrollingOrientation::Auto.resolve(Some(portrait)),
+        ScrollingOrientation::Vertical
+    );
+    assert_eq!(
+        ScrollingOrientation::Auto.resolve(Some(landscape)),
+        ScrollingOrientation::Horizontal
+    );
+    assert_eq!(
+        ScrollingOrientation::Auto.resolve(Some(square)),
+        ScrollingOrientation::Horizontal
+    );
+    assert_eq!(
+        ScrollingOrientation::Auto.resolve(None),
+        ScrollingOrientation::Horizontal
+    );
+
+    let default: ScrollingLayoutSettings = toml::from_str("").unwrap();
+    assert_eq!(default.orientation, ScrollingOrientation::Auto);
+    assert_eq!(
+        default.orientation_for_display(None, Some(portrait)),
+        ScrollingOrientation::Vertical
+    );
+    assert_eq!(
+        default.orientation_for_display(Some("missing"), Some(landscape)),
+        ScrollingOrientation::Horizontal
+    );
+
+    let mut explicit: ScrollingLayoutSettings =
+        toml::from_str("orientation = \"horizontal\"").unwrap();
+    assert_eq!(
+        explicit.orientation_for_display(None, Some(portrait)),
+        ScrollingOrientation::Horizontal,
+        "explicit global horizontal wins over portrait detection"
+    );
+    explicit.orientation = ScrollingOrientation::Vertical;
+    assert_eq!(
+        explicit.orientation_for_display(None, Some(landscape)),
+        ScrollingOrientation::Vertical,
+        "explicit global vertical wins over landscape detection"
+    );
+
+    explicit.orientation = ScrollingOrientation::Auto;
+    explicit.per_display.insert("forced".into(), ScrollingWidthOverride {
+        orientation: Some(ScrollingOrientation::Horizontal),
+        ..Default::default()
+    });
+    assert_eq!(
+        explicit.orientation_for_display(Some("forced"), Some(portrait)),
+        ScrollingOrientation::Horizontal,
+        "explicit per-display override wins over the display shape"
+    );
+    assert_eq!(
+        explicit.effective_for_display(Some("forced"), Some(portrait)).orientation,
+        ScrollingOrientation::Horizontal
+    );
+
+    explicit.per_display.get_mut("forced").unwrap().orientation = Some(ScrollingOrientation::Auto);
+    assert_eq!(
+        explicit.orientation_for_display(Some("forced"), Some(portrait)),
+        ScrollingOrientation::Vertical,
+        "per-display auto resolves from that display's portrait shape"
+    );
+    assert_eq!(
+        explicit.orientation_for_display(Some("forced"), Some(landscape)),
+        ScrollingOrientation::Horizontal,
+        "per-display auto resolves from that display's landscape shape"
+    );
+    let effective = explicit.effective_for_display(Some("forced"), Some(portrait));
+    assert_eq!(effective.orientation, ScrollingOrientation::Vertical);
+    assert!(effective.per_display.is_empty());
 }
 
 #[test]

@@ -683,12 +683,15 @@ impl Reactor {
             return;
         };
         let size = screen.frame.size;
+        let frame = screen.frame;
         let display = screen.display_uuid_opt();
         let _ = self
             .layout_manager
             .layout_engine
             .handle_event(&mut self.windows, LayoutEvent::SpaceExposed(space, size));
-        self.layout_manager.layout_engine.update_space_display(space, display);
+        self.layout_manager
+            .layout_engine
+            .update_space_display(space, display, Some(frame));
     }
 
     fn recompute_and_set_active_spaces_from_current_screens(&mut self, changes: &mut Changes) {
@@ -3738,9 +3741,11 @@ impl Reactor {
             else {
                 continue;
             };
-            self.layout_manager
-                .layout_engine
-                .update_space_display(space, Some(display_uuid));
+            self.layout_manager.layout_engine.update_space_display(
+                space,
+                Some(display_uuid),
+                Some(screen.frame),
+            );
         }
         self.space_activation_policy
             .on_spaces_updated(activation_config, &self.space_state.screens);
@@ -5365,7 +5370,7 @@ impl Reactor {
                 let orientation =
                     self.layout_manager.layout_engine.scrolling_orientation_for_space(space);
                 let invert = match orientation {
-                    ScrollingOrientation::Horizontal => {
+                    ScrollingOrientation::Auto | ScrollingOrientation::Horizontal => {
                         self.config.settings.layout.scrolling.gestures.invert_horizontal
                     }
                     ScrollingOrientation::Vertical => {

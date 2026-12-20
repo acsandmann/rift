@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use objc2_core_foundation::CGRect;
 use regex::RegexBuilder;
 pub use rift_protocol::{AnimationEasing, ConfigCommand, LayoutMode, WorkspaceSelector};
 use serde::{Deserialize, Serialize};
@@ -1540,13 +1541,14 @@ pub struct ScrollingLayoutSettings {
     #[serde(flatten)]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
-    /// Direction the scrolling strip advances: "horizontal" (columns side by side)
-    /// or "vertical" (columns stacked top to bottom).
+    /// Direction the scrolling strip advances. "auto" (default) follows the display
+    /// shape (portrait uses vertical, landscape or square uses horizontal);
+    /// "horizontal" and "vertical" force that orientation.
     #[serde(default)]
     #[setting(
         label = "Orientation",
         choices,
-        aliases = "vertical horizontal columns stack top bottom"
+        aliases = "auto portrait landscape vertical horizontal columns stack top bottom"
     )]
     pub orientation: ScrollingOrientation,
     /// Whether to animate windows moving in the scrolling layout
@@ -1670,11 +1672,25 @@ pub enum MasterStackSide {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default, ConfigEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollingOrientation {
-    /// Columns are arranged side-by-side and scroll horizontally.
+    /// Follow the display shape: portrait uses vertical, landscape or square horizontal.
     #[default]
+    Auto,
+    /// Columns are arranged side-by-side and scroll horizontally.
     Horizontal,
     /// Columns are stacked top-to-bottom and scroll vertically.
     Vertical,
+}
+
+impl ScrollingOrientation {
+    pub fn resolve(self, display_frame: Option<CGRect>) -> Self {
+        match self {
+            Self::Auto => match display_frame {
+                Some(frame) if frame.size.height > frame.size.width => Self::Vertical,
+                _ => Self::Horizontal,
+            },
+            explicit => explicit,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default, ConfigEnum)]
@@ -2005,16 +2021,25 @@ impl ScrollingLayoutSettings {
         )
     }
 
-    pub fn orientation_for_display(&self, display_uuid: Option<&str>) -> ScrollingOrientation {
+    pub fn orientation_for_display(
+        &self,
+        display_uuid: Option<&str>,
+        display_frame: Option<CGRect>,
+    ) -> ScrollingOrientation {
         display_uuid
             .and_then(|uuid| self.per_display.get(uuid))
             .and_then(|o| o.orientation)
             .unwrap_or(self.orientation)
+            .resolve(display_frame)
     }
 
-    pub fn effective_for_display(&self, display_uuid: Option<&str>) -> Self {
+    pub fn effective_for_display(
+        &self,
+        display_uuid: Option<&str>,
+        display_frame: Option<CGRect>,
+    ) -> Self {
         let mut resolved = self.clone();
-        resolved.orientation = self.orientation_for_display(display_uuid);
+        resolved.orientation = self.orientation_for_display(display_uuid, display_frame);
         (
             resolved.column_width_ratio,
             resolved.min_column_width_ratio,

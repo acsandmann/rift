@@ -382,7 +382,7 @@ fn translate_frame(
     orientation: ScrollingOrientation,
 ) -> CGRect {
     match orientation {
-        ScrollingOrientation::Horizontal => {
+        ScrollingOrientation::Auto | ScrollingOrientation::Horizontal => {
             frame.origin.x += tiling.origin.x - offset;
             if park {
                 if frame.max().x <= tiling.origin.x {
@@ -409,7 +409,7 @@ fn translate_frame(
 }
 
 fn axis_horizontal(orientation: ScrollingOrientation) -> bool {
-    orientation == ScrollingOrientation::Horizontal
+    !matches!(orientation, ScrollingOrientation::Vertical)
 }
 
 fn primary_extent(rect: CGRect, orientation: ScrollingOrientation) -> f64 {
@@ -430,7 +430,9 @@ fn primary_gap(gaps: &GapSettings, orientation: ScrollingOrientation) -> f64 {
 
 fn is_primary_direction(direction: Direction, orientation: ScrollingOrientation) -> bool {
     match orientation {
-        ScrollingOrientation::Horizontal => matches!(direction, Direction::Left | Direction::Right),
+        ScrollingOrientation::Auto | ScrollingOrientation::Horizontal => {
+            matches!(direction, Direction::Left | Direction::Right)
+        }
         ScrollingOrientation::Vertical => matches!(direction, Direction::Up | Direction::Down),
     }
 }
@@ -441,8 +443,8 @@ fn direction_is_forward(direction: Direction) -> bool {
 
 fn primary_direction(orientation: ScrollingOrientation, forward: bool) -> Direction {
     match (orientation, forward) {
-        (ScrollingOrientation::Horizontal, false) => Direction::Left,
-        (ScrollingOrientation::Horizontal, true) => Direction::Right,
+        (ScrollingOrientation::Auto | ScrollingOrientation::Horizontal, false) => Direction::Left,
+        (ScrollingOrientation::Auto | ScrollingOrientation::Horizontal, true) => Direction::Right,
         (ScrollingOrientation::Vertical, false) => Direction::Up,
         (ScrollingOrientation::Vertical, true) => Direction::Down,
     }
@@ -1403,13 +1405,25 @@ impl LayoutState {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ScrollingLayoutSystem {
     #[serde(skip)]
     inactive: HashSet<WindowId>,
     layouts: slotmap::SlotMap<LayoutId, LayoutState>,
     #[serde(skip)]
     pub(super) settings: ScrollingLayoutSettings,
+}
+
+impl Default for ScrollingLayoutSystem {
+    fn default() -> Self {
+        let mut settings = ScrollingLayoutSettings::default();
+        settings.orientation = settings.orientation.resolve(None);
+        Self {
+            inactive: HashSet::default(),
+            layouts: slotmap::SlotMap::default(),
+            settings,
+        }
+    }
 }
 
 impl ScrollingLayoutSystem {
@@ -1438,6 +1452,7 @@ impl ScrollingLayoutSystem {
     pub fn update_settings(&mut self, settings: &ScrollingLayoutSettings) {
         let mut settings = settings.clone();
         settings.per_display.clear();
+        settings.orientation = settings.orientation.resolve(None);
         if self.settings == settings {
             return;
         }
@@ -2677,7 +2692,7 @@ impl ScrollingLayoutSystem {
         let state = self.layouts.get(layout).expect("unknown scrolling layout");
         let selected = state.arrangement.selected(&self.inactive);
         let (strip_layout, column_layout) = match self.settings.orientation {
-            ScrollingOrientation::Horizontal => (
+            ScrollingOrientation::Auto | ScrollingOrientation::Horizontal => (
                 rift_protocol::LayoutKind::Horizontal,
                 rift_protocol::LayoutKind::Vertical,
             ),

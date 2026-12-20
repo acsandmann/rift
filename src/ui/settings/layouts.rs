@@ -431,12 +431,20 @@ impl Inspector {
                 page.synchronize(&model);
             }
         }
+        let display_frame = {
+            let displays = model.env.displays.borrow();
+            displays
+                .iter()
+                .find(|display| display.space.is_some())
+                .or_else(|| displays.first())
+                .map(|display| display.frame)
+        };
         let source = model.source.borrow();
         self.update_selection(&source);
         for (tile, &(_, mode)) in self.tiles.iter().zip(pages::layouts()) {
             let preview = tile.preview();
             preview.set_windows(
-                &sample(&source, mode, preview.canvas_size()),
+                &sample(&source, mode, preview.canvas_size(), display_frame),
                 PreviewAnimation::Immediate,
             );
         }
@@ -568,7 +576,12 @@ fn display_summary(source: &ConfigSource, env: Option<&Env>) -> String {
 
 /// Four deterministic sample windows, in canvas points. No window-system queries,
 /// parsing, heap allocation, or configuration mutations are needed for this illustration.
-fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWindow; 4] {
+fn sample(
+    source: &ConfigSource,
+    mode: LayoutMode,
+    size: CGSize,
+    display_frame: Option<CGRect>,
+) -> [PreviewWindow; 4] {
     // Keep all four native identities across selections; unused sample windows have zero area.
     let mut windows = std::array::from_fn(|id| PreviewWindow::new(id as u64, CGRect::ZERO));
     let mut count = 0;
@@ -687,7 +700,10 @@ fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWind
         }
         LayoutMode::Scrolling => {
             let settings = &layout.scrolling;
-            match settings.orientation {
+            match settings.orientation.resolve(display_frame) {
+                ScrollingOrientation::Auto => {
+                    unreachable!("auto orientation resolves to a concrete axis")
+                }
                 ScrollingOrientation::Horizontal => {
                     let column = (w * settings.column_width_ratio).max(8.0);
                     let anchor = match settings.alignment {

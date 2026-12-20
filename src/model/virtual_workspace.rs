@@ -1,4 +1,4 @@
-use objc2_core_foundation::CGSize;
+use objc2_core_foundation::{CGRect, CGSize};
 use serde::{Deserialize, Serialize};
 use slotmap::{Key, SlotMap, new_key_type};
 use tracing::{error, warn};
@@ -271,9 +271,18 @@ impl VirtualWorkspace {
         &mut self,
         mode: LayoutMode,
         settings: &LayoutSettings,
+        display: Option<&str>,
+        display_frame: Option<CGRect>,
     ) -> LayoutId {
         self.layout_mode = mode;
         self.layout_system = Self::create_layout_system(mode, settings);
+        Self::configure_layout_system(
+            &mut self.layout_system,
+            mode,
+            settings,
+            display,
+            display_frame,
+        );
         self.layout_state.replace(&mut self.layout_system)
     }
 
@@ -288,7 +297,7 @@ impl VirtualWorkspace {
             LayoutMode::MasterStack => systems::MasterStackLayoutSystem::default().into(),
             LayoutMode::Scrolling => systems::ScrollingLayoutSystem::default().into(),
         };
-        Self::configure_layout_system(&mut system, mode, settings, None);
+        Self::configure_layout_system(&mut system, mode, settings, None, None);
         system
     }
 
@@ -296,8 +305,15 @@ impl VirtualWorkspace {
         &mut self,
         settings: &LayoutSettings,
         display: Option<&str>,
+        display_frame: Option<CGRect>,
     ) {
-        Self::configure_layout_system(&mut self.layout_system, self.layout_mode, settings, display);
+        Self::configure_layout_system(
+            &mut self.layout_system,
+            self.layout_mode,
+            settings,
+            display,
+            display_frame,
+        );
     }
 
     fn configure_layout_system(
@@ -305,6 +321,7 @@ impl VirtualWorkspace {
         mode: LayoutMode,
         settings: &LayoutSettings,
         display: Option<&str>,
+        display_frame: Option<CGRect>,
     ) {
         let insertion_point = settings.window_insertion_point_for(mode);
         match system {
@@ -329,7 +346,8 @@ impl VirtualWorkspace {
                 system.update_settings(mode_settings);
             }
             LayoutSystemKind::Scrolling(system) => {
-                let mut mode_settings = settings.scrolling.effective_for_display(display);
+                let mut mode_settings =
+                    settings.scrolling.effective_for_display(display, display_frame);
                 mode_settings.base = settings.resolved_base_for(mode);
                 system.update_settings(&mode_settings);
             }
@@ -2360,7 +2378,12 @@ mod tests {
             transient_ws
         ));
 
-        manager[migrated_ws].replace_layout_mode(LayoutMode::Stack, &LayoutSettings::default());
+        manager[migrated_ws].replace_layout_mode(
+            LayoutMode::Stack,
+            &LayoutSettings::default(),
+            None,
+            None,
+        );
         manager[migrated_ws].ensure_layout_for_size(CGSize::new(1200.0, 800.0));
         let first = manager[migrated_ws].active_layout();
         manager[migrated_ws].ensure_layout_for_size(CGSize::new(1600.0, 1000.0));
