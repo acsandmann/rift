@@ -104,8 +104,21 @@ fn ax_is_trusted_with_options(prompt: bool) -> bool {
     }
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOHIDCheckAccess(request_type: u32) -> u32;
+}
+
+/// Both calls can block on tccd. Only run this on a worker queue.
+pub(crate) fn has_event_tap_access() -> bool {
+    // IOHIDLib.h. AX alone can keep returning true after the entry is deleted.
+    const POST_EVENT: u32 = 0;
+    const GRANTED: u32 = 0;
+    unsafe { IOHIDCheckAccess(POST_EVENT) == GRANTED && ax_is_trusted() }
+}
+
 #[inline]
-pub(crate) fn ax_is_trusted() -> bool { ax_is_trusted_with_options(false) }
+fn ax_is_trusted() -> bool { ax_is_trusted_with_options(false) }
 
 fn permission_instructions(is_macos_27_3: bool) -> &'static str {
     if is_macos_27_3 {
