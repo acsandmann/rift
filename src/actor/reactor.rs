@@ -5668,17 +5668,8 @@ impl Reactor {
         let Some(screen) = self.space_state.screen_by_space(space) else {
             return false;
         };
-        if !window_server::focus_desktop_with_registered_psn(
-            screen,
-            &self.space_state.screens,
-            |pid| {
-                let app = self.apps.get(&pid)?;
-                if app.info.bundle_id.as_deref() != Some("com.apple.finder") {
-                    return None;
-                }
-                app.handle.registered_psn()
-            },
-        ) {
+        let finder_psn = |pid| self.apps.get(&pid)?.handle.finder_psn();
+        if !window_server::focus_desktop(screen, &self.space_state.screens, finder_psn) {
             warn!(?space, "Could not focus the desktop of an empty display");
             return false;
         }

@@ -144,6 +144,11 @@ impl WindowIterator {
         Self::new_from_cfarray(CFRetained::as_ptr(&cf_numbers).as_ptr(), 0)
     }
 
+    fn single(id: WindowServerId) -> Option<Self> {
+        let query = Self::new(&[id])?;
+        (query.count() == 1 && query.advance().is_some()).then_some(query)
+    }
+
     /// `flags` controls optional result decoding; bit 0 requests window titles.
     fn new_from_cfarray(cf_numbers: *mut CFArray<CFNumber>, flags: c_int) -> Option<Self> {
         let query = unsafe { SLSWindowQueryWindows(*G_CONNECTION, cf_numbers, flags) };
@@ -436,12 +441,7 @@ pub fn mission_control_dock_overlay_visible() -> bool {
 }
 
 /// Read tags without treating a failed query as an empty mask.
-pub fn window_tags(id: WindowServerId) -> Option<u64> {
-    let query = WindowIterator::new(&[id])?;
-    (query.count() == 1)
-        .then(|| query.advance().map(|window| window.tags()))
-        .flatten()
-}
+pub fn window_tags(id: WindowServerId) -> Option<u64> { Some(WindowIterator::single(id)?.tags()) }
 
 /// In tests, only what a test set (see `window_spaces`).
 #[cfg(test)]
@@ -618,10 +618,7 @@ pub(crate) fn window_snapshot(
     }
     #[cfg(not(test))]
     {
-        let query = WindowIterator::new(&[id])?;
-        if query.count() != 1 || query.advance().is_none() {
-            return None;
-        }
+        let query = WindowIterator::single(id)?;
         let info = window_info_from_query(&query);
         let attributes = info.map_or_else(
             || WindowServerAttributes::from_query(&query),
@@ -643,26 +640,6 @@ fn is_desktop_background_on(screen_frame: CGRect, layer: i32, frame: CGRect) -> 
     layer < 0 && screen_frame.contains(frame.mid())
 }
 
-#[cfg(not(test))]
-fn try_focus_desktop(
-    screen_frame: CGRect,
-    id: i64,
-    registered_psn: &impl Fn(pid_t) -> Option<ProcessSerialNumber>,
-) -> bool {
-    let Some(wsid) = u32::try_from(id).ok().map(WindowServerId::new) else {
-        return false;
-    };
-    get_window(wsid).is_some_and(|info| {
-        if !is_desktop_background_on(screen_frame, info.layer, info.frame) {
-            return false;
-        }
-        let psn = desktop_psn(ProcessSerialNumber::for_pid(info.pid), || {
-            registered_psn(info.pid)
-        });
-        psn.is_some_and(|psn| make_key_window_with_psn(psn, wsid, || true).is_ok())
-    })
-}
-
 // GetProcessForPID can return procNotFound for a still-running Finder.
 // Resolve the PSN before sending any focus events so we never replay a partial request.
 fn desktop_psn(
@@ -682,41 +659,48 @@ fn desktop_psn(
 /// windows across multiple displays, so query all displays and match by frame,
 /// falling back to Finder's on-screen desktop icon window on `screen`.
 pub fn focus_desktop_window(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> bool {
-    focus_desktop_with_registered_psn(screen, all_screens, |_| None)
+    focus_desktop(screen, all_screens, |_| None)
 }
 
 #[cfg(not(test))]
-pub(crate) fn focus_desktop_with_registered_psn(
+pub(crate) fn focus_desktop(
     screen: &ScreenInfo,
     all_screens: &[ScreenInfo],
     registered_psn: impl Fn(pid_t) -> Option<ProcessSerialNumber>,
 ) -> bool {
-    let role_focused = screen.display_uuid_opt().is_some() && {
+    let focus = |id: i64| {
+        let id = WindowServerId::new(u32::try_from(id).ok()?);
+        let window = WindowIterator::single(id)?;
+        if !is_desktop_background_on(screen.frame, window.level(), window.bounds()) {
+            return None;
+        }
+        let pid = window.pid();
+        let psn = desktop_psn(ProcessSerialNumber::for_pid(pid), || registered_psn(pid))?;
+        make_key_window_with_psn(psn, id, || true).ok()
+    };
+
+    let focus_role_window = || {
+        screen.display_uuid_opt()?;
         let uuids: Vec<_> = all_screens
             .iter()
             .filter_map(ScreenInfo::display_uuid_opt)
             .map(CFString::from_str)
             .collect();
-        let refs: Vec<&CFString> = uuids.iter().map(|u| &**u).collect();
-        !refs.is_empty() && {
-            let displays = CFArray::from_objects(&refs);
-            NonNull::new(unsafe {
-                SLSManagedDisplaysCopyRoleWindows(
-                    *G_CONNECTION,
-                    CFRetained::as_ptr(&displays).as_ptr(),
-                    1,
-                )
-            })
-            .is_some_and(|ptr| {
-                let windows = unsafe { CFRetained::from_raw(ptr) };
-                windows.iter().any(|n| {
-                    n.as_i64()
-                        .is_some_and(|id| try_focus_desktop(screen.frame, id, &registered_psn))
-                })
-            })
+        if uuids.is_empty() {
+            return None;
         }
+        let displays = CFArray::from_retained_objects(&uuids);
+        let windows = unsafe {
+            SLSManagedDisplaysCopyRoleWindows(
+                *G_CONNECTION,
+                CFRetained::as_ptr(&displays).as_ptr(),
+                1,
+            )
+        };
+        let windows = unsafe { CFRetained::from_raw(NonNull::new(windows)?) };
+        windows.iter().filter_map(|n| n.as_i64()).find_map(focus)
     };
-    if role_focused {
+    if focus_role_window().is_some() {
         return true;
     }
     let desktop_layer = i64::from(objc2_core_graphics::CGWindowLevelForKey(
@@ -727,11 +711,10 @@ pub(crate) fn focus_desktop_with_registered_psn(
         kCGNullWindowID,
     )
     .iter()
-    .any(|entry| {
-        get_num(&entry, unsafe { kCGWindowLayer }) == Some(desktop_layer)
-            && get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber })
-                .is_some_and(|id| try_focus_desktop(screen.frame, id, &registered_psn))
-    })
+    .filter(|entry| get_num(entry, unsafe { kCGWindowLayer }) == Some(desktop_layer))
+    .filter_map(|entry| get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber }))
+    .find_map(focus)
+    .is_some()
 }
 
 #[cfg(test)]
@@ -741,7 +724,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) fn focus_desktop_with_registered_psn(
+pub(crate) fn focus_desktop(
     screen: &ScreenInfo,
     _all_screens: &[ScreenInfo],
     _registered_psn: impl Fn(pid_t) -> Option<ProcessSerialNumber>,

@@ -286,8 +286,7 @@ fn decode_notification_data(
 
 #[derive(Clone)]
 pub struct AppThreadHandle {
-    // Set on the handle sent to the reactor at registration.
-    registered_psn: Option<ProcessSerialNumber>,
+    finder_psn: Option<ProcessSerialNumber>,
     requests_tx: actor::Sender<Request>,
     interactive_frames: InteractiveFrameQueue,
     frame_authority: FrameAuthority,
@@ -450,17 +449,18 @@ pub struct WindowInventoryToken {
 }
 
 impl AppThreadHandle {
-    pub(crate) fn registered_psn(&self) -> Option<ProcessSerialNumber> {
-        if self.requests_tx.is_closed() {
-            return None;
-        }
-        self.registered_psn
+    pub(crate) fn finder_psn(&self) -> Option<ProcessSerialNumber> {
+        self.finder_psn.filter(|_| !self.requests_tx.is_closed())
     }
 
     pub(crate) fn new_for_test(requests_tx: actor::Sender<Request>) -> Self {
+        Self::new(requests_tx)
+    }
+
+    fn new(requests_tx: actor::Sender<Request>) -> Self {
         AppThreadHandle {
             requests_tx,
-            registered_psn: None,
+            finder_psn: None,
             interactive_frames: Default::default(),
             frame_authority: Default::default(),
         }
@@ -468,15 +468,7 @@ impl AppThreadHandle {
 
     pub fn channel() -> (Self, actor::Receiver<Request>) {
         let (requests_tx, rx) = actor::channel();
-        (
-            Self {
-                requests_tx,
-                registered_psn: None,
-                interactive_frames: Default::default(),
-                frame_authority: Default::default(),
-            },
-            rx,
-        )
+        (Self::new(requests_tx), rx)
     }
 
     pub(crate) fn can_write_frames(&self) -> bool { self.frame_authority.is_current() }
@@ -2843,7 +2835,7 @@ pub(crate) async fn run_app(
     info: AppInfo,
     events_tx: reactor::Sender,
     tx_store: Option<WindowTxStore>,
-    handle: AppThreadHandle,
+    mut handle: AppThreadHandle,
     requests_rx: actor::Receiver<Request>,
 ) {
     let app = AXUIElement::application(pid);
@@ -2909,8 +2901,9 @@ pub(crate) async fn run_app(
         tx_store,
     };
 
-    let mut handle = handle;
-    handle.registered_psn = Some(process_info.psn);
+    if info.bundle_id.as_deref() == Some("com.apple.finder") {
+        handle.finder_psn = Some(process_info.psn);
+    }
     state.run(info, handle, requests_rx, notifications_rx).await;
 }
 
@@ -3469,14 +3462,13 @@ mod tests {
     use crate::sys::window_server::WindowServerId;
 
     #[test]
-    fn registered_psn_expires_with_the_app_thread() {
+    fn finder_psn_expires_with_the_app_thread() {
         let (mut handle, rx) = super::AppThreadHandle::channel();
-        assert!(handle.registered_psn().is_none());
-        handle.registered_psn = Some(Default::default());
-        let registered = handle.clone();
-        assert!(registered.registered_psn().is_some());
+        assert!(handle.finder_psn().is_none());
+        handle.finder_psn = Some(Default::default());
+        assert!(handle.finder_psn().is_some());
         drop(rx);
-        assert!(registered.registered_psn().is_none());
+        assert!(handle.finder_psn().is_none());
     }
 
     #[test]
