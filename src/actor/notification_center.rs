@@ -13,6 +13,9 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_app_kit::{self, NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey};
+use objc2_core_foundation::{
+    CFDictionary, CFNotificationCenter, CFNotificationSuspensionBehavior, CFString,
+};
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
     NSNotificationSuspensionBehavior, NSObject, NSProcessInfo, NSString,
@@ -69,7 +72,13 @@ define_class! {
         #[unsafe(method(recvWakeEvent:))]
         fn recv_wake_event(&self, notif: &NSNotification) {
             trace!("{notif:#?}");
+            self.ivars().input_tx.send(input::Request::AccessibilityChanged);
             self.send_space_event(spaces::Event::SystemDidWake);
+        }
+
+        #[unsafe(method(recvAccessibilityChanged:))]
+        fn recv_accessibility_changed(&self, _: &NSNotification) {
+            self.ivars().input_tx.send(input::Request::AccessibilityChanged);
         }
 
         #[unsafe(method(recvSleepEvent:))]
@@ -275,6 +284,19 @@ impl NotificationCenterInner {
         self.send_space_event(spaces::Event::ScreenRefreshRequested);
     }
 
+    unsafe extern "C-unwind" fn tcc_changed(
+        _: *mut CFNotificationCenter,
+        observer: *mut c_void,
+        _: *const CFString,
+        _: *const c_void,
+        _: *const CFDictionary,
+    ) {
+        // The main run loop delivers this callback. NotificationCenter unregisters
+        // the observer before releasing the handler.
+        let handler = unsafe { &*observer.cast::<Self>() };
+        handler.ivars().input_tx.send(input::Request::AccessibilityChanged);
+    }
+
     unsafe extern "C" fn display_reconfig_callback(
         display_id: u32,
         flags: u32,
@@ -311,6 +333,14 @@ fn should_leave_session_inactive_after_non_login_activation(
 
 pub struct NotificationCenter {
     inner: Retained<NotificationCenterInner>,
+}
+
+impl Drop for NotificationCenter {
+    fn drop(&mut self) {
+        if let Some(center) = CFNotificationCenter::darwin_notify_center() {
+            unsafe { center.remove_every_observer(Retained::as_ptr(&self.inner).cast()) };
+        }
+    }
 }
 
 impl NotificationCenter {
@@ -420,6 +450,23 @@ impl NotificationCenter {
                     "NSProcessInfoPowerStateDidChangeNotification",
                 )),
                 None,
+            );
+            // Removing an Accessibility entry can post only the Darwin notification.
+            CFNotificationCenter::darwin_notify_center()
+                .expect("Darwin notification center")
+                .add_observer(
+                    Retained::as_ptr(&handler).cast(),
+                    Some(NotificationCenterInner::tcc_changed),
+                    Some(&CFString::from_static_str("com.apple.tcc.access.changed")),
+                    std::ptr::null(),
+                    CFNotificationSuspensionBehavior::DeliverImmediately,
+                );
+            distributed_center.addObserver_selector_name_object_suspensionBehavior(
+                &handler,
+                sel!(recvAccessibilityChanged:),
+                Some(&NSString::from_str("com.apple.accessibility.api")),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
             );
             distributed_center.addObserver_selector_name_object_suspensionBehavior(
                 &handler,
