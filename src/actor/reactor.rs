@@ -5668,7 +5668,8 @@ impl Reactor {
         let Some(screen) = self.space_state.screen_by_space(space) else {
             return false;
         };
-        if !window_server::focus_desktop_window(screen, &self.space_state.screens) {
+        let finder_psn = |pid| self.apps.get(&pid)?.handle.finder_psn();
+        if !window_server::focus_desktop(screen, &self.space_state.screens, finder_psn) {
             warn!(?space, "Could not focus the desktop of an empty display");
             return false;
         }

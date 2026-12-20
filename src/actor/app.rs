@@ -32,7 +32,7 @@ use crate::sys::event;
 use crate::sys::executor::Executor;
 use crate::sys::geometry::SameAs;
 use crate::sys::observer::Observer;
-use crate::sys::process::ProcessInfo;
+use crate::sys::process::{ProcessInfo, ProcessSerialNumber};
 use crate::sys::window_server::{self, WindowServerId, WindowServerInfo};
 
 const kAXApplicationActivatedNotification: &str = "AXApplicationActivated";
@@ -286,6 +286,7 @@ fn decode_notification_data(
 
 #[derive(Clone)]
 pub struct AppThreadHandle {
+    finder_psn: Option<ProcessSerialNumber>,
     requests_tx: actor::Sender<Request>,
     interactive_frames: InteractiveFrameQueue,
     frame_authority: FrameAuthority,
@@ -448,9 +449,18 @@ pub struct WindowInventoryToken {
 }
 
 impl AppThreadHandle {
+    pub(crate) fn finder_psn(&self) -> Option<ProcessSerialNumber> {
+        self.finder_psn.filter(|_| !self.requests_tx.is_closed())
+    }
+
     pub(crate) fn new_for_test(requests_tx: actor::Sender<Request>) -> Self {
+        Self::new(requests_tx)
+    }
+
+    fn new(requests_tx: actor::Sender<Request>) -> Self {
         AppThreadHandle {
             requests_tx,
+            finder_psn: None,
             interactive_frames: Default::default(),
             frame_authority: Default::default(),
         }
@@ -458,14 +468,7 @@ impl AppThreadHandle {
 
     pub fn channel() -> (Self, actor::Receiver<Request>) {
         let (requests_tx, rx) = actor::channel();
-        (
-            Self {
-                requests_tx,
-                interactive_frames: Default::default(),
-                frame_authority: Default::default(),
-            },
-            rx,
-        )
+        (Self::new(requests_tx), rx)
     }
 
     pub(crate) fn can_write_frames(&self) -> bool { self.frame_authority.is_current() }
@@ -2832,7 +2835,7 @@ pub(crate) async fn run_app(
     info: AppInfo,
     events_tx: reactor::Sender,
     tx_store: Option<WindowTxStore>,
-    handle: AppThreadHandle,
+    mut handle: AppThreadHandle,
     requests_rx: actor::Receiver<Request>,
 ) {
     let app = AXUIElement::application(pid);
@@ -2898,6 +2901,9 @@ pub(crate) async fn run_app(
         tx_store,
     };
 
+    if info.bundle_id.as_deref() == Some("com.apple.finder") {
+        handle.finder_psn = Some(process_info.psn);
+    }
     state.run(info, handle, requests_rx, notifications_rx).await;
 }
 
@@ -3454,6 +3460,16 @@ mod tests {
     use crate::layout_engine::LayoutCommand;
     use crate::sys::screen::SpaceId;
     use crate::sys::window_server::WindowServerId;
+
+    #[test]
+    fn finder_psn_expires_with_the_app_thread() {
+        let (mut handle, rx) = super::AppThreadHandle::channel();
+        assert!(handle.finder_psn().is_none());
+        handle.finder_psn = Some(Default::default());
+        assert!(handle.finder_psn().is_some());
+        drop(rx);
+        assert!(handle.finder_psn().is_none());
+    }
 
     #[test]
     fn inventory_selection_keeps_the_canonical_handle_without_merging_other_windows() {
