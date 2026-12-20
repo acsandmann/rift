@@ -5,7 +5,7 @@ use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2_app_kit::{NSEvent, NSEventType, NSWorkspace};
 use objc2_core_foundation::{
@@ -38,9 +38,7 @@ use crate::sys::{gesture, power, window_server};
 
 const MOUSE_MOVE_MIN_INTERVAL_NS_NORMAL: u64 = 16_000_000; // 16ms ~= 62 Hz
 const MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER: u64 = 32_000_000; // 32ms ~= 31 Hz
-// Each check is a synchronous tccd round trip on the input thread.
-const ACCESSIBILITY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
-const ACCESSIBILITY_CHECK_TOLERANCE: Duration = Duration::from_millis(200);
+const ACCESSIBILITY_SETTLE: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub enum Request {
@@ -55,6 +53,7 @@ pub enum Request {
     EnforceHidden,
     SpaceStateUpdated(ForwardedSpaceState, CoordinateConverter),
     SetSessionOnConsole(bool),
+    AccessibilityChanged,
     SetEventProcessing(bool),
     SetFocusFollowsMouseEnabled(bool),
     EnableHotkeys,
@@ -100,9 +99,7 @@ pub struct Input {
     requests_rx: Option<Receiver>,
     state: RefCell<State>,
     event_mask: Cell<CGEventMask>,
-    session_on_console: Cell<bool>,
-    /// macOS stops delivering events that an untrusted active tap passes on.
-    accessibility_trusted: Cell<bool>,
+    tap_access: Cell<TapAccess>,
     mission_control_active: Cell<bool>,
     activate_on_hotkey_release: Cell<bool>,
     overview_hotkey: Cell<Option<OverviewHotkey>>,
@@ -200,10 +197,11 @@ enum Recovery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AccessibilityCheck {
-    Trusted,
-    /// The tap is down; Rift cannot manage windows and must exit.
-    Revoked,
+enum TapAccess {
+    OffConsole,
+    Rechecking(Instant),
+    Denied,
+    Ready,
 }
 
 unsafe fn drop_input_ctx(ptr: *mut std::ffi::c_void) {
@@ -220,7 +218,7 @@ fn session_is_on_console() -> Option<bool> {
 
 impl Input {
     fn desired_event_mask(&self) -> CGEventMask {
-        if !self.session_on_console.get() || !self.accessibility_trusted.get() {
+        if self.tap_access.get() != TapAccess::Ready {
             return 0;
         }
         let state = self.state.borrow();
@@ -320,10 +318,10 @@ impl Input {
             return;
         }
 
-        self.reset_gestures();
         self.tap.borrow_mut().take();
+        self.event_mask.set(0);
+        self.reset_gestures();
         if next_mask == 0 {
-            self.event_mask.set(0);
             return;
         }
         let Some(new_tap) = self.create_tap_with_mask(next_mask, recovery_tx.clone()) else {
@@ -335,17 +333,22 @@ impl Input {
         self.event_mask.set(next_mask);
     }
 
-    fn on_accessibility_check(
+    fn revalidate_accessibility(
         &self,
         trusted: bool,
         recovery_tx: &tokio::sync::mpsc::UnboundedSender<Recovery>,
-    ) -> AccessibilityCheck {
+    ) {
+        // AX can still report trust after removal. Only a fresh active HID tap
+        // confirms access. Stay suspended until another notification otherwise.
         if trusted {
-            return AccessibilityCheck::Trusted;
+            self.tap_access.set(TapAccess::Ready);
+            self.rebuild_event_tap_mask_if_needed(recovery_tx);
+            if self.tap.borrow().is_some() {
+                self.reconcile_after_tap_reenabled();
+                return;
+            }
         }
-        self.accessibility_trusted.set(false);
-        self.rebuild_event_tap_mask_if_needed(recovery_tx);
-        AccessibilityCheck::Revoked
+        self.tap_access.set(TapAccess::Denied);
     }
 
     fn rebuild_invalidated_event_tap(
@@ -353,7 +356,7 @@ impl Input {
         generation: u64,
         recovery_tx: &tokio::sync::mpsc::UnboundedSender<Recovery>,
     ) {
-        if generation != self.tap_generation.get() {
+        if generation != self.tap_generation.get() || self.tap.borrow().is_none() {
             debug!(generation, "Ignoring invalidation from a replaced event tap");
             return;
         }
@@ -393,8 +396,7 @@ impl Input {
             requests_rx: Some(requests_rx),
             state: RefCell::new(state),
             event_mask: Cell::new(0),
-            session_on_console: Cell::new(true),
-            accessibility_trusted: Cell::new(true),
+            tap_access: Cell::new(TapAccess::Ready),
             mission_control_active: Cell::new(false),
             activate_on_hotkey_release: Cell::new(
                 config.settings.ui.mission_control.activate_on_hotkey_release,
@@ -435,7 +437,9 @@ impl Input {
 
         let this = Box::new(self);
 
-        this.session_on_console.set(session_is_on_console().unwrap_or(true));
+        if session_is_on_console() == Some(false) {
+            this.tap_access.set(TapAccess::OffConsole);
+        }
         this.rebuild_event_tap_mask_if_needed(&recovery_tx);
         let _gesture_monitor = this.gesture_control.start(this.events_tx.clone());
 
@@ -448,26 +452,29 @@ impl Input {
             }
         }
 
-        // One reusable hold timer, rearmed only when the deadline changes.
-        let mut hold_timer = Timer::manual();
+        // Suspending the tap clears held gestures, so the deadlines are exclusive.
+        let mut timer = Timer::manual();
         let mut armed = None;
-        let mut accessibility_timer =
-            Timer::repeating(ACCESSIBILITY_CHECK_INTERVAL, ACCESSIBILITY_CHECK_INTERVAL)
-                .with_tolerance(ACCESSIBILITY_CHECK_TOLERANCE);
         loop {
-            let hold_deadline = this.gesture_filter.borrow().hold_deadline();
-            if hold_deadline != armed {
-                armed = hold_deadline;
-                hold_timer.set_next_fire(hold_deadline.map_or(Duration::MAX, |d| {
-                    d.saturating_duration_since(std::time::Instant::now())
-                }));
+            let deadline = match this.tap_access.get() {
+                TapAccess::Rechecking(at) => Some(at),
+                _ => this.gesture_filter.borrow().hold_deadline(),
+            };
+            if deadline != armed {
+                armed = deadline;
+                timer.set_next_fire(
+                    deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now())),
+                );
             }
             tokio::select! {
-                Some(()) = hold_timer.next(), if armed.is_some() => {
-                    // Fires once per arm; rearm next turn even if the deadline is unchanged.
+                Some(()) = timer.next(), if armed.is_some() => {
                     armed = None;
-                    let owner = this.gesture_control.ownership_guard();
-                    this.gesture_filter.borrow_mut().release_expired(*owner);
+                    if matches!(this.tap_access.get(), TapAccess::Rechecking(_)) {
+                        this.revalidate_accessibility(crate::sys::accessibility::ax_is_trusted(), &recovery_tx);
+                    } else {
+                        let owner = this.gesture_control.ownership_guard();
+                        this.gesture_filter.borrow_mut().release_expired(*owner);
+                    }
                 }
 
                 // select evaluates disabled futures too; defer timer creation
@@ -476,17 +483,6 @@ impl Input {
                     if this.tap.borrow().is_none() && this.desired_event_mask() != 0 => {
                     this.rebuild_event_tap_mask_if_needed(&recovery_tx);
                     if this.tap.borrow().is_some() { this.reconcile_after_tap_reenabled(); }
-                }
-                Some(()) = accessibility_timer.next() => {
-                    let trusted = crate::sys::accessibility::ax_is_trusted();
-                    if this.on_accessibility_check(trusted, &recovery_tx)
-                        == AccessibilityCheck::Revoked
-                    {
-                        // Exit code 1 makes launchd restart Rift, which then waits
-                        // for the permission at startup.
-                        error!("Accessibility permission was revoked; exiting");
-                        std::process::exit(1);
-                    }
                 }
                 maybe_recovery = recovery_rx.recv() => {
                     let Some(recovery) = maybe_recovery else { break };
@@ -541,11 +537,22 @@ impl Input {
         let mut should_rebuild_mask = false;
         let mut state = self.state.borrow_mut();
         match request {
-            Request::SetSessionOnConsole(on_console) => {
+            Request::AccessibilityChanged if self.tap_access.get() == TapAccess::OffConsole => {
+                return;
+            }
+            Request::AccessibilityChanged | Request::SetSessionOnConsole(true) => {
                 drop(state);
-                if self.session_on_console.replace(on_console) != on_console {
-                    self.reconcile_after_tap_reenabled();
+                // Never leave an untrusted active tap swallowing input while TCC settles.
+                self.tap_access
+                    .set(TapAccess::Rechecking(Instant::now() + ACCESSIBILITY_SETTLE));
+                self.rebuild_event_tap_mask_if_needed(recovery_tx);
+                return;
+            }
+            Request::SetSessionOnConsole(false) => {
+                drop(state);
+                if self.tap_access.replace(TapAccess::OffConsole) != TapAccess::OffConsole {
                     self.rebuild_event_tap_mask_if_needed(recovery_tx);
+                    self.reconcile_after_tap_reenabled();
                 }
                 return;
             }
@@ -2136,32 +2143,40 @@ mod tests {
     }
 
     #[test]
-    fn revoked_accessibility_keeps_the_event_tap_down() {
+    fn permission_changes_suspend_recovery_until_revalidated() {
         let (input, _, _) = input();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         assert_ne!(input.desired_event_mask(), 0);
-        input.accessibility_trusted.set(false);
+        input.event_mask.set(input.desired_event_mask());
+        input.on_request(Request::AccessibilityChanged, &tx);
+        assert_eq!(input.event_mask.get(), 0);
+        let TapAccess::Rechecking(first) = input.tap_access.get() else {
+            panic!()
+        };
+        input.on_request(Request::AccessibilityChanged, &tx);
+        assert!(matches!(input.tap_access.get(), TapAccess::Rechecking(next) if next >= first));
+        input.rebuild_invalidated_event_tap(input.tap_generation.get(), &tx);
         assert_eq!(input.desired_event_mask(), 0);
+        input.revalidate_accessibility(false, &tx);
+        assert_eq!(input.tap_access.get(), TapAccess::Denied);
+        assert_eq!(input.desired_event_mask(), 0);
+        assert!(input.tap.borrow().is_none());
+
+        input.on_request(Request::AccessibilityChanged, &tx);
+        assert!(matches!(input.tap_access.get(), TapAccess::Rechecking(_)));
     }
 
     #[test]
-    fn accessibility_check_tears_the_tap_down_only_when_revoked() {
+    fn leaving_console_cancels_pending_permission_check() {
         let (input, _, _) = input();
-        let (recovery_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let installed = input.desired_event_mask();
-        input.event_mask.set(installed);
-
-        assert_eq!(
-            input.on_accessibility_check(true, &recovery_tx),
-            AccessibilityCheck::Trusted
-        );
-        assert_eq!(input.event_mask.get(), installed);
-
-        assert_eq!(
-            input.on_accessibility_check(false, &recovery_tx),
-            AccessibilityCheck::Revoked
-        );
-        assert_eq!(input.event_mask.get(), 0);
-        assert!(input.tap.borrow().is_none());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        input.on_request(Request::AccessibilityChanged, &tx);
+        input.on_request(Request::SetSessionOnConsole(false), &tx);
+        input.on_request(Request::AccessibilityChanged, &tx);
+        assert_eq!(input.tap_access.get(), TapAccess::OffConsole);
+        input.on_request(Request::SetSessionOnConsole(true), &tx);
+        assert!(matches!(input.tap_access.get(), TapAccess::Rechecking(_)));
+        assert_eq!(input.desired_event_mask(), 0);
     }
 
     #[test]
