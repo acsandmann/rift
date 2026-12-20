@@ -1493,13 +1493,12 @@ mod layout_library_tests {
     }
 
     #[test]
-    fn workspace_symbols_resolve_names_and_cache_native_images() {
+    fn workspace_symbols_resolve_names() {
         let settings = MenuBarSettings {
             workspace_symbols: [
                 ("Reading Room".into(), "book".into()),
                 ("2".into(), "terminal".into()),
                 ("Blank".into(), " ".into()),
-                ("Unavailable".into(), "rift.test.unavailable.symbol".into()),
             ]
             .into(),
             ..Default::default()
@@ -1522,7 +1521,19 @@ mod layout_library_tests {
         }
         displays[1].workspaces[0].is_active = false;
         assert!(active_status_workspace(&displays).is_none());
+    }
 
+    #[test]
+    #[ignore = "requires native AppKit symbol images"]
+    fn workspace_symbols_cache_native_images() {
+        let settings = MenuBarSettings {
+            workspace_symbols: [
+                ("Reading Room".into(), "book".into()),
+                ("Unavailable".into(), "rift.test.unavailable.symbol".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
         let mut text = TextIndicator::default();
         let available = workspace("one", 0, "Reading Room", true, "bsp");
         let unavailable = workspace("two", 1, "Unavailable", true, "bsp");

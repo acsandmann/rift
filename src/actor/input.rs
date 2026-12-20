@@ -2132,6 +2132,7 @@ mod tests {
             0,
         )
         .unwrap();
+        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         CGEvent::set_location(Some(&event), CGPoint::new(30.0, 40.0));
         assert!(!input.on_event(CGEventType::ScrollWheel, &event, None));
         let (
@@ -2442,6 +2443,7 @@ mod tests {
         input.on_request(Request::EnableHotkeys, &recovery);
         let key = |code| {
             let event = CGEvent::new_keyboard_event(None, code, true).unwrap();
+            CGEvent::set_flags(Some(&event), CGEventFlags::empty());
             input.on_event(CGEventType::KeyDown, &event, None)
         };
         let global = |event| {
@@ -2724,6 +2726,7 @@ mod tests {
             .push(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig));
 
         let a = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        CGEvent::set_flags(Some(&a), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &a, None));
         assert_eq!(input.active_mode.get(), 1);
         assert!(matches!(
