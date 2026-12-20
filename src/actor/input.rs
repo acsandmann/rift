@@ -5,7 +5,7 @@ use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dispatchr::qos::QoS;
 use dispatchr::time::Time;
@@ -100,6 +100,7 @@ pub struct Input {
     events_tx: reactor::Sender,
     requests_rx: Option<Receiver>,
     state: RefCell<State>,
+    /// Mask of the installed tap. Zero whenever the tap is absent.
     event_mask: Cell<CGEventMask>,
     session_on_console: Cell<bool>,
     tap_access: Cell<TapAccess>,
@@ -186,10 +187,12 @@ impl Default for State {
 pub type Sender = actor::Sender<Request>;
 pub type Receiver = actor::Receiver<Request>;
 
+type RecoverySender = tokio::sync::mpsc::UnboundedSender<Recovery>;
+
 struct CallbackCtx {
     // Input owns the tap; the callback cannot outlive it or leave its thread.
     this: *const Input,
-    recovery_tx: tokio::sync::mpsc::UnboundedSender<Recovery>,
+    recovery_tx: RecoverySender,
     tap_generation: u64,
 }
 
@@ -226,8 +229,12 @@ fn session_is_on_console() -> Option<bool> {
 
 impl Input {
     fn desired_event_mask(&self) -> CGEventMask {
-        if !self.session_on_console.get() || self.tap_access.get() != TapAccess::Ready {
+        if !self.session_on_console.get() || self.tap_access.get() == TapAccess::Denied {
             return 0;
+        }
+        // Freeze the installed mask (zero if the tap is down) until the check finishes.
+        if self.tap_access.get().pending() {
+            return self.event_mask.get();
         }
         let state = self.state.borrow();
         let disable_hotkey = self.disable_hotkey.borrow();
@@ -284,7 +291,7 @@ impl Input {
     fn create_tap_with_mask(
         &self,
         mask: CGEventMask,
-        recovery_tx: tokio::sync::mpsc::UnboundedSender<Recovery>,
+        recovery_tx: RecoverySender,
     ) -> Option<crate::sys::event_tap::EventTap> {
         let tap_generation = self.tap_generation.get().wrapping_add(1);
         let ctx = Box::new(CallbackCtx {
@@ -307,33 +314,29 @@ impl Input {
             )
         };
 
-        if tap.is_none() {
-            unsafe { drop(Box::from_raw(ctx_ptr as *mut CallbackCtx)) };
-        }
-
         if tap.is_some() {
             self.tap_generation.set(tap_generation);
+        } else {
+            unsafe { drop(Box::from_raw(ctx_ptr as *mut CallbackCtx)) };
         }
         tap
     }
 
     fn drop_event_tap(&self) {
+        if self.event_mask.replace(0) == 0 {
+            return;
+        }
         self.tap.borrow_mut().take();
-        self.event_mask.set(0);
+        if self.tap_access.get().pending() {
+            // A check started with a live tap cannot authorize restoration.
+            self.tap_access.set(TapAccess::CheckAgain);
+        }
         self.reset_gestures();
     }
 
-    fn rebuild_event_tap_mask_if_needed(
-        &self,
-        recovery_tx: &tokio::sync::mpsc::UnboundedSender<Recovery>,
-    ) {
-        // Keep a working tap during unrelated TCC edits, but defer mask changes
-        // and recovery until the check finishes.
-        if self.tap_access.get().pending() {
-            return;
-        }
+    fn rebuild_event_tap_mask_if_needed(&self, recovery_tx: &RecoverySender) {
         let next_mask = self.desired_event_mask();
-        if next_mask == self.event_mask.get() && (next_mask == 0 || self.tap.borrow().is_some()) {
+        if next_mask == self.event_mask.get() {
             return;
         }
 
@@ -350,7 +353,7 @@ impl Input {
         self.event_mask.set(next_mask);
     }
 
-    fn check_access(&self, tx: &tokio::sync::mpsc::UnboundedSender<Recovery>) {
+    fn check_access(&self, tx: &RecoverySender) {
         if !self.session_on_console.get() {
             return;
         }
@@ -359,29 +362,29 @@ impl Input {
             return;
         }
         self.tap_access.set(TapAccess::Checking);
+        let restoring = self.event_mask.get() == 0;
         let queue = dispatchr::queue::global(QoS::UserInitiated).unwrap();
-        queue.after_f_s(Time::NOW, tx.clone(), |tx| {
+        queue.after_f_s(Time::NOW, (tx.clone(), restoring), |(tx, restoring)| {
             if tx.is_closed() {
                 return;
             }
-            let granted = crate::sys::accessibility::has_event_tap_access();
+            let granted = crate::sys::accessibility::has_event_tap_access(restoring);
             let _ = tx.send(Recovery::AccessChecked(granted));
         });
     }
 
-    fn access_checked(&self, granted: bool, tx: &tokio::sync::mpsc::UnboundedSender<Recovery>) {
+    fn access_checked(&self, granted: bool, tx: &RecoverySender) {
         let again = self.tap_access.replace(TapAccess::Denied) == TapAccess::CheckAgain;
         if !granted {
-            self.rebuild_event_tap_mask_if_needed(tx);
+            self.drop_event_tap();
         }
         if again {
-            // A newer edit invalidates a positive result. Never reinstall from it.
             self.check_access(tx);
         } else if granted && self.session_on_console.get() {
             let generation = self.tap_generation.get();
             self.tap_access.set(TapAccess::Ready);
             self.rebuild_event_tap_mask_if_needed(tx);
-            if self.tap.borrow().is_none() {
+            if self.event_mask.get() == 0 {
                 self.tap_access.set(TapAccess::Denied);
             } else if generation != self.tap_generation.get() {
                 self.reconcile_after_tap_reenabled();
@@ -389,17 +392,13 @@ impl Input {
         }
     }
 
-    fn rebuild_invalidated_event_tap(
-        &self,
-        generation: u64,
-        recovery_tx: &tokio::sync::mpsc::UnboundedSender<Recovery>,
-    ) {
-        if generation != self.tap_generation.get() || self.tap.borrow().is_none() {
+    fn rebuild_invalidated_event_tap(&self, generation: u64, recovery_tx: &RecoverySender) {
+        if generation != self.tap_generation.get() || self.event_mask.get() == 0 {
             debug!(generation, "Ignoring invalidation from a replaced event tap");
             return;
         }
 
-        self.tap.borrow_mut().take();
+        self.drop_event_tap();
         self.reconcile_after_tap_reenabled();
         self.rebuild_event_tap_mask_if_needed(recovery_tx);
     }
@@ -489,41 +488,43 @@ impl Input {
             }
         }
 
-        // One reusable hold timer, rearmed only when the deadline changes.
-        let mut hold_timer = Timer::manual();
+        // One timer for gesture holds, stalled permission checks and tap recovery.
+        let mut timer = Timer::manual();
         let mut armed = None;
-        let mut access_timeout = None;
+        let mut tap_deadline = None;
         loop {
-            // A stalled tccd must not leave a revoked tap swallowing input.
-            if this.tap_access.get().pending() && this.tap.borrow().is_some() {
-                access_timeout.get_or_insert_with(|| Timer::sleep(Duration::from_millis(250)));
+            let installed = this.event_mask.get() != 0;
+            if installed && this.tap_access.get().pending() {
+                tap_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+            } else if !installed && this.desired_event_mask() != 0 {
+                tap_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
             } else {
-                access_timeout = None;
+                tap_deadline = None;
             }
-            let hold_deadline = this.gesture_filter.borrow().hold_deadline();
-            if hold_deadline != armed {
-                armed = hold_deadline;
-                hold_timer.set_next_fire(hold_deadline.map_or(Duration::MAX, |d| {
-                    d.saturating_duration_since(std::time::Instant::now())
-                }));
+            let hold = this.gesture_filter.borrow().hold_deadline();
+            let deadline = hold.into_iter().chain(tap_deadline).min();
+            if deadline != armed {
+                armed = deadline;
+                timer.set_next_fire(
+                    deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now())),
+                );
             }
             tokio::select! {
-                _ = async { access_timeout.as_mut().unwrap().await }, if access_timeout.is_some() => {
-                    this.drop_event_tap();
-                }
-                Some(()) = hold_timer.next(), if armed.is_some() => {
-                    // Fires once per arm; rearm next turn even if the deadline is unchanged.
+                Some(()) = timer.next(), if armed.is_some() => {
                     armed = None;
-                    let owner = this.gesture_control.ownership_guard();
-                    this.gesture_filter.borrow_mut().release_expired(*owner);
-                }
-
-                // select evaluates disabled futures too; defer timer creation
-                // so healthy taps allocate no timer and schedule no wakeup.
-                _ = async { Timer::sleep(Duration::from_secs(1)).with_tolerance(Duration::from_millis(100)).await },
-                    if this.tap.borrow().is_none() && this.desired_event_mask() != 0 => {
-                    this.rebuild_event_tap_mask_if_needed(&recovery_tx);
-                    if this.tap.borrow().is_some() { this.reconcile_after_tap_reenabled(); }
+                    if deadline != tap_deadline {
+                        let owner = this.gesture_control.ownership_guard();
+                        this.gesture_filter.borrow_mut().release_expired(*owner);
+                        continue;
+                    }
+                    tap_deadline = None;
+                    if installed {
+                        // A stalled tccd must not leave a revoked tap swallowing input.
+                        this.drop_event_tap();
+                    } else {
+                        this.rebuild_event_tap_mask_if_needed(&recovery_tx);
+                        if this.event_mask.get() != 0 { this.reconcile_after_tap_reenabled(); }
+                    }
                 }
                 maybe_recovery = recovery_rx.recv() => {
                     let Some(recovery) = maybe_recovery else { break };
@@ -544,11 +545,7 @@ impl Input {
         }
     }
 
-    fn on_request(
-        &self,
-        request: Request,
-        recovery_tx: &tokio::sync::mpsc::UnboundedSender<Recovery>,
-    ) {
+    fn on_request(&self, request: Request, recovery_tx: &RecoverySender) {
         let reset_gestures = match &request {
             Request::SpaceStateUpdated(snapshot, _) => !snapshot
                 .screens
@@ -582,14 +579,13 @@ impl Input {
             Request::AccessibilityChanged => self.check_access(recovery_tx),
             Request::SetSessionOnConsole(on_console) => {
                 drop(state);
-                if self.session_on_console.replace(on_console) == on_console {
-                    return;
-                }
-                if on_console {
-                    self.check_access(recovery_tx);
-                } else {
-                    self.drop_event_tap();
-                    self.reconcile_after_tap_reenabled();
+                match (self.session_on_console.replace(on_console), on_console) {
+                    (false, true) => self.check_access(recovery_tx),
+                    (true, false) => {
+                        self.drop_event_tap();
+                        self.reconcile_after_tap_reenabled();
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -2187,13 +2183,18 @@ mod tests {
         assert_ne!(mask, 0);
         input.event_mask.set(mask);
         input.on_request(Request::AccessibilityChanged, &tx);
+        assert_eq!(input.desired_event_mask(), mask);
         input.rebuild_event_tap_mask_if_needed(&tx);
         assert_eq!(input.event_mask.get(), mask);
-        assert_eq!(input.desired_event_mask(), 0);
 
         input.on_request(Request::AccessibilityChanged, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::CheckAgain);
         input.access_checked(true, &tx);
+        assert_eq!(input.tap_access.get(), TapAccess::Checking);
+        assert_eq!(input.event_mask.get(), mask);
+        input.drop_event_tap();
+        input.access_checked(true, &tx);
+        assert_eq!(input.desired_event_mask(), 0);
         assert_eq!(input.tap_access.get(), TapAccess::Checking);
         input.access_checked(false, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::Denied);

@@ -110,11 +110,13 @@ unsafe extern "C" {
 }
 
 /// Both calls can block on tccd. Only run this on a worker queue.
-pub(crate) fn has_event_tap_access() -> bool {
+pub(crate) fn has_event_tap_access(restoring: bool) -> bool {
     // IOHIDLib.h. AX alone can keep returning true after the entry is deleted.
     const POST_EVENT: u32 = 0;
     const GRANTED: u32 = 0;
-    unsafe { IOHIDCheckAccess(POST_EVENT) == GRANTED && ax_is_trusted() }
+    // Before 27.3 there is no separate all-applications scope to recheck.
+    let granted = unsafe { IOHIDCheckAccess(POST_EVENT) } == GRANTED;
+    granted && ((!restoring && !*IS_MACOS_27_3_OR_NEWER) || ax_is_trusted())
 }
 
 #[inline]
