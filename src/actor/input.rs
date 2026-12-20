@@ -59,7 +59,13 @@ pub enum Request {
     KeyboardLayoutChanged(MissionControlSettings),
     ConfigUpdated(Arc<Config>),
     /// Complete gesture routes for visible spaces with Rift management enabled.
-    LayoutModesChanged(Vec<(SpaceId, crate::common::config::LayoutMode)>),
+    LayoutModesChanged(
+        Vec<(
+            SpaceId,
+            crate::common::config::LayoutMode,
+            crate::common::config::ScrollingOrientation,
+        )>,
+    ),
     SetLowPowerMode(bool),
     SetMissionControlActive(bool, Vec<CGRect>),
     ReleaseMissionControl,
@@ -147,7 +153,13 @@ struct State {
     pressed_keys: HashSet<KeyCode>,
     current_flags: CGEventFlags,
     screen_spaces: Vec<(CGRect, SpaceId)>,
-    layout_mode_by_space: HashMap<SpaceId, crate::common::config::LayoutMode>,
+    layout_routes_by_space: HashMap<
+        SpaceId,
+        (
+            crate::common::config::LayoutMode,
+            crate::common::config::ScrollingOrientation,
+        ),
+    >,
     mouse_features_enabled: bool,
     mouse_settings: DragDropSettings,
     captured_button: Option<crate::actor::drag::MouseButton>,
@@ -169,7 +181,7 @@ impl Default for State {
             pressed_keys: HashSet::with_capacity_and_hasher(256, Default::default()),
             current_flags: CGEventFlags::empty(),
             screen_spaces: Vec::new(),
-            layout_mode_by_space: HashMap::default(),
+            layout_routes_by_space: HashMap::default(),
             mouse_features_enabled: false,
             mouse_settings: DragDropSettings::default(),
             captured_button: None,
@@ -479,10 +491,10 @@ impl Input {
                 .eq(self.state.borrow().screen_spaces.iter().copied()),
             Request::LayoutModesChanged(modes) => {
                 let state = self.state.borrow();
-                modes.len() != state.layout_mode_by_space.len()
-                    || modes
-                        .iter()
-                        .any(|(space, mode)| state.layout_mode_by_space.get(space) != Some(mode))
+                modes.len() != state.layout_routes_by_space.len()
+                    || modes.iter().any(|(space, mode, orientation)| {
+                        state.layout_routes_by_space.get(space) != Some(&(*mode, *orientation))
+                    })
             }
             Request::SetEventProcessing(enabled) => {
                 *enabled != self.state.borrow().event_processing_enabled
@@ -685,13 +697,13 @@ impl Input {
                 should_rebuild_mask = true;
             }
             Request::LayoutModesChanged(modes) => {
-                state.layout_mode_by_space.clear();
-                for (space, mode) in modes {
-                    state.layout_mode_by_space.insert(space, mode);
+                state.layout_routes_by_space.clear();
+                for (space, mode, orientation) in modes {
+                    state.layout_routes_by_space.insert(space, (mode, orientation));
                 }
                 debug!(
                     "Updated layout modes for {} spaces",
-                    state.layout_mode_by_space.len()
+                    state.layout_routes_by_space.len()
                 );
             }
             Request::SetLowPowerMode(enabled) => {
@@ -713,8 +725,9 @@ impl Input {
                     .filter_map(|&(frame, space)| {
                         // Missing routes are disabled or not ready, rather than
                         // candidates for the configured default layout.
-                        let mode = state.layout_mode_by_space.get(&space).copied()?;
-                        Some((frame, space, mode))
+                        let (mode, orientation) =
+                            state.layout_routes_by_space.get(&space).copied()?;
+                        Some((frame, space, mode, orientation))
                     })
                     .collect(),
             );

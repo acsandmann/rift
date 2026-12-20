@@ -61,10 +61,10 @@ fn propagate_single_child_allocations(node: &mut ContainerTreeNode) {
 
 /// Order windows by their logical layout position.
 ///
-/// Windows with a position lead in column-major (left-to-right, then
-/// top-to-bottom) order, which is the scrolling layout's visual order. Floating
-/// windows and layouts without column semantics have no position, so they
-/// follow in their existing stable membership order.
+/// Windows with a position lead in column-major strip order (columns along the
+/// strip's primary axis, then rows within each column). Floating windows and
+/// layouts without column semantics have no position, so they follow in their
+/// existing stable membership order.
 fn sort_by_layout_position(windows: &mut [RuntimeWindowData]) {
     windows.sort_by_key(|window| {
         window.layout_position.map_or((1, usize::MAX, usize::MAX), |position| {

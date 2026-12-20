@@ -882,6 +882,27 @@ mod tests {
         }
     }
     #[test]
+    fn gesture_routing_carries_vertical_scrolling_orientation() {
+        let (mut r, ctx, _, _) = setup_options_threshold(false, false, false, 0.25);
+        r.config.settings.layout.scrolling.orientation =
+            crate::common::config::ScrollingOrientation::Vertical;
+        r.layout_manager.layout_engine.set_layout_settings(&r.config.settings.layout);
+        r.gesture_event(Lifecycle::Reset);
+        let (tx, mut rx) = crate::actor::channel();
+        r.channels.input_tx = Some(tx);
+        r.last_layout_modes_by_space.clear();
+        r.update_event_tap_layout_mode();
+        let crate::actor::input::Request::LayoutModesChanged(modes) = rx.try_recv().unwrap().1
+        else {
+            panic!("gesture routing");
+        };
+        assert_eq!(modes, vec![(
+            ctx.space,
+            LayoutMode::Scrolling,
+            crate::common::config::ScrollingOrientation::Vertical
+        )]);
+    }
+    #[test]
     fn empty_scrolling_workspace_routes_to_workspace_swipe() {
         let (mut r, ctx, _, _) = setup_options_threshold(false, false, false, 0.25);
         r.gesture_event(Lifecycle::Reset);
@@ -900,7 +921,11 @@ mod tests {
         };
         assert_eq!(
             modes,
-            vec![(ctx.space, LayoutMode::Traditional)],
+            vec![(
+                ctx.space,
+                LayoutMode::Traditional,
+                crate::common::config::ScrollingOrientation::Horizontal
+            )],
             "empty strips must not acquire viewport strokes"
         );
         assert_eq!(

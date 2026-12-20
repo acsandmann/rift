@@ -59,7 +59,7 @@ use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::WmEvent;
 use crate::actor::{self, menu_bar, stack_line};
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::{Config, LayoutMode, MouseAction};
+use crate::common::config::{Config, LayoutMode, MouseAction, ScrollingOrientation};
 pub(crate) use crate::layout_engine::WorkspaceDropRequest as OverviewDrop;
 use crate::layout_engine::{self as layout, Direction, LayoutEngine, LayoutEvent};
 use crate::model::WindowStore;
@@ -404,7 +404,7 @@ pub struct Reactor {
     record: Record,
     channels: managers::Channels,
     last_sls_notification_ids: Vec<u32>,
-    last_layout_modes_by_space: HashMap<SpaceId, LayoutMode>,
+    last_layout_modes_by_space: HashMap<SpaceId, (LayoutMode, ScrollingOrientation)>,
     window_notify_tx: Option<crate::actor::window_notify::Sender>,
     window_tx_store: WindowTxStore,
     menu_state: MenuState,
@@ -5361,27 +5361,34 @@ impl Reactor {
             && !self.is_in_drag()
             && self.config.settings.layout.scrolling.gestures.propagate_to_workspace_swipe
         {
-            let invert = self.config.settings.layout.scrolling.gestures.invert_horizontal;
-            let next = match dir {
-                Direction::Left => Some(invert),
-                Direction::Right => Some(!invert),
-                _ => None,
-            };
-            if let (Some(next), Some(space)) = (
-                next,
-                workspace_switch_space.or_else(|| self.command_context_space()),
-            ) && self.swipe_workspace(
-                changes,
-                space,
-                Some(self.config.settings.gestures.skip_empty),
-                next,
-                self.config
-                    .settings
-                    .gestures
-                    .haptics_enabled
-                    .then_some(self.config.settings.gestures.haptic_pattern),
-            ) {
-                return;
+            if let Some(space) = workspace_switch_space.or_else(|| self.command_context_space()) {
+                let orientation =
+                    self.layout_manager.layout_engine.scrolling_orientation_for_space(space);
+                let invert = match orientation {
+                    ScrollingOrientation::Horizontal => {
+                        self.config.settings.layout.scrolling.gestures.invert_horizontal
+                    }
+                    ScrollingOrientation::Vertical => {
+                        self.config.settings.layout.scrolling.gestures.invert_vertical
+                    }
+                };
+                let next = match dir {
+                    Direction::Left | Direction::Up => invert,
+                    Direction::Right | Direction::Down => !invert,
+                };
+                if self.swipe_workspace(
+                    changes,
+                    space,
+                    Some(self.config.settings.gestures.skip_empty),
+                    next,
+                    self.config
+                        .settings
+                        .gestures
+                        .haptics_enabled
+                        .then_some(self.config.settings.gestures.haptic_pattern),
+                ) {
+                    return;
+                }
             }
         }
 
@@ -5860,7 +5867,7 @@ impl Reactor {
         };
 
         let last_modes = &self.last_layout_modes_by_space;
-        let mut modes: Vec<(SpaceId, crate::common::config::LayoutMode)> =
+        let mut modes: Vec<(SpaceId, crate::common::config::LayoutMode, ScrollingOrientation)> =
             Vec::with_capacity(self.space_state.screens.len());
         let mut changed = false;
 
@@ -5876,7 +5883,7 @@ impl Reactor {
             }
 
             // Keep first occurrence only if multiple screens briefly report the same space.
-            if modes.iter().any(|(existing, _)| *existing == space) {
+            if modes.iter().any(|(existing, _, _)| *existing == space) {
                 continue;
             }
 
@@ -5891,17 +5898,21 @@ impl Reactor {
                 }) {
                 mode = crate::common::config::LayoutMode::Traditional;
             }
-            if last_modes.get(&space).copied() != Some(mode) {
+            let orientation = engine.scrolling_orientation_for_space(space);
+            if last_modes.get(&space).copied() != Some((mode, orientation)) {
                 changed = true;
             }
-            modes.push((space, mode));
+            modes.push((space, mode, orientation));
         }
 
         if !changed && modes.len() == last_modes.len() {
             return;
         }
 
-        let modes_by_space = modes.iter().copied().collect();
+        let modes_by_space = modes
+            .iter()
+            .map(|&(space, mode, orientation)| (space, (mode, orientation)))
+            .collect();
         self.last_layout_modes_by_space = modes_by_space;
         input_tx.send(crate::actor::input::Request::LayoutModesChanged(modes));
     }

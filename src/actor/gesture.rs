@@ -9,7 +9,7 @@ use objc2_core_graphics::CGEvent;
 use parking_lot::Mutex;
 
 use crate::actor::reactor::{Event, Sender};
-use crate::common::config::{Config, HapticPattern, LayoutMode};
+use crate::common::config::{Config, HapticPattern, LayoutMode, ScrollingOrientation};
 use crate::sys::dispatch::{DispatchExt, gesture_deadline_queue};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::gesture::{Owner, Ownership};
@@ -18,7 +18,7 @@ use crate::sys::screen::SpaceId;
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
     pub session: u64,
-    /// Cumulative working-area widths (normalized touch travel times sensitivity).
+    /// Cumulative working-area extent travel (normalized touch travel times sensitivity).
     pub total_x: f64,
     pub timestamp: Duration,
 }
@@ -32,10 +32,12 @@ pub struct ActionConfig {
     pub propagate: bool,
     pub boundary_threshold: f64,
     pub animate: Option<bool>,
+    pub orientation: ScrollingOrientation,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     scroll: Option<ActionConfig>,
+    scroll_invert_vertical: bool,
     workspace: Option<ActionConfig>,
     consume: bool,
     skip_empty: Option<bool>,
@@ -62,7 +64,9 @@ impl Settings {
                 propagate: false,
                 boundary_threshold: 0.0,
                 animate: None,
+                orientation: ScrollingOrientation::Horizontal,
             }),
+            scroll_invert_vertical: s.invert_vertical,
             scroll: s.enabled.then_some(ActionConfig {
                 fingers: s.fingers.max(1),
                 invert: s.invert_horizontal,
@@ -72,6 +76,7 @@ impl Settings {
                 propagate: s.propagate_to_workspace_swipe,
                 boundary_threshold: s.workspace_switch_threshold.max(0.0),
                 animate: None,
+                orientation: ScrollingOrientation::Horizontal,
             }),
         }
     }
@@ -82,10 +87,30 @@ impl Settings {
         self.scroll.into_iter().chain(self.workspace).any(|a| a.fingers == fingers)
     }
 
-    fn action_for(self, mode: LayoutMode, fingers: usize) -> Option<ActionConfig> {
-        self.scroll
+    fn scroll_action(self, orientation: ScrollingOrientation) -> Option<ActionConfig> {
+        self.scroll.map(|mut action| {
+            action.orientation = orientation;
+            if orientation == ScrollingOrientation::Vertical {
+                action.invert = self.scroll_invert_vertical;
+            }
+            action
+        })
+    }
+
+    fn action_for(
+        self,
+        mode: LayoutMode,
+        orientation: ScrollingOrientation,
+        fingers: usize,
+    ) -> Option<ActionConfig> {
+        self.scroll_action(orientation)
             .filter(|a| mode == LayoutMode::Scrolling && a.fingers == fingers)
-            .or_else(|| self.workspace.filter(|a| a.fingers == fingers))
+            .or_else(|| {
+                self.workspace.filter(|a| a.fingers == fingers).map(|mut action| {
+                    action.orientation = orientation;
+                    action
+                })
+            })
     }
 }
 #[derive(Clone, Debug)]
@@ -123,7 +148,7 @@ struct Routing {
     ui_session: u64,
     settings: Settings,
     enabled: bool,
-    screens: Vec<(CGRect, SpaceId, LayoutMode)>,
+    screens: Vec<(CGRect, SpaceId, LayoutMode, ScrollingOrientation)>,
 }
 #[derive(Clone, Debug)]
 pub struct Control {
@@ -187,7 +212,7 @@ impl Control {
         &self,
         settings: Settings,
         enabled: bool,
-        screens: Vec<(CGRect, SpaceId, LayoutMode)>,
+        screens: Vec<(CGRect, SpaceId, LayoutMode, ScrollingOrientation)>,
     ) {
         let mut r = self.routing.lock();
         r.settings = settings;
@@ -244,9 +269,10 @@ impl Control {
             return None;
         }
         // CGEvent locations and ScreenInfo frames both use Quartz coordinates.
-        let &(_, space, mode) = r.screens.iter().find(|(frame, _, _)| frame.contains(point))?;
+        let &(_, space, mode, orientation) =
+            r.screens.iter().find(|(frame, _, _, _)| frame.contains(point))?;
         let settings = r.settings;
-        let action = settings.action_for(mode, fingers)?;
+        let action = settings.action_for(mode, orientation, fingers)?;
         r.next_session += 1;
         r.ui_session = r.next_session;
         Some(DeviceSession::new(
@@ -285,9 +311,9 @@ impl Control {
     }
 }
 
-/// A quarter-pad drag moves one working-area width, independent of column size.
+/// A quarter-pad drag moves one working-area extent, independent of column size.
 const SCROLL_SENSITIVITY: f64 = 4.0;
-const VERTICAL_INTENT_DISTANCE: f64 = 0.03;
+const CROSS_AXIS_INTENT_DISTANCE: f64 = 0.03;
 fn swipe_recognizer(fingers: usize) -> GestureRecognizer {
     let mut recognizer = GestureRecognizer::new(fingers)
         .with_exact_finger_count(true)
@@ -303,7 +329,7 @@ struct DeviceSession {
     owner: Owner,
     blocked: bool,
     active: bool,
-    claim_x: f64,
+    claim_primary: f64,
     sample: Motion,
     max_contacts: usize,
     lifting: Option<Duration>,
@@ -317,7 +343,9 @@ impl DeviceSession {
         let alternate = if context.action.scrolling {
             settings.workspace
         } else {
-            settings.scroll.filter(|_| mode == LayoutMode::Scrolling)
+            settings
+                .scroll_action(context.action.orientation)
+                .filter(|_| mode == LayoutMode::Scrolling)
         }
         .filter(|a| a.fingers != context.action.fingers);
         Self {
@@ -333,7 +361,7 @@ impl DeviceSession {
             owner: Owner::Undecided,
             blocked: false,
             active: false,
-            claim_x: 0.0,
+            claim_primary: 0.0,
             max_contacts: 0,
             lifting: None,
         }
@@ -410,21 +438,33 @@ impl DeviceSession {
         if let GestureEvent::Swipe(swipe) = event {
             match swipe.phase {
                 GesturePhase::Began | GesturePhase::Changed => {
-                    let x = f64::from(swipe.translation.x);
-                    let y = f64::from(swipe.translation.y).abs();
+                    let vertical = c.action.scrolling
+                        && c.action.orientation == ScrollingOrientation::Vertical;
+                    let primary = if vertical {
+                        f64::from(swipe.translation.y)
+                    } else {
+                        f64::from(swipe.translation.x)
+                    };
+                    let cross = if vertical {
+                        f64::from(swipe.translation.x).abs()
+                    } else {
+                        f64::from(swipe.translation.y).abs()
+                    };
+                    let primary_abs = primary.abs();
                     if self.owner == Owner::Undecided {
-                        if y > c.action.tolerance || (y >= VERTICAL_INTENT_DISTANCE && y >= x.abs())
+                        if cross > c.action.tolerance
+                            || (cross >= CROSS_AXIS_INTENT_DISTANCE && cross >= primary_abs)
                         {
                             self.owner = Owner::System;
-                        } else if y >= x.abs() {
+                        } else if cross >= primary_abs {
                             // Like the old armed swipe handler, allow initial
-                            // placement noise to resolve into horizontal intent.
+                            // placement noise to resolve into primary-axis intent.
                             return;
                         } else if control.claim(c) {
                             self.owner = Owner::Rift;
                             tracing::debug!(session = c.session, space = ?c.space, scrolling = c.action.scrolling, fingers = c.action.fingers, "gesture claimed");
                             if c.action.scrolling {
-                                self.claim_x = x;
+                                self.claim_primary = primary;
                                 self.active = true;
                                 let mut context = c.clone();
                                 context.started = time;
@@ -440,25 +480,27 @@ impl DeviceSession {
                     if self.owner != Owner::Rift {
                         return;
                     }
-                    let total_x = (x - if c.action.scrolling {
-                        self.claim_x
-                    } else {
-                        0.0
-                    }) * SCROLL_SENSITIVITY
+                    let total = (primary
+                        - if c.action.scrolling {
+                            self.claim_primary
+                        } else {
+                            0.0
+                        })
+                        * SCROLL_SENSITIVITY
                         * if c.action.invert { -1.0 } else { 1.0 };
                     // Compare cumulative travel to the last accepted position:
                     // sensor wobble stays still, but slow sub-point steps accumulate.
-                    if !c.action.scrolling || (total_x - self.sample.total_x).abs() >= 0.001 {
-                        self.sample.total_x = total_x;
+                    if !c.action.scrolling || (total - self.sample.total_x).abs() >= 0.001 {
+                        self.sample.total_x = total;
                     }
                     self.sample.timestamp = time;
                     if c.action.scrolling {
                         control.publish(self.sample);
-                    } else if x.abs() >= c.action.threshold {
+                    } else if primary_abs >= c.action.threshold {
                         self.blocked = true;
                         tx.send(Event::Gesture(Lifecycle::Workspace {
                             context: c.clone(),
-                            next: (x < 0.0) != c.action.invert,
+                            next: (primary < 0.0) != c.action.invert,
                             control: control.clone(),
                         }));
                     }
@@ -622,7 +664,11 @@ mod tests {
                 session,
                 epoch,
                 space,
-                action: settings.action_for(candidate.0, candidate.1)?,
+                action: settings.action_for(
+                    candidate.0,
+                    ScrollingOrientation::Horizontal,
+                    candidate.1,
+                )?,
                 consume: settings.consume,
                 skip_empty: settings.skip_empty,
                 haptic: settings.haptic,
@@ -690,6 +736,7 @@ mod tests {
                     CGRect::new(CGPoint::ZERO, objc2_core_foundation::CGSize::new(1440.0, 900.0)),
                     SpaceId::new(10),
                     LayoutMode::Scrolling,
+                    ScrollingOrientation::Horizontal,
                 ),
                 (
                     CGRect::new(
@@ -698,6 +745,7 @@ mod tests {
                     ),
                     SpaceId::new(20),
                     LayoutMode::Scrolling,
+                    ScrollingOrientation::Horizontal,
                 ),
             ]);
             let session = control.begin_at(Duration::ZERO, 3, point, 0).unwrap();
@@ -717,6 +765,7 @@ mod tests {
             ),
             SpaceId::new(10),
             LayoutMode::Scrolling,
+            ScrollingOrientation::Horizontal,
         )]);
         let device = || {
             Arc::new(Mutex::new(DeviceInput {
@@ -784,6 +833,7 @@ mod tests {
                 ),
                 SpaceId::new(10),
                 LayoutMode::Traditional,
+                ScrollingOrientation::Horizontal,
             )];
             let device = || {
                 Arc::new(Mutex::new(DeviceInput {
@@ -951,6 +1001,72 @@ mod tests {
         let (tx, rx) = crate::actor::channel();
         (DeviceSession::new(c, settings, mode), control, tx, rx)
     }
+
+    fn setup_vertical(invert_vertical: bool) -> Fixture {
+        let mut config = Config::default();
+        config.settings.gestures.enabled = false;
+        config.settings.gestures.haptics_enabled = false;
+        config.settings.layout.scrolling.gestures.enabled = true;
+        config.settings.layout.scrolling.gestures.fingers = 3;
+        config.settings.layout.scrolling.gestures.invert_vertical = invert_vertical;
+        let settings = Settings::new(&config);
+        let control = Control::new(&config);
+        let area = CGRect::new(
+            CGPoint::new(-1e9, -1e9),
+            objc2_core_foundation::CGSize::new(2e9, 2e9),
+        );
+        control.configure(settings, true, vec![(
+            area,
+            SpaceId::new(10),
+            LayoutMode::Scrolling,
+            ScrollingOrientation::Vertical,
+        )]);
+        let action = settings
+            .action_for(LayoutMode::Scrolling, ScrollingOrientation::Vertical, 3)
+            .unwrap();
+        let context = Context {
+            session: 1,
+            epoch: 0,
+            space: SpaceId::new(10),
+            action,
+            consume: false,
+            skip_empty: None,
+            haptic: None,
+            started: Duration::ZERO,
+        };
+        let (tx, rx) = crate::actor::channel();
+        (
+            DeviceSession::new(context, settings, LayoutMode::Scrolling),
+            control,
+            tx,
+            rx,
+        )
+    }
+    #[test]
+    fn vertical_scrolling_uses_vertical_motion_and_invert_vertical() {
+        for invert in [false, true] {
+            let (mut s, c, tx, mut rx) = setup_vertical(invert);
+            s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
+            s.frame(&frame(3, 0.5, 0.45), 3, Duration::from_millis(10), &tx, &c);
+            assert!(matches!(
+                rx.try_recv().unwrap().1,
+                Event::Gesture(Lifecycle::Begin { .. })
+            ));
+            s.frame(&frame(3, 0.5, 0.4), 3, Duration::from_millis(20), &tx, &c);
+            assert_eq!(s.owner, Owner::Rift);
+            let total = c.latest(1).unwrap().total_x;
+            let expected = if invert { 0.2 } else { -0.2 };
+            assert!((total - expected).abs() < 1e-6, "{total} vs {expected}");
+            s.frame(&[], 0, Duration::from_millis(30), &tx, &c);
+        }
+
+        let (mut s, c, tx, mut rx) = setup_vertical(false);
+        s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
+        s.frame(&frame(3, 0.6, 0.5), 3, Duration::from_millis(10), &tx, &c);
+        assert_eq!(s.owner, Owner::System);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn continuous_motion_commits_once_and_topology_requires_full_lift() {
         let (mut s, c, tx, mut rx) = setup(true);

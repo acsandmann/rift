@@ -84,20 +84,52 @@ fn overview_shortcut_edits_persist_and_keep_an_explicit_empty_map() {
 fn scrolling_display_widths_merge_and_validate() {
     let settings: ScrollingLayoutSettings = toml::from_str(
         r#"
+            orientation = "vertical"
             column_width_ratio = 0.7
             min_column_width_ratio = 0.3
             max_column_width_ratio = 0.9
             [per_display."display-a"]
+            orientation = "horizontal"
             column_width_ratio = 0.5
             "#,
     )
     .unwrap();
+    assert_eq!(settings.orientation, ScrollingOrientation::Vertical);
+    assert_eq!(
+        settings.orientation_for_display(Some("display-a")),
+        ScrollingOrientation::Horizontal
+    );
+    assert_eq!(
+        settings.orientation_for_display(Some("other")),
+        ScrollingOrientation::Vertical
+    );
+    assert_eq!(
+        settings.orientation_for_display(None),
+        ScrollingOrientation::Vertical
+    );
     assert_eq!(settings.preset_column_widths, vec![1.0 / 3.0, 0.5, 2.0 / 3.0]);
     assert_eq!(settings.widths_for_display(Some("display-a")), (0.5, 0.3, 0.9));
     assert_eq!(settings.widths_for_display(Some("other")), (0.7, 0.3, 0.9));
     assert_eq!(settings.widths_for_display(None), (0.7, 0.3, 0.9));
     assert!(settings.validate().is_empty());
-    assert!(settings.effective_for_display(Some("display-a")).per_display.is_empty());
+    let effective = settings.effective_for_display(Some("display-a"));
+    assert_eq!(effective.orientation, ScrollingOrientation::Horizontal);
+    assert!(effective.per_display.is_empty());
+    let default: ScrollingLayoutSettings = toml::from_str("").unwrap();
+    assert_eq!(default.orientation, ScrollingOrientation::Horizontal);
+    assert!(toml::from_str::<ScrollingLayoutSettings>("orientation = \"diagonal\"").is_err());
+    assert_eq!(
+        toml::from_str::<ScrollingLayoutSettings>("alignment = \"top\"")
+            .unwrap()
+            .alignment,
+        ScrollingAlignment::Left
+    );
+    assert_eq!(
+        toml::from_str::<ScrollingLayoutSettings>("alignment = \"bottom\"")
+            .unwrap()
+            .alignment,
+        ScrollingAlignment::Right
+    );
 
     let mut invalid = settings;
     invalid.per_display.get_mut("display-a").unwrap().max_column_width_ratio = Some(0.4);

@@ -132,13 +132,20 @@ new_window_placement = "master"
 
 # these settings only apply when layout mode == "scrolling"
 [settings.layout.scrolling]
-# width of the active column (0..1 of screen width)
+# Orientation of scrolling columns: "horizontal" (default) or "vertical".
+# In vertical mode columns stack top-to-bottom, scroll vertically, and are
+# sized by height; windows inside a column are arranged side by side.
+orientation = "horizontal"
+# Width (horizontal) or height (vertical) of the active column, as a fraction
+# of the usable screen extent (0..1)
 column_width_ratio = 0.7
-# Keep each window's current width when it enters scrolling layout (default: true).
-# Widths outside the min/max column bounds are clamped.
+# Keep each window's current primary-axis size when it enters scrolling layout
+# (width horizontally, height vertically). Default: true.
+# Sizes outside the min/max column bounds are clamped.
 preserve_window_sizes = true
-# Fill the usable width when only one scrolling column remains, including stacks.
-# Its stored width returns when another column is added. Window constraints still apply.
+# Fill the usable extent when only one scrolling column remains, including stacks
+# (width horizontally, height vertically).
+# Its stored size returns when another column is added. Window constraints still apply.
 expand_single_column = false
 # min_column_width_ratio / max_column_width_ratio: clamp bounds used by resize commands
 min_column_width_ratio = 0.3
@@ -146,23 +153,28 @@ max_column_width_ratio = 0.9
 # Per-display width overrides inherit unspecified values above. Find display UUIDs
 # with `rift-cli query displays`.
 # [settings.layout.scrolling.per_display."11111111-2222-3333-4444-555555555555"]
+# orientation = "vertical"
 # column_width_ratio = 0.5
 # min_column_width_ratio = 0.2
 # max_column_width_ratio = 0.7
 
-# Alignment for the focused column: "left", "center", or "right"
+# Alignment for the focused column along the scrolling axis:
+# "left"/"center"/"right" horizontally; in vertical mode "left"/"top" anchors
+# the top and "right"/"bottom" anchors the bottom
 alignment = "center"
-# Horizontal focus behavior:
+# Scroll-axis focus behavior:
 # - "niri": reveal columns only when needed based on navigation direction
 # 			(disrespects alignment setting above)
 # - "anchored": always align focused column according to `alignment`
 focus_navigation_style = "niri"
 
 [settings.layout.scrolling.gestures]
-# Enable horizontal scroll gestures to switch columns
+# Enable scroll gestures along the scrolling layout's axis
 enabled = false
 # Invert horizontal direction (swap left/right)
 invert_horizontal = false
+# Invert vertical direction (swap up/down)
+invert_vertical = false
 # Number of fingers required for gesture
 fingers = 3
 # If true, scrolling past the end of the strip will trigger a workspace switch

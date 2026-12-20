@@ -1540,6 +1540,15 @@ pub struct ScrollingLayoutSettings {
     #[serde(flatten)]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
+    /// Direction the scrolling strip advances: "horizontal" (columns side by side)
+    /// or "vertical" (columns stacked top to bottom).
+    #[serde(default)]
+    #[setting(
+        label = "Orientation",
+        choices,
+        aliases = "vertical horizontal columns stack top bottom"
+    )]
+    pub orientation: ScrollingOrientation,
     /// Whether to animate windows moving in the scrolling layout
     /// HIGHLY RECOMMENDED to leave this enabled.
     #[serde(default = "default_scrolling_animate")]
@@ -1549,7 +1558,8 @@ pub struct ScrollingLayoutSettings {
         aliases = "animation transitions motion"
     )]
     pub animate: Option<bool>,
-    /// Default width of the active column, as a fraction of the screen width.
+    /// Default size of the active column along the scrolling axis, as a fraction
+    /// of the screen height (vertical orientation) or width (horizontal).
     #[serde(default = "default_scrolling_column_width_ratio")]
     #[setting(
         label = "Default column width",
@@ -1557,7 +1567,7 @@ pub struct ScrollingLayoutSettings {
         aliases = "column width sizing percentages tiling"
     )]
     pub column_width_ratio: f64,
-    /// Proportional column widths cycled in configured order.
+    /// Proportional column extents cycled in configured order.
     #[serde(default = "default_scrolling_preset_column_widths")]
     #[setting(
         label = "Width presets",
@@ -1565,16 +1575,18 @@ pub struct ScrollingLayoutSettings {
         aliases = "column width presets cycle sizes"
     )]
     pub preset_column_widths: Vec<f64>,
-    /// Keep a window's existing column width when it enters scrolling layout.
+    /// Keep a window's existing primary-axis size when it enters scrolling layout
+    /// (width horizontally, height vertically).
     #[serde(default = "yes")]
     #[setting(label = "Preserve window sizes")]
     pub preserve_window_sizes: bool,
-    /// Fill the usable width when a workspace has only one scrolling column.
-    /// The column's stored width is restored when another column is added.
+    /// Fill the usable extent when a workspace has only one scrolling column
+    /// (width horizontally, height vertically).
+    /// The column's stored size is restored when another column is added.
     #[serde(default)]
     #[setting(label = "Expand single column", custom)]
     pub expand_single_column: bool,
-    /// Minimum column width ratio allowed by resize commands.
+    /// Minimum column extent ratio allowed by resize commands.
     #[serde(default = "default_scrolling_min_column_width_ratio")]
     #[setting(
         label = "Minimum width",
@@ -1583,7 +1595,7 @@ pub struct ScrollingLayoutSettings {
         aliases = "minimum column width sizing percentages tiling"
     )]
     pub min_column_width_ratio: f64,
-    /// Maximum column width ratio allowed by resize commands.
+    /// Maximum column extent ratio allowed by resize commands.
     #[serde(default = "default_scrolling_max_column_width_ratio")]
     #[setting(
         label = "Maximum width",
@@ -1592,15 +1604,16 @@ pub struct ScrollingLayoutSettings {
         aliases = "maximum column width sizing percentages tiling"
     )]
     pub max_column_width_ratio: f64,
-    /// Sparse width overrides keyed by display UUID.
+    /// Sparse width and orientation overrides keyed by display UUID.
     #[serde(default)]
     #[setting(label = "Display settings", custom)]
     pub per_display: HashMap<String, ScrollingWidthOverride>,
-    /// Alignment for the focused column (left, center, right).
+    /// Alignment for the focused column along the scrolling axis: left/center/right
+    /// in horizontal orientation, top/center/bottom in vertical orientation.
     #[serde(default)]
     #[setting(label = "Alignment", choices)]
     pub alignment: ScrollingAlignment,
-    /// Horizontal focus navigation behavior:
+    /// Scroll-axis focus navigation behavior:
     /// - niri: reveal only as needed based on navigation direction.
     /// - anchored: always align focused column to `alignment`.
     /// Gesture release pans freely in niri mode and snaps to alignment in anchored mode.
@@ -1619,6 +1632,7 @@ impl Default for ScrollingLayoutSettings {
     fn default() -> Self {
         Self {
             base: BaseLayoutSettings::default(),
+            orientation: ScrollingOrientation::default(),
             animate: Some(true),
             column_width_ratio: default_scrolling_column_width_ratio(),
             preset_column_widths: default_scrolling_preset_column_widths(),
@@ -1637,6 +1651,7 @@ impl Default for ScrollingLayoutSettings {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ScrollingWidthOverride {
+    pub orientation: Option<ScrollingOrientation>,
     pub column_width_ratio: Option<f64>,
     pub min_column_width_ratio: Option<f64>,
     pub max_column_width_ratio: Option<f64>,
@@ -1654,10 +1669,22 @@ pub enum MasterStackSide {
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default, ConfigEnum)]
 #[serde(rename_all = "snake_case")]
+pub enum ScrollingOrientation {
+    /// Columns are arranged side-by-side and scroll horizontally.
+    #[default]
+    Horizontal,
+    /// Columns are stacked top-to-bottom and scroll vertically.
+    Vertical,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default, ConfigEnum)]
+#[serde(rename_all = "snake_case")]
 pub enum ScrollingAlignment {
+    #[serde(alias = "top")]
     Left,
     #[default]
     Center,
+    #[serde(alias = "bottom")]
     Right,
 }
 
@@ -1711,7 +1738,7 @@ pub enum MasterStackNewWindowPlacement {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, ConfigSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ScrollingGestureSettings {
-    /// Enable continuous horizontal viewport gestures
+    /// Enable continuous viewport gestures along the scrolling layout's axis
     #[serde(default)]
     #[setting(order = 0)]
     pub enabled: bool,
@@ -1723,9 +1750,13 @@ pub struct ScrollingGestureSettings {
     #[serde(default)]
     #[setting(label = "Invert horizontal direction", order = 1)]
     pub invert_horizontal: bool,
-    /// Maximum absolute Y delta allowed for the gesture to count as horizontal
+    /// Invert vertical direction (swap up/down)
+    #[serde(default)]
+    #[setting(label = "Invert vertical direction", order = 4)]
+    pub invert_vertical: bool,
+    /// Maximum absolute cross-axis delta allowed for the gesture to count as scrolling
     #[serde(default = "default_swipe_vertical_tolerance")]
-    #[setting(order = 5)]
+    #[setting(label = "Cross-axis tolerance", order = 5)]
     pub vertical_tolerance: f64,
     /// Number of fingers required for scroll gesture
     #[serde(default = "default_swipe_fingers")]
@@ -1740,8 +1771,8 @@ pub struct ScrollingGestureSettings {
     #[serde(default)]
     #[setting(label = "Continue into workspace swipe", order = 3)]
     pub propagate_to_workspace_swipe: bool,
-    /// Edge travel in working-area widths required on release for one workspace switch.
-    /// Measured directly as a fraction of the working-area width.
+    /// Edge travel in working-area extents required on release for one workspace switch.
+    /// Measured directly as a fraction of the working-area width or height.
     #[serde(default = "default_overscroll_threshold")]
     #[setting(label = "Workspace switch threshold (%)", scale = 100.0, order = 6)]
     pub workspace_switch_threshold: f64,
@@ -1754,6 +1785,7 @@ impl Default for ScrollingGestureSettings {
             enabled: false,
             animate: None,
             invert_horizontal: false,
+            invert_vertical: false,
             vertical_tolerance: default_swipe_vertical_tolerance(),
             fingers: default_swipe_fingers(),
             distance_pct: default_distance_pct(),
@@ -1973,8 +2005,16 @@ impl ScrollingLayoutSettings {
         )
     }
 
+    pub fn orientation_for_display(&self, display_uuid: Option<&str>) -> ScrollingOrientation {
+        display_uuid
+            .and_then(|uuid| self.per_display.get(uuid))
+            .and_then(|o| o.orientation)
+            .unwrap_or(self.orientation)
+    }
+
     pub fn effective_for_display(&self, display_uuid: Option<&str>) -> Self {
         let mut resolved = self.clone();
+        resolved.orientation = self.orientation_for_display(display_uuid);
         (
             resolved.column_width_ratio,
             resolved.min_column_width_ratio,

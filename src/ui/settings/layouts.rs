@@ -16,7 +16,7 @@ use objc2_app_kit::NSAccessibility;
 
 use super::*;
 use crate::common::config::{
-    LayoutMode, MasterStackSide, ScrollingAlignment, StackDefaultOrientation,
+    LayoutMode, MasterStackSide, ScrollingAlignment, ScrollingOrientation, StackDefaultOrientation,
 };
 use crate::layout_engine::Orientation;
 
@@ -687,17 +687,35 @@ fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWind
         }
         LayoutMode::Scrolling => {
             let settings = &layout.scrolling;
-            let column = (w * settings.column_width_ratio).max(8.0);
-            let anchor = match settings.alignment {
-                ScrollingAlignment::Left => 0.0,
-                ScrollingAlignment::Center => (w - column) / 2.0,
-                ScrollingAlignment::Right => w - column,
-            };
-            for i in -1..=1 {
-                let x = anchor + i as f64 * (column + gap);
-                let left = x.max(0.0);
-                let right = (x + column).min(w);
-                add(left, 0.0, (right - left).max(0.0), h);
+            match settings.orientation {
+                ScrollingOrientation::Horizontal => {
+                    let column = (w * settings.column_width_ratio).max(8.0);
+                    let anchor = match settings.alignment {
+                        ScrollingAlignment::Left => 0.0,
+                        ScrollingAlignment::Center => (w - column) / 2.0,
+                        ScrollingAlignment::Right => w - column,
+                    };
+                    for i in -1..=1 {
+                        let x = anchor + i as f64 * (column + gap);
+                        let left = x.max(0.0);
+                        let right = (x + column).min(w);
+                        add(left, 0.0, (right - left).max(0.0), h);
+                    }
+                }
+                ScrollingOrientation::Vertical => {
+                    let column = (h * settings.column_width_ratio).max(8.0);
+                    let anchor = match settings.alignment {
+                        ScrollingAlignment::Left => 0.0,
+                        ScrollingAlignment::Center => (h - column) / 2.0,
+                        ScrollingAlignment::Right => h - column,
+                    };
+                    for i in -1..=1 {
+                        let y = anchor + i as f64 * (column + gap);
+                        let top = y.max(0.0);
+                        let bottom = (y + column).min(h);
+                        add(0.0, top, w, (bottom - top).max(0.0));
+                    }
+                }
             }
         }
         LayoutMode::Floating => {

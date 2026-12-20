@@ -681,7 +681,13 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             .row(insertion_point!(master_stack))
         }
         LayoutMode::Scrolling => {
-            let sizing = options()
+            let sizing = f
+                .fields(
+                    options(),
+                    &["orientation"],
+                    |s| &s.settings.layout.scrolling,
+                    |s| &mut s.settings.layout.scrolling,
+                )
                 .row(
                     f.percentage(
                         "Default column width",

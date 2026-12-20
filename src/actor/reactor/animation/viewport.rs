@@ -629,5 +629,6 @@ pub(in crate::actor::reactor) fn scrolling_bounds(
     ScrollingDisplayBounds::for_screen(
         screen.frame,
         reactor.space_state.screens.iter().map(|s| s.frame),
+        reactor.layout_manager.layout_engine.scrolling_orientation_for_space(space),
     )
 }
