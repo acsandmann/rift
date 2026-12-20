@@ -229,12 +229,8 @@ fn session_is_on_console() -> Option<bool> {
 
 impl Input {
     fn desired_event_mask(&self) -> CGEventMask {
-        if !self.session_on_console.get() || self.tap_access.get() == TapAccess::Denied {
+        if !self.session_on_console.get() || self.tap_access.get() != TapAccess::Ready {
             return 0;
-        }
-        // Freeze the installed mask (zero if the tap is down) until the check finishes.
-        if self.tap_access.get().pending() {
-            return self.event_mask.get();
         }
         let state = self.state.borrow();
         let disable_hotkey = self.disable_hotkey.borrow();
@@ -327,10 +323,6 @@ impl Input {
             return;
         }
         self.tap.borrow_mut().take();
-        if self.tap_access.get().pending() {
-            // A check started with a live tap cannot authorize restoration.
-            self.tap_access.set(TapAccess::CheckAgain);
-        }
         self.reset_gestures();
     }
 
@@ -361,23 +353,22 @@ impl Input {
             self.tap_access.set(TapAccess::CheckAgain);
             return;
         }
+        // A successful trust check cannot tell us whether the existing HID tap
+        // still forwards events. Release it before contacting tccd, even on wake.
+        self.drop_event_tap();
         self.tap_access.set(TapAccess::Checking);
-        let restoring = self.event_mask.get() == 0;
         let queue = dispatchr::queue::global(QoS::UserInitiated).unwrap();
-        queue.after_f_s(Time::NOW, (tx.clone(), restoring), |(tx, restoring)| {
+        queue.after_f_s(Time::NOW, tx.clone(), |tx| {
             if tx.is_closed() {
                 return;
             }
-            let granted = crate::sys::accessibility::has_event_tap_access(restoring);
+            let granted = crate::sys::accessibility::has_event_tap_access();
             let _ = tx.send(Recovery::AccessChecked(granted));
         });
     }
 
     fn access_checked(&self, granted: bool, tx: &RecoverySender) {
         let again = self.tap_access.replace(TapAccess::Denied) == TapAccess::CheckAgain;
-        if !granted {
-            self.drop_event_tap();
-        }
         if again {
             self.check_access(tx);
         } else if granted && self.session_on_console.get() {
@@ -488,15 +479,12 @@ impl Input {
             }
         }
 
-        // One timer for gesture holds, stalled permission checks and tap recovery.
+        // One timer for gesture holds and tap recovery.
         let mut timer = Timer::manual();
         let mut armed = None;
         let mut tap_deadline = None;
         loop {
-            let installed = this.event_mask.get() != 0;
-            if installed && this.tap_access.get().pending() {
-                tap_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
-            } else if !installed && this.desired_event_mask() != 0 {
+            if this.event_mask.get() == 0 && this.desired_event_mask() != 0 {
                 tap_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
             } else {
                 tap_deadline = None;
@@ -518,13 +506,8 @@ impl Input {
                         continue;
                     }
                     tap_deadline = None;
-                    if installed {
-                        // A stalled tccd must not leave a revoked tap swallowing input.
-                        this.drop_event_tap();
-                    } else {
-                        this.rebuild_event_tap_mask_if_needed(&recovery_tx);
-                        if this.event_mask.get() != 0 { this.reconcile_after_tap_reenabled(); }
-                    }
+                    this.rebuild_event_tap_mask_if_needed(&recovery_tx);
+                    if this.event_mask.get() != 0 { this.reconcile_after_tap_reenabled(); }
                 }
                 maybe_recovery = recovery_rx.recv() => {
                     let Some(recovery) = maybe_recovery else { break };
@@ -2183,19 +2166,18 @@ mod tests {
         assert_ne!(mask, 0);
         input.event_mask.set(mask);
         input.on_request(Request::AccessibilityChanged, &tx);
-        assert_eq!(input.desired_event_mask(), mask);
+        // A slow or stalled permission check must leave ordinary typing alone.
+        assert_eq!(input.event_mask.get(), 0);
+        assert_eq!(input.desired_event_mask(), 0);
         input.rebuild_event_tap_mask_if_needed(&tx);
-        assert_eq!(input.event_mask.get(), mask);
+        assert_eq!(input.event_mask.get(), 0);
 
         input.on_request(Request::AccessibilityChanged, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::CheckAgain);
         input.access_checked(true, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::Checking);
-        assert_eq!(input.event_mask.get(), mask);
-        input.drop_event_tap();
-        input.access_checked(true, &tx);
+        assert_eq!(input.event_mask.get(), 0);
         assert_eq!(input.desired_event_mask(), 0);
-        assert_eq!(input.tap_access.get(), TapAccess::Checking);
         input.access_checked(false, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::Denied);
         assert_eq!(input.event_mask.get(), 0);
