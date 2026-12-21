@@ -292,6 +292,54 @@ fn geometry_commands_request_arrangement_without_camera_movement() {
 }
 
 #[test]
+fn scrolling_fullscreen_requests_the_final_frame_before_camera_samples() {
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    let right = WindowId::new(2, 1);
+    let inset = CGRect::new(CGPoint::new(10., 10.), CGSize::new(980., 980.));
+    for animate in [false, true] {
+        for (command, expected) in [
+            (LayoutCommand::ToggleFullscreen, screen),
+            (LayoutCommand::ToggleFullscreenWithinGaps, inset),
+        ] {
+            let (mut apps, mut reactor) = test_context();
+            let layout = &mut reactor.config.settings.layout;
+            layout.gaps.outer = OuterGaps {
+                top: 10.,
+                left: 10.,
+                bottom: 10.,
+                right: 10.,
+            };
+            layout.scrolling.animate = Some(animate);
+            layout.scrolling.column_width_ratio = 0.5;
+            layout.scrolling.preserve_window_sizes = false;
+            reactor.layout_manager.layout_engine.set_layout_settings(layout);
+            reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                workspace: None,
+                mode: LayoutMode::Scrolling,
+            });
+            apps.make_app_and_settle(&mut reactor, 1, make_windows(1));
+            apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, right));
+            apps.simulate_until_quiet(&mut reactor);
+            assert!(apps.windows[&right].frame.origin.x >= 500.);
+            let (sender, receiver) = super::animation::AnimationSender::channel();
+            reactor.animation_tx = Some(sender);
+            reactor.config.settings.animate = animate;
+            reactor.handle_test_layout_command(command);
+            let mut presenter = super::animation::AnimationManager::new();
+            for message in receiver.commands.try_iter() {
+                presenter.handle_message(message);
+            }
+            presenter.tick_at(Instant::now());
+            let first = frame_writes(&mut apps).into_iter().find(|(wid, _)| *wid == right);
+            assert_eq!(first, Some((right, expected)));
+        }
+    }
+}
+
+#[test]
 fn scrolling_resize_places_the_new_geometry_on_the_first_frame() {
     use crate::actor::app::FrameMode;
     use crate::layout_engine::ResizeOrientation::Horizontal;

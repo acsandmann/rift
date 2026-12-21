@@ -897,7 +897,11 @@ fn write_frame(
         );
         failed.size = failed_with(elem.set_size(shrunk));
     }
-    let move_first = grows || right_edge_shrink;
+    // Avoid showing the old narrow column at the fullscreen origin while
+    // waiting for AXSize (#772). Unsafe origins were handled above.
+    let grow_left =
+        !shrinks && elem.scrolling_bounds().is_some_and(|b| b.can_grow_left(current, target));
+    let move_first = (grows && !grow_left) || right_edge_shrink;
     if writes.position && move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
@@ -3021,6 +3025,28 @@ mod frame_tests {
 
     fn reconcile(window: &FakeWindow, target: CGRect) -> Result<CGRect, AxError> {
         reconcile_frame(window, window.frame.get(), target, FrameMode::Full, || {})
+    }
+
+    #[test]
+    fn scrolling_fullscreen_grows_before_moving_a_right_column_left() {
+        let screen = rect(0., 0., 1440., 900.);
+        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+        let from = rect(724., 8., 708., 884.);
+        for to in [screen, rect(8., 8., 1424., 884.)] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                ..Default::default()
+            };
+            let target = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+            };
+            assert_eq!(
+                reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
+                to
+            );
+            assert_eq!(*window.calls.borrow(), ["size", "position", "frame"]);
+        }
     }
 
     #[test]

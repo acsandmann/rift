@@ -288,7 +288,8 @@ impl CameraAnimation {
                 .map_or_else(TransactionId::default, |wsid| self.store.begin(wsid, target));
             // Growing at the old origin can push a visible window past the display
             // edge and trigger parking before the first sample places it.
-            window.begin(target.filter(|_| !self.animate));
+            // Fixed fullscreen windows never interpolate with the camera.
+            window.begin(target.filter(|_| !self.animate || window.fixed));
         }
     }
 
