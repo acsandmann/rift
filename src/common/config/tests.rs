@@ -449,6 +449,7 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
     assert!(settings.show_binding_mode);
     assert!(!settings.show_fullscreen_indicator);
     assert!(settings.workspace_symbols.is_empty());
+    assert_eq!(settings.text_indicator_style, TextIndicatorStyle::Plain);
 
     document
         .update(|source| {
@@ -457,6 +458,7 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
         })
         .unwrap();
     let (_, config) = ConfigDocument::load(&document.to_string()).unwrap();
+    assert!(!document.to_string().contains("text_indicator_style"));
     assert!(!config.settings.ui.menu_bar.show_binding_mode);
     assert!(config.settings.ui.menu_bar.show_fullscreen_indicator);
 }
@@ -479,10 +481,18 @@ display_style = "text"
     assert_eq!(symbols["Code.Review"], "eye");
 
     document
-        .update(|source| source.settings.ui.menu_bar.display_style = WorkspaceDisplayStyle::Layout)
+        .update(|source| {
+            let menu_bar = &mut source.settings.ui.menu_bar;
+            menu_bar.display_style = WorkspaceDisplayStyle::Layout;
+            menu_bar.text_indicator_style = TextIndicatorStyle::Badge;
+        })
         .unwrap();
     let (_, reloaded) = ConfigDocument::load(&document.to_string()).unwrap();
     assert_eq!(reloaded.settings.ui.menu_bar.workspace_symbols, symbols);
+    assert_eq!(
+        reloaded.settings.ui.menu_bar.text_indicator_style,
+        TextIndicatorStyle::Badge
+    );
     assert!(ConfigDocument::load(&original.replace("\"terminal\"", "2")).is_err());
     assert!(
         ConfigDocument::load(&original.replace("workspace_symbols", "workspace_symbol")).is_err()

@@ -7,7 +7,7 @@ use cgs::ui::{CGPoint, CGRect, CGSize, Insets, Ui};
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSButton, NSControl, NSPopUpButton, NSScrollView,
+    NSAccessibility, NSApplication, NSButton, NSControl, NSImageView, NSPopUpButton, NSScrollView,
     NSScrollerStyle, NSSegmentedControl, NSSlider, NSSwitch, NSTableView, NSView,
 };
 
@@ -1910,7 +1910,9 @@ fn interface_controls(
     settings: &Settings,
     pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
 ) {
-    use crate::common::config::{ConfigDocument, HorizontalPlacement, MenuBarDisplayMode};
+    use crate::common::config::{
+        ConfigDocument, HorizontalPlacement, MenuBarDisplayMode, TextIndicatorStyle,
+    };
     let original = settings.model().source.borrow().as_ref().clone();
     let mut source = original.clone();
     let root = root_window(settings);
@@ -1937,7 +1939,9 @@ fn interface_controls(
     toggle("Show menu bar indicator", true);
     commit(&mut source, pending);
     let mode = named::<NSPopUpButton>(&root, "Workspaces to show").unwrap();
+    let text_indicator_style = named::<NSPopUpButton>(&root, "Text indicator appearance").unwrap();
     assert!(mode.isEnabled());
+    assert!(!text_indicator_style.isEnabled());
     choose(&mode, 1);
     commit(&mut source, pending);
     assert_eq!(source.settings.ui.menu_bar.mode, MenuBarDisplayMode::Active);
@@ -1949,6 +1953,16 @@ fn interface_controls(
     source.settings.ui.menu_bar.display_style = crate::common::config::WorkspaceDisplayStyle::Text;
     settings.synchronize(source.clone());
     assert!(code.isEnabled() && reading.isEnabled());
+    assert!(text_indicator_style.isEnabled());
+    choose(&text_indicator_style, 1);
+    commit(&mut source, pending);
+    assert_eq!(
+        source.settings.ui.menu_bar.text_indicator_style,
+        TextIndicatorStyle::Badge
+    );
+    let preview = named::<NSImageView>(&root, "Code.Review").expect("named label badge preview");
+    assert!(preview.isAccessibilityElement());
+    assert!(preview.image().unwrap().isTemplate());
     let window = settings.window.ns_window();
     window.orderFront(None);
     fn visible_button(view: &NSView, name: &str) -> Option<Retained<NSButton>> {
@@ -1982,6 +1996,8 @@ fn interface_controls(
     assert!(code.image().is_some());
     pick(&reading, "", "book");
     commit(&mut source, pending);
+    let preview = named::<NSImageView>(&root, "Reading Room").expect("named symbol badge preview");
+    assert!(preview.isAccessibilityElement());
     assert_eq!(code.title().to_string(), "hammer.fill");
     pick(&code, "", "Use Name");
     commit(&mut source, pending);
@@ -1994,6 +2010,7 @@ fn interface_controls(
     toggle("Show menu bar indicator", false);
     commit(&mut source, pending);
     assert!(!mode.isEnabled());
+    assert!(!text_indicator_style.isEnabled());
 
     settings.router.navigate(Category::Overview);
     assert!(named::<NSButton>(&root, "Check Screen Recording Access…").is_some());
