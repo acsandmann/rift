@@ -1578,6 +1578,14 @@ impl Reactor {
                     Vec::new(),
                     None,
                 );
+                if self.windows.has_pending_window_for_pid(pid)
+                    || self
+                        .main_window_tracker
+                        .window_server_focus()
+                        .is_some_and(|w| w.pid == pid && self.window_needs_inventory(w))
+                {
+                    changes.inventory(pid);
+                }
                 if self.main_window_tracker.is_globally_frontmost(pid) {
                     self.send_app_request(pid, Request::ApplicationGloballyActivated(pid));
                 }

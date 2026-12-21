@@ -16179,3 +16179,87 @@ fn discovery_preserves_background_windows_and_explicit_workspace_rules() {
         );
     }
 }
+
+#[test]
+fn appearance_without_window_server_info_does_not_block_later_discovery() {
+    let (mut apps, mut reactor, space, main, info) = pending_activation_context();
+    apps.requests();
+
+    reactor.commit_test(|reactor, changes| {
+        reactor.reconcile_native_appearance(
+            changes,
+            info.id,
+            space,
+            SpaceEventKind::User,
+            topology_workflow::WindowServerAppearedObservations {
+                resolved_space: Some(space),
+                last_known_user_space: Some(space),
+                window_server_info: None,
+                tiny_eligible: false,
+            },
+        )
+    });
+    assert!(!reactor.windows.is_window_server_observed(info.id));
+
+    reactor.commit_test(|reactor, changes| {
+        reactor.reconcile_native_appearance(
+            changes,
+            info.id,
+            space,
+            SpaceEventKind::User,
+            topology_workflow::WindowServerAppearedObservations {
+                resolved_space: Some(space),
+                last_known_user_space: Some(space),
+                window_server_info: Some(info),
+                tiny_eligible: false,
+            },
+        )
+    });
+    assert!(reactor.windows.is_window_server_observed(info.id));
+    assert!(reactor.windows.has_pending_window_for_pid(main.pid));
+    assert!(
+        apps.requests()
+            .into_iter()
+            .any(|req| matches!(req, Request::RefreshWindowInventory(_)))
+    );
+}
+
+#[test]
+fn application_launched_requests_inventory_for_pre_observed_native_window() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![frame], vec![Some(space)]));
+
+    let info = WindowServerInfo {
+        id: WindowServerId::new(77102),
+        pid: 9,
+        layer: 0,
+        frame: CGRect::new(CGPoint::new(10., 10.), CGSize::new(800., 600.)),
+        min_frame: CGSize::ZERO,
+        max_frame: CGSize::ZERO,
+        attributes: Default::default(),
+    };
+    reactor.commit_test(|reactor, changes| {
+        reactor.reconcile_native_appearance(
+            changes,
+            info.id,
+            space,
+            SpaceEventKind::User,
+            topology_workflow::WindowServerAppearedObservations {
+                resolved_space: Some(space),
+                last_known_user_space: Some(space),
+                window_server_info: Some(info),
+                tiny_eligible: false,
+            },
+        )
+    });
+    assert!(reactor.windows.has_pending_window_for_pid(9));
+
+    reactor.handle_events(apps.make_app(9, make_windows(0)));
+    assert!(
+        apps.requests()
+            .into_iter()
+            .any(|req| matches!(req, Request::RefreshWindowInventory(_)))
+    );
+}

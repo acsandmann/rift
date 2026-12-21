@@ -725,6 +725,73 @@ pub fn spawn_app_thread(
     }
 }
 
+const DISCOVERY_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
+
+#[derive(Default)]
+struct DiscoveryRetry {
+    deadline: Option<Instant>,
+    attempts: usize,
+    active: bool,
+}
+
+impl DiscoveryRetry {
+    fn deadline(&self) -> Option<Instant> { self.deadline }
+
+    fn arm(&mut self, now: Instant) {
+        self.active = true;
+        if self.deadline.is_none() || self.attempts > 0 {
+            self.attempts = 0;
+            self.deadline = Some(now + DISCOVERY_RETRY_DELAYS[0]);
+        }
+    }
+
+    fn fire(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|at| at <= now) {
+            self.deadline = None;
+            self.attempts += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_inventory_result(&mut self, now: Instant, saw_unready: bool, registered_any: bool) {
+        if registered_any && !saw_unready {
+            self.clear();
+            return;
+        }
+        if !saw_unready && !self.active {
+            return;
+        }
+        if self.deadline.is_some() {
+            return;
+        }
+        if let Some(&delay) = DISCOVERY_RETRY_DELAYS.get(self.attempts) {
+            self.active = true;
+            self.deadline = Some(now + delay);
+        } else {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+        self.attempts = 0;
+        self.active = false;
+    }
+}
+
+enum RegisterWindow {
+    Registered(WindowInfo, WindowId, Option<WindowServerInfo>),
+    Retry,
+    Ignored,
+}
+
 struct State {
     pid: pid_t,
     bundle_id: Option<String>,
@@ -739,6 +806,7 @@ struct State {
     is_hidden: bool,
     is_frontmost: bool,
     enhanced_ui: EnhancedUi,
+    discovery_retry: DiscoveryRetry,
     tx_store: Option<WindowTxStore>,
 }
 
@@ -1187,6 +1255,9 @@ impl State {
         let window_elems = match self.app.windows() {
             Ok(elems) => elems,
             Err(e) => {
+                if matches!(e, AxError::Ax(AXError::CannotComplete)) {
+                    self.discovery_retry.on_inventory_result(Instant::now(), true, false);
+                }
                 self.send_event(Event::WindowsDiscovered {
                     pid: self.pid,
                     token,
@@ -1206,6 +1277,8 @@ impl State {
         let mut known_visible = Vec::with_capacity(window_elems.len());
         let mut seen_wids = HashSet::default();
         let mut observations = Vec::with_capacity(window_elems.len());
+        let mut saw_unready = false;
+        let mut registered_any = false;
 
         for (elem, mut identity) in window_elems {
             let wsid = identity.resolve(|| WindowServerId::try_from(&elem).ok());
@@ -1216,6 +1289,7 @@ impl State {
                     Err(err) => {
                         let id = self.id_with_identity(&elem, &mut identity).ok();
                         trace!(?id, ?err, "Failed to refresh window info; will retry later");
+                        saw_unready = true;
                         continue;
                     }
                 };
@@ -1225,21 +1299,29 @@ impl State {
             self.normalize_window_info(&elem, &mut info, parent_id);
             if !Self::has_visible_cg_peer(wsid, hint) && !info.is_minimized {
                 trace!(pid = ?self.pid, ?wsid, "Ignoring AX window without a visible CG window");
+                if wsid.is_some_and(|id| window_server::window_ordered_in(id) != Some(false)) {
+                    saw_unready = true;
+                }
                 continue;
             }
             observations.push((info, (elem, identity, hint)));
         }
 
         for (info, (elem, mut identity, hint)) in select_inventory_observations(observations) {
-            let Some((wid, info)) =
-                self.id_with_identity(&elem, &mut identity).ok().map(|wid| (wid, info)).or_else(
-                    || {
-                        self.register_window_with_identity(elem.clone(), hint, &mut identity)
-                            .map(|(registered_info, wid, _)| (wid, registered_info))
-                    },
-                )
-            else {
-                continue;
+            let (wid, info) = match self.id_with_identity(&elem, &mut identity).ok() {
+                Some(wid) => (wid, info),
+                None => match self.register_window_with_identity(elem.clone(), hint, &mut identity)
+                {
+                    RegisterWindow::Registered(registered_info, wid, _) => {
+                        registered_any = true;
+                        (wid, registered_info)
+                    }
+                    RegisterWindow::Retry => {
+                        saw_unready = true;
+                        continue;
+                    }
+                    RegisterWindow::Ignored => continue,
+                },
             };
 
             // Aliases without a native identity can still resolve to the same WindowId.
@@ -1261,6 +1343,8 @@ impl State {
             new.push((wid, info));
         }
 
+        self.discovery_retry
+            .on_inventory_result(Instant::now(), saw_unready, registered_any);
         self.send_event(Event::WindowsDiscovered {
             pid: self.pid,
             token,
@@ -1318,16 +1402,21 @@ impl State {
         let mut pending_frames = HashMap::default();
         let mut ordered = Vec::new();
         let mut notif_batch = Vec::new();
-        let mut eui_timer = crate::sys::timer::Timer::manual();
-        let mut armed_eui_deadline = None;
+        let mut timer = crate::sys::timer::Timer::manual();
+        let mut armed_deadline = None;
         loop {
             let eui_deadline = self.enhanced_ui.restore_deadline();
-            if eui_deadline != armed_eui_deadline {
-                eui_timer.set_next_fire(
-                    eui_deadline
+            let retry_deadline = self.discovery_retry.deadline();
+            let next_deadline = match (eui_deadline, retry_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if next_deadline != armed_deadline {
+                timer.set_next_fire(
+                    next_deadline
                         .map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now())),
                 );
-                armed_eui_deadline = eui_deadline;
+                armed_deadline = next_deadline;
             }
             select! {
                 biased;
@@ -1352,12 +1441,18 @@ impl State {
                     }
                     continue;
                 }
-                _ = &mut eui_timer, if eui_deadline.is_some() => {
-                    armed_eui_deadline = None;
-                    let app = self.app.clone();
-                    autoreleasepool(|_| {
-                        self.enhanced_ui.flush_deferred_restore(&app, Instant::now());
-                    });
+                _ = &mut timer, if next_deadline.is_some() => {
+                    armed_deadline = None;
+                    let now = Instant::now();
+                    if eui_deadline.is_some_and(|at| at <= now) {
+                        let app = self.app.clone();
+                        autoreleasepool(|_| {
+                            self.enhanced_ui.flush_deferred_restore(&app, now);
+                        });
+                    }
+                    if self.discovery_retry.fire(now) {
+                        self.send_event(Event::WindowInventoryRefreshRequested(self.pid));
+                    }
                     continue;
                 }
             };
@@ -1531,7 +1626,7 @@ impl State {
             // encode the kind here just like the per-window registrations do.
             let data = encode_notification_data(kind, None);
             loop {
-                match self.observer.add_notification_with_data(&self.app, notif, data) {
+                match self.observer.try_add_notification_with_data(&self.app, notif, data) {
                     Ok(()) => break,
                     #[allow(non_upper_case_globals)]
                     Err(AxError::Ax(AXError::NotificationAlreadyRegistered)) => {
@@ -1551,10 +1646,30 @@ impl State {
             }
         }
 
-        let mut initial_window_elements: Vec<_> = self
-            .app
-            .windows()
-            .unwrap_or_default()
+        // Electron and Chromium apps (Discord, Slack, VS Code) keep their
+        // accessibility tree off until an assistive app asks, so their windows
+        // are invisible here and never get hidden with their workspace. Ask now
+        // that the app answers AX requests and app notifications are attached.
+        while matches!(
+            self.app.set_bool_attribute("AXManualAccessibility", true),
+            Err(AxError::Ax(AXError::CannotComplete))
+        ) {
+            if !sleep() {
+                break;
+            }
+        }
+
+        let initial_windows = loop {
+            match self.app.windows() {
+                Ok(elems) => break elems,
+                Err(AxError::Ax(AXError::CannotComplete)) if sleep() => {}
+                Err(_) => {
+                    self.discovery_retry.arm(Instant::now());
+                    break Vec::new();
+                }
+            }
+        };
+        let mut initial_window_elements: Vec<_> = initial_windows
             .into_iter()
             .map(|elem| (elem, NativeWindowIdentity::default()))
             .collect();
@@ -1574,14 +1689,16 @@ impl State {
             }
             if !Self::has_visible_cg_peer(wsid, hint) {
                 trace!(pid = ?self.pid, ?wsid, "Ignoring AX window without a visible CG window");
+                if wsid.is_some_and(|id| window_server::window_ordered_in(id) != Some(false)) {
+                    self.discovery_retry.arm(Instant::now());
+                }
                 continue;
             }
-            let Some((info, wid, _)) =
-                self.register_window_with_identity(elem, hint, &mut identity)
-            else {
-                continue;
-            };
-            windows.push((wid, info));
+            match self.register_window_with_identity(elem, hint, &mut identity) {
+                RegisterWindow::Registered(info, wid, _) => windows.push((wid, info)),
+                RegisterWindow::Retry => self.discovery_retry.arm(Instant::now()),
+                RegisterWindow::Ignored => {}
+            }
         }
 
         self.main_window = self.app.main_window().ok().and_then(|w| self.id(&w).ok());
@@ -1927,18 +2044,20 @@ impl State {
                 if self.id(&elem).is_ok() {
                     return;
                 }
-                let Some((window, wid, window_server_info)) = self.register_window(elem, None)
-                else {
-                    return;
-                };
-                let window_server_info = window_server_info
-                    .or_else(|| window.sys_id.and_then(window_server::get_window));
-                self.send_event(Event::WindowCreated(
-                    wid,
-                    window,
-                    window_server_info,
-                    event::get_mouse_state(),
-                ));
+                match self.register_window(elem, None) {
+                    RegisterWindow::Registered(window, wid, window_server_info) => {
+                        let window_server_info = window_server_info
+                            .or_else(|| window.sys_id.and_then(window_server::get_window));
+                        self.send_event(Event::WindowCreated(
+                            wid,
+                            window,
+                            window_server_info,
+                            event::get_mouse_state(),
+                        ));
+                    }
+                    RegisterWindow::Retry => self.discovery_retry.arm(Instant::now()),
+                    RegisterWindow::Ignored => {}
+                }
             }
             AxNotificationKind::MenuOpened => self.send_event(Event::MenuOpened(self.pid)),
             AxNotificationKind::MenuClosed => self.send_event(Event::MenuClosed(self.pid)),
@@ -2244,9 +2363,19 @@ impl State {
                     }
                     return None;
                 }
-                let Some((info, wid, window_server_info)) = self.register_window(elem, None) else {
-                    debug!(?self.pid, "Got MainWindowChanged on unknown window");
-                    return None;
+                let (info, wid, window_server_info) = match self.register_window(elem, None) {
+                    RegisterWindow::Registered(info, wid, window_server_info) => {
+                        (info, wid, window_server_info)
+                    }
+                    RegisterWindow::Retry => {
+                        self.discovery_retry.arm(Instant::now());
+                        debug!(?self.pid, "Got MainWindowChanged on unready window; will retry");
+                        return None;
+                    }
+                    RegisterWindow::Ignored => {
+                        debug!(?self.pid, "Got MainWindowChanged on unknown window");
+                        return None;
+                    }
                 };
                 let window_server_info =
                     window_server_info.or_else(|| info.sys_id.and_then(window_server::get_window));
@@ -2339,7 +2468,7 @@ impl State {
         &mut self,
         elem: AXUIElement,
         server_info_hint: Option<WindowServerInfo>,
-    ) -> Option<(WindowInfo, WindowId, Option<WindowServerInfo>)> {
+    ) -> RegisterWindow {
         self.register_window_with_identity(
             elem,
             server_info_hint,
@@ -2352,7 +2481,7 @@ impl State {
         elem: AXUIElement,
         server_info_hint: Option<WindowServerInfo>,
         identity: &mut NativeWindowIdentity,
-    ) -> Option<(WindowInfo, WindowId, Option<WindowServerInfo>)> {
+    ) -> RegisterWindow {
         // Resolve the WindowServer id before building the WindowInfo so that
         // every id-derived field (sys_id, is_root, min/max size, bundle path)
         // is computed from the same identity that keys the window.
@@ -2362,19 +2491,25 @@ impl State {
         // WindowServerDestroyed, transactions) and would bypass every
         // layer/level filter that keys on the id. System HUDs such as Control
         // Center's volume bezel report AXWindowCreated with window number 0
-        // before (or without) a backing CG window. A later eligible
-        // WindowServerAppeared for the app requests an inventory refresh;
-        // registration then succeeds if AX exposes the window with a native
-        // id by that point.
+        // before (or without) a backing CG window; newly-created Chromium/AppKit
+        // windows can also race ahead of CG assignment and recover on retry.
         let Some(window_server_id) = server_info_hint
             .map(|hint| hint.id)
             .filter(|id| id.as_nonzero().is_some())
             .or_else(|| identity.resolve(|| WindowServerId::try_from(&elem).ok()))
         else {
             debug!(pid = ?self.pid, ?elem, "Ignoring AX window without a WindowServer id");
-            return None;
+            return RegisterWindow::Retry;
         };
-        let idx = window_server_id.as_nonzero()?;
+        let Some(idx) = window_server_id.as_nonzero() else {
+            return RegisterWindow::Retry;
+        };
+
+        let wid = WindowId { pid: self.pid, idx };
+        if self.windows.contains_key(&wid) {
+            trace!(?wid, "Window already registered; skipping duplicate");
+            return RegisterWindow::Ignored;
+        }
 
         let Ok(AxWindowObservation {
             mut info,
@@ -2382,24 +2517,19 @@ impl State {
             parent_id,
         }) = WindowInfo::from_ax_element_with_identity(&elem, server_info_hint, identity)
         else {
-            return None;
+            return RegisterWindow::Retry;
         };
-        if !Self::has_visible_cg_peer(info.sys_id, server_info) && !info.is_minimized {
-            trace!(pid = ?self.pid, sys_id = ?info.sys_id, "Ignoring AX window without a visible CG window");
-            return None;
-        }
 
         if self.should_ignore_window_info(&elem, &info) {
-            return None;
+            return RegisterWindow::Ignored;
+        }
+
+        if !Self::has_visible_cg_peer(info.sys_id, server_info) && !info.is_minimized {
+            trace!(pid = ?self.pid, sys_id = ?info.sys_id, "Ignoring AX window without a visible CG window");
+            return RegisterWindow::Retry;
         }
 
         self.normalize_window_info(&elem, &mut info, parent_id);
-
-        let wid = WindowId { pid: self.pid, idx };
-        if self.windows.contains_key(&wid) {
-            trace!(?wid, "Window already registered; skipping duplicate");
-            return None;
-        }
 
         // Some applications expose real WindowServer-backed windows through a
         // non-AXWindow element (for example Emacs reports AXTextField). Keep
@@ -2425,7 +2555,7 @@ impl State {
         debug_assert!(old.is_none(), "Duplicate window id {wid:?}");
         self.elem_to_wid.insert(elem, wid);
         self.enhanced_ui.invalidate_support_cache();
-        Some((info, wid, server_info))
+        RegisterWindow::Registered(info, wid, server_info)
     }
 
     fn register_window_notifications(&self, elem: &AXUIElement, wid: WindowId) -> bool {
@@ -2863,12 +2993,6 @@ pub(crate) async fn run_app(
         return;
     }
 
-    // Electron and Chromium apps (Discord, Slack, VS Code) keep their
-    // accessibility tree off until an assistive app asks, so their windows are
-    // invisible here and never get hidden with their workspace. Ask. Other
-    // apps don't know the attribute and return an error, which is fine.
-    let _ = app.set_bool_attribute("AXManualAccessibility", true);
-
     let Ok(observer) = Observer::new(pid) else {
         info!(?pid, ?bundle_id, "Making observer failed; exiting app thread");
         return;
@@ -2902,6 +3026,7 @@ pub(crate) async fn run_app(
         is_hidden: false,
         is_frontmost: false,
         enhanced_ui: EnhancedUi::default(),
+        discovery_retry: DiscoveryRetry::default(),
         tx_store,
     };
 
@@ -3477,9 +3602,10 @@ mod tests {
     use tracing::Span;
 
     use super::{
-        AxNotificationKind, FrameAuthority, FrameSource, POST_ANIMATION_ECHO_GRACE, PendingFrame,
-        WindowId, coalesce_frame_notifications, is_post_animation_echo, is_transient_menu_role,
-        select_inventory_observations, should_drop_pre_end_notification, transition_batch_rank,
+        AxNotificationKind, DISCOVERY_RETRY_DELAYS, DiscoveryRetry, FrameAuthority, FrameSource,
+        POST_ANIMATION_ECHO_GRACE, PendingFrame, WindowId, coalesce_frame_notifications,
+        is_post_animation_echo, is_transient_menu_role, select_inventory_observations,
+        should_drop_pre_end_notification, transition_batch_rank,
     };
     use crate::actor::reactor::testing::{make_window_info, make_windows, test_context};
     use crate::common::config::LayoutMode;
@@ -3741,5 +3867,31 @@ mod tests {
             known,
             known
         ));
+    }
+
+    #[test]
+    fn discovery_retry_backs_off_clears_on_registration_and_stops_at_budget() {
+        let mut retry = DiscoveryRetry::default();
+        let mut now = Instant::now();
+
+        // Normal clean inventory does not arm retries.
+        retry.on_inventory_result(now, false, false);
+        assert!(retry.deadline().is_none());
+
+        // Arming schedules the first delay; registering clears immediately.
+        retry.arm(now);
+        assert_eq!(retry.deadline(), Some(now + DISCOVERY_RETRY_DELAYS[0]));
+        retry.on_inventory_result(now + Duration::from_millis(10), false, true);
+        assert!(retry.deadline().is_none());
+
+        // Exhausting all retries clears cleanly.
+        retry.arm(now);
+        for delay in DISCOVERY_RETRY_DELAYS {
+            assert_eq!(retry.deadline(), Some(now + delay));
+            now += delay;
+            assert!(retry.fire(now));
+            retry.on_inventory_result(now, false, false);
+        }
+        assert!(retry.deadline().is_none());
     }
 }

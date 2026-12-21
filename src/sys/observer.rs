@@ -158,11 +158,30 @@ impl Observer {
         self.add_notification_with_data(elem, notification, 0)
     }
 
+    pub fn try_add_notification_with_data(
+        &self,
+        elem: &AXUIElement,
+        notification: &'static str,
+        data: usize,
+    ) -> Result<(), AxError> {
+        self.add_notification_inner(elem, notification, data, false)
+    }
+
     pub fn add_notification_with_data(
         &self,
         elem: &AXUIElement,
         notification: &'static str,
         data: usize,
+    ) -> Result<(), AxError> {
+        self.add_notification_inner(elem, notification, data, true)
+    }
+
+    fn add_notification_inner(
+        &self,
+        elem: &AXUIElement,
+        notification: &'static str,
+        data: usize,
+        retry_async: bool,
     ) -> Result<(), AxError> {
         let key = (elem.clone(), notification);
         let context = self
@@ -175,7 +194,8 @@ impl Observer {
         context.invalidate_retry();
         let notification_cf = CFString::from_static_str(notification);
         let first = register(&self.observer, elem, &notification_cf, &context);
-        if first == AXError::CannotComplete
+        if retry_async
+            && first == AXError::CannotComplete
             && let Some(run_loop) = CFRunLoop::current()
         {
             let observer = Rc::downgrade(&self.observer);

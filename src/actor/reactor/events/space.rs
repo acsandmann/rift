@@ -182,23 +182,23 @@ impl Reactor {
             return;
         }
         if !known {
-            if let Some(info) = window_server_info {
-                let size = info.frame.size;
-                let tiny = size.width < 50.0 && size.height < 50.0;
-                let eligible = || {
-                    let app_id =
-                        self.apps.get(&info.pid).and_then(|app| app.info.bundle_id.as_deref());
-                    self.layout_manager.layout_engine.app_rules().may_match_size(size, app_id)
-                };
-                if info.layer != 0
-                    || !size.width.is_finite()
-                    || !size.height.is_finite()
-                    || size.width <= 0.0
-                    || size.height <= 0.0
-                    || (tiny && !(tiny_eligible && eligible()))
-                {
-                    return;
-                }
+            let Some(info) = window_server_info else {
+                return;
+            };
+            let size = info.frame.size;
+            let tiny = size.width < 50.0 && size.height < 50.0;
+            let eligible = || {
+                let app_id = self.apps.get(&info.pid).and_then(|app| app.info.bundle_id.as_deref());
+                self.layout_manager.layout_engine.app_rules().may_match_size(size, app_id)
+            };
+            if info.layer != 0
+                || !size.width.is_finite()
+                || !size.height.is_finite()
+                || size.width <= 0.0
+                || size.height <= 0.0
+                || (tiny && !(tiny_eligible && eligible()))
+            {
+                return;
             }
             self.windows.mark_window_server_observed(wsid);
         }
