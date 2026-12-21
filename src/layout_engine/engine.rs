@@ -893,6 +893,17 @@ impl LayoutEngine {
             .collect()
     }
 
+    pub(crate) fn has_other_active_floating_window(
+        &self,
+        window_store: &WindowStore,
+        space: SpaceId,
+        wid: WindowId,
+    ) -> bool {
+        self.floating.active_windows(space).any(|window| {
+            window != wid && self.is_active_workspace_window(window_store, space, window)
+        })
+    }
+
     fn preferred_focus_for_workspace(
         &self,
         window_store: &WindowStore,

@@ -3,8 +3,10 @@
 //!
 //! These APIs support reading and writing window states like position and size.
 
+use std::cell::RefCell;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -299,7 +301,6 @@ pub struct AppThreadHandle {
 pub struct FrameAuthority(
     Option<(crate::actor::spaces::TopologyGuard, u64)>,
     Option<ScrollingDisplayBounds>,
-    Option<f64>,
 );
 
 impl FrameAuthority {
@@ -482,7 +483,7 @@ impl AppThreadHandle {
         guard: &crate::actor::spaces::TopologyGuard,
         revision: u64,
     ) {
-        self.frame_authority = FrameAuthority(Some((guard.clone(), revision)), None, None);
+        self.frame_authority = FrameAuthority(Some((guard.clone(), revision)), None);
     }
 
     pub(crate) fn with_scrolling_bounds(&self, bounds: Option<ScrollingDisplayBounds>) -> Self {
@@ -491,15 +492,7 @@ impl AppThreadHandle {
         handle
     }
 
-    pub(crate) fn with_free_right_edge(&self, edge: Option<f64>) -> Self {
-        let mut handle = self.clone();
-        handle.frame_authority.2 = edge;
-        handle
-    }
-
     pub(crate) fn constrains_scrolling(&self) -> bool { self.frame_authority.1.is_some() }
-
-    pub(crate) fn free_right_edge(&self) -> Option<f64> { self.frame_authority.2 }
 
     pub fn send(&self, req: Request) -> anyhow::Result<()> {
         let mut req = req;
@@ -513,7 +506,8 @@ impl AppThreadHandle {
                 );
                 *authority = self.frame_authority.clone();
             }
-            Request::BeginWindowAnimation(_, _, authority)
+            Request::SetCoveredWindowFrame { authority, .. }
+            | Request::BeginWindowAnimation(_, _, authority)
             | Request::EndWindowAnimation(_, authority) => {
                 *authority = self.frame_authority.clone()
             }
@@ -634,6 +628,17 @@ pub enum Request {
         bool,
         FrameAuthority,
     ),
+    /// Write `frame` only if `cover` settled at `expected_cover` on `cover_txid`;
+    /// otherwise fail `txid` without moving `wid`.
+    SetCoveredWindowFrame {
+        wid: WindowId,
+        frame: CGRect,
+        txid: TransactionId,
+        cover: WindowId,
+        cover_txid: TransactionId,
+        expected_cover: CGRect,
+        authority: FrameAuthority,
+    },
     #[doc(hidden)]
     InteractiveFramesPending(InteractiveFrameQueue),
 
@@ -655,6 +660,7 @@ impl Request {
     pub(crate) fn authorized(self) -> Option<(Self, FrameAuthority)> {
         let authority = match &self {
             Self::SetWindowFrames(_, _, _, _, authority)
+            | Self::SetCoveredWindowFrame { authority, .. }
             | Self::BeginWindowAnimation(_, _, authority)
             | Self::EndWindowAnimation(_, authority)
             | Self::CancelWindowAnimation(_, _, authority) => authority.clone(),
@@ -682,6 +688,7 @@ impl Request {
     fn disables_enhanced_ui(&self) -> bool {
         match self {
             Self::SetWindowFrames(_, _, _, enabled, _) => *enabled,
+            Self::SetCoveredWindowFrame { .. } => true,
             _ => false,
         }
     }
@@ -808,6 +815,8 @@ struct State {
     enhanced_ui: EnhancedUi,
     discovery_retry: DiscoveryRetry,
     tx_store: Option<WindowTxStore>,
+    // Shared with the observer callback, which drops echoes of Rift's own writes.
+    animating_windows: Rc<RefCell<HashSet<WindowId>>>,
 }
 
 struct AppWindowState {
@@ -822,6 +831,8 @@ struct AppWindowState {
     animation_eui_held: bool,
     animation_authority: FrameAuthority,
     last_animation_frame: Option<(CGRect, FrameAuthority)>,
+    // Transaction and frame observed when the last animation ended normally.
+    settled_frame: Option<(TransactionId, CGRect)>,
     // Latest observed or intended geometry; only a hint for choosing AX setters.
     last_known_frame: CGRect,
     frame_source: FrameSource,
@@ -830,7 +841,7 @@ struct AppWindowState {
 /// The AX geometry operations used to place a window.
 trait FrameTarget {
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { None }
-    fn free_right_edge(&self) -> Option<f64> { None }
+    fn cgs_frame(&self) -> Option<CGRect> { None }
     fn frame(&self) -> Result<CGRect, AxError>;
     fn set_position(&self, origin: CGPoint) -> Result<(), AxError>;
     fn set_size(&self, size: CGSize) -> Result<(), AxError>;
@@ -852,12 +863,13 @@ impl FrameTarget for AXUIElement {
 struct AuthorizedFrameTarget<'a, T> {
     target: &'a T,
     authority: &'a FrameAuthority,
+    wsid: Option<WindowServerId>,
 }
 
 impl<T: FrameTarget> FrameTarget for AuthorizedFrameTarget<'_, T> {
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { self.authority.1 }
 
-    fn free_right_edge(&self) -> Option<f64> { self.authority.2 }
+    fn cgs_frame(&self) -> Option<CGRect> { self.wsid.and_then(window_server::get_window_frame) }
 
     fn frame(&self) -> Result<CGRect, AxError> { self.target.frame() }
 
@@ -903,26 +915,6 @@ impl FrameWrites {
     fn any(self) -> bool { self.position || self.size }
 }
 
-/// Whether a horizontal rightward shrink is anchored to a free display right
-/// edge where AppKit lets `AXPosition` overhang off-screen without clamping.
-/// Moving before shrinking clips the temporary overhang off-screen instead of
-/// pulling the right edge inward during slow `AXSize` reflows (#763).
-/// Vertical shrinks stay size-first to avoid bottom-edge clamping (#598).
-fn is_free_right_edge_shrink(elem: &impl FrameTarget, current: CGRect, target: CGRect) -> bool {
-    elem.free_right_edge().is_some_and(|edge| {
-        let old_right = current.origin.x + current.size.width;
-        let new_right = target.origin.x + target.size.width;
-        target.origin.x > current.origin.x + 0.5
-            && target.size.width < current.size.width - 0.5
-            && target.size.height >= current.size.height - 0.5
-            && target.origin.y <= current.origin.y + 0.5
-            && new_right >= edge - 24.0
-            && new_right <= edge + 2.0
-            && old_right >= new_right - 24.0
-            && old_right <= edge + 2.0
-    })
-}
-
 /// Issues each requested setter independently, since apps may reject one and
 /// honor the other. Returns the setters that failed, or `CannotComplete` if the
 /// app did not answer. Every setter is still issued in that case: a timed-out
@@ -941,7 +933,6 @@ fn write_frame(
         || target.size.height > current.size.height + 0.5;
     let shrinks = target.size.width < current.size.width - 0.5
         || target.size.height < current.size.height - 0.5;
-    let right_edge_shrink = !grows && is_free_right_edge_shrink(elem, current, target);
     let mut unresponsive = false;
     let mut failed_with = |result: Result<(), AxError>| {
         unresponsive |= matches!(result, Err(AxError::Ax(AXError::CannotComplete)));
@@ -969,7 +960,7 @@ fn write_frame(
     // waiting for AXSize (#772). Unsafe origins were handled above.
     let grow_left =
         !shrinks && elem.scrolling_bounds().is_some_and(|b| b.can_grow_left(current, target));
-    let move_first = (grows && !grow_left) || right_edge_shrink;
+    let move_first = grows && !grow_left;
     if writes.position && move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
@@ -985,13 +976,14 @@ fn write_frame(
     Ok(failed)
 }
 
-/// Writes `target` and returns the frame AX reports afterwards.
+/// Writes `target` and returns the frame observed afterwards.
 ///
 /// `hint` is the last observed or intended frame. It only selects setters: AX
-/// notifications are asynchronous, so it may be stale, and the returned frame is
-/// always read back, unless the app did not answer a setter: the readback would
-/// queue behind it and wait out the same timeout. `before_write` runs before
-/// each group of setters, including position-only writes.
+/// notifications are asynchronous, so it may be stale. A full write that
+/// WindowServer already confirms skips the AX readback; anything else is read
+/// back, unless the app did not answer a setter: the readback would queue behind
+/// it and wait out the same timeout. `before_write` runs before each group of
+/// setters, including position-only writes.
 fn reconcile_frame(
     elem: &impl FrameTarget,
     hint: CGRect,
@@ -1011,7 +1003,15 @@ fn reconcile_frame(
         before_write();
         failed = write_frame(elem, hint, target, planned)?;
     }
-    let mut frame = elem.frame()?;
+    let mut frame = if !failed.any()
+        && mode == FrameMode::Full
+        && let Some(observed) = elem.cgs_frame()
+        && observed.same_as(target)
+    {
+        observed
+    } else {
+        elem.frame()?
+    };
     let target = CGRect::new(
         constrain(CGRect::new(target.origin, frame.size)).origin,
         target.size,
@@ -1053,10 +1053,8 @@ fn reconcile_frame(
 
 /// Writes a high-frequency interactive frame without AX readback.
 ///
-/// Scrolling (`Viewport`) and `Drag` keep the exact original `write_frame`
-/// behavior untouched. Tiling transitions (`Ordinary`) use a lightweight
-/// single-pass step that writes only changed attributes and never issues two
-/// `AXSize` reflows on one tick; end-of-animation readback repairs any drift.
+/// Tiling transitions (`Ordinary`) move before resizing on grows and resize
+/// before moving on shrinks to avoid macOS display-edge clamping.
 fn write_interactive_frame(
     elem: &impl FrameTarget,
     hint: &mut CGRect,
@@ -1072,8 +1070,8 @@ fn write_interactive_frame(
         // A coalesced resize flag describes skipped samples. Compare against
         // the last actor write, including for stationary terminal transactions.
         let writes = FrameWrites::between(*hint, frame, FrameMode::Full);
-        let move_first = is_free_right_edge_shrink(elem, *hint, frame)
-            || (frame.size.width >= hint.size.width && frame.size.height >= hint.size.height);
+        let move_first =
+            frame.size.width >= hint.size.width && frame.size.height >= hint.size.height;
         if writes.position && move_first {
             let _ = elem.set_position(frame.origin);
         }
@@ -1583,6 +1581,7 @@ impl State {
             &AuthorizedFrameTarget {
                 target: &window.elem,
                 authority: &authority,
+                wsid: None,
             },
             &mut window.last_known_frame,
             frame,
@@ -1732,6 +1731,12 @@ impl State {
             }
             return Ok(false);
         }
+        if let Request::SetCoveredWindowFrame { wid, txid, authority, .. } = &request
+            && !authority.is_current()
+        {
+            self.send_event(Event::WindowFrameWriteFailed(*wid, *txid));
+            return Ok(false);
+        }
         let Some((request, authority)) = request.authorized() else {
             return Ok(false);
         };
@@ -1787,15 +1792,21 @@ impl State {
                         continue;
                     };
                     window.last_seen_txid = txid;
+                    window.settled_frame = None;
                     window.frame_source = FrameSource::Ordinary;
-                    let (elem, hint) = (window.elem.clone(), window.last_known_frame);
+                    let (elem, wsid, hint) = (
+                        window.elem.clone(),
+                        window.window_server_id,
+                        window.last_known_frame,
+                    );
 
-                    // The acknowledgment always carries geometry read back from AX.
+                    // The acknowledgment always carries observed geometry.
                     let result = trace("set_frame", &elem, || {
                         reconcile_frame(
                             &AuthorizedFrameTarget {
                                 target: &elem,
                                 authority: &authority,
+                                wsid,
                             },
                             hint,
                             desired,
@@ -1822,6 +1833,35 @@ impl State {
                     ));
                 }
             }
+            Request::SetCoveredWindowFrame {
+                wid,
+                frame,
+                txid,
+                cover,
+                cover_txid,
+                expected_cover,
+                ..
+            } => {
+                let covered = self.windows.get(&cover).is_some_and(|cover| {
+                    self.frame_write_is_current(cover.window_server_id, cover_txid)
+                        && cover.settled_frame.is_some_and(|(txid, observed)| {
+                            txid == cover_txid && observed.same_as(expected_cover)
+                        })
+                });
+                if !covered {
+                    self.send_event(Event::WindowFrameWriteFailed(wid, txid));
+                    return Ok(false);
+                }
+
+                let write = Request::SetWindowFrames(
+                    vec![(wid, frame)],
+                    txid,
+                    FrameMode::Full,
+                    true,
+                    authority,
+                );
+                return self.handle_request(write, pending_frames, eui);
+            }
             Request::BeginWindowAnimation(wid, source, _) => {
                 // Scrolling (`Viewport`) keeps its exact observer teardown path;
                 // tiling transitions (`Ordinary`) keep AX observers attached so
@@ -1830,6 +1870,7 @@ impl State {
                 let (elem, suppress_observers) = {
                     let window = self.window_mut(wid)?;
                     window.animation_authority = authority;
+                    window.settled_frame = None;
                     let started_animation = !std::mem::replace(&mut window.is_animating, true);
                     if started_animation {
                         window.last_animation_frame = None;
@@ -1839,6 +1880,7 @@ impl State {
                         && !std::mem::replace(&mut window.observers_suppressed, true);
                     (window.elem.clone(), suppress)
                 };
+                self.animating_windows.borrow_mut().insert(wid);
                 if suppress_observers {
                     self.stop_notifications_for_animation(&elem);
                 }
@@ -1881,6 +1923,7 @@ impl State {
                 {
                     warn!(?wid, ?err, "Failed to flush animation frame on end");
                 }
+                self.animating_windows.borrow_mut().remove(&wid);
                 let (
                     elem,
                     wsid,
@@ -1955,6 +1998,7 @@ impl State {
                                 &AuthorizedFrameTarget {
                                     target: &elem,
                                     authority: &authority,
+                                    wsid,
                                 },
                                 frame,
                                 target,
@@ -1982,7 +2026,9 @@ impl State {
                 let Some(frame) = finish_result? else {
                     return Ok(false);
                 };
-                self.window_mut(wid)?.last_known_frame = frame;
+                let window = self.window_mut(wid)?;
+                window.last_known_frame = frame;
+                window.settled_frame = through.is_none().then_some((last_seen_txid, frame));
                 self.send_event(Event::WindowFrameChanged(
                     wid,
                     frame,
@@ -2549,6 +2595,7 @@ impl State {
             animation_eui_held: false,
             animation_authority: Default::default(),
             last_animation_frame: None,
+            settled_frame: None,
             last_known_frame: info.frame,
             frame_source: FrameSource::Ordinary,
         });
@@ -2903,6 +2950,7 @@ impl State {
 
     fn remove_window(&mut self, wid: WindowId) -> Option<AppWindowState> {
         let window = self.windows.remove(&wid)?;
+        self.animating_windows.borrow_mut().remove(&wid);
         self.elem_to_wid.remove(&window.elem);
         self.retire_window_notifications(&window.elem);
         if window.animation_eui_held {
@@ -2998,8 +3046,17 @@ pub(crate) async fn run_app(
         return;
     };
     let (notifications_tx, notifications_rx) = actor::channel();
+    let animating_windows = Rc::new(RefCell::new(HashSet::default()));
+    let observer_animating = Rc::clone(&animating_windows);
     let observer = observer.install(move |elem, data| {
         if let Some((notif, wid)) = decode_notification_data(pid, data) {
+            if matches!(
+                notif,
+                AxNotificationKind::WindowMoved | AxNotificationKind::WindowResized
+            ) && wid.is_some_and(|w| observer_animating.borrow().contains(&w))
+            {
+                return;
+            }
             _ = notifications_tx.send((elem, notif, wid, Instant::now()));
         }
     });
@@ -3028,6 +3085,7 @@ pub(crate) async fn run_app(
         enhanced_ui: EnhancedUi::default(),
         discovery_retry: DiscoveryRetry::default(),
         tx_store,
+        animating_windows,
     };
 
     if info.bundle_id.as_deref() == Some("com.apple.finder") {
@@ -3080,6 +3138,7 @@ mod frame_tests {
     #[derive(Default)]
     struct FakeWindow {
         frame: Cell<CGRect>,
+        server_frame: Option<CGRect>,
         min_size: CGSize,
         size_step: f64,
         placements: RefCell<Vec<CGRect>>,
@@ -3092,6 +3151,8 @@ mod frame_tests {
     }
 
     impl FrameTarget for FakeWindow {
+        fn cgs_frame(&self) -> Option<CGRect> { self.server_frame }
+
         fn frame(&self) -> Result<CGRect, AxError> {
             self.calls.borrow_mut().push("frame");
             if self.unresponsive {
@@ -3155,7 +3216,7 @@ mod frame_tests {
     #[test]
     fn scrolling_fullscreen_grows_before_moving_a_right_column_left() {
         let screen = rect(0., 0., 1440., 900.);
-        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
         let from = rect(724., 8., 708., 884.);
         for to in [screen, rect(8., 8., 1424., 884.)] {
             let window = FakeWindow {
@@ -3165,6 +3226,7 @@ mod frame_tests {
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                wsid: None,
             };
             assert_eq!(
                 reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
@@ -3177,11 +3239,10 @@ mod frame_tests {
     #[test]
     fn scrolling_resize_does_not_teleport_visible_window_to_screen_edge() {
         let screen = rect(0., 0., 1440., 900.);
-        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
         let dual = FrameAuthority(
             None,
             ScrollingDisplayBounds::for_screen(screen, [rect(1440., 0., 1440., 900.)]),
-            None,
         );
         for (authority, from, to, check_right) in [
             (
@@ -3207,7 +3268,11 @@ mod frame_tests {
                 frame: Cell::new(from),
                 ..Default::default()
             };
-            let target = AuthorizedFrameTarget { target: &window, authority };
+            let target = AuthorizedFrameTarget {
+                target: &window,
+                authority,
+                wsid: None,
+            };
             assert_eq!(
                 reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
                 to
@@ -3231,11 +3296,11 @@ mod frame_tests {
                 size_step: 10.,
                 ..Default::default()
             };
-            let authority =
-                FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+            let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                wsid: None,
             };
             let requested = rect(x, 1726., 997., 800.);
             let mut accepted =
@@ -3297,6 +3362,7 @@ mod frame_tests {
         let fenced = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            wsid: None,
         };
         write_interactive_frame(
             &fenced,
@@ -3427,7 +3493,7 @@ mod frame_tests {
     }
 
     #[test]
-    fn transition_steps_write_only_changed_attributes_without_double_resize() {
+    fn transition_steps_write_only_changed_attributes_in_expected_order() {
         let mut hint = rect(10., 30., 500., 800.);
         let window = FakeWindow {
             frame: Cell::new(hint),
@@ -3438,9 +3504,12 @@ mod frame_tests {
             (rect(30., 30., 744., 800.), true, &["position"]),
             (rect(30., 30., 744., 800.), true, &[]),
             (rect(30., 30., 744., 800.), false, &[]),
-            (rect(50., 50., 724., 780.), true, &["size", "position"]),
+            // Ordinary shrinks stay size-first so they never overhang interior tiles or neighbor displays.
+            (rect(130., 30., 644., 800.), true, &["size", "position"]),
+            // Vertical shrink stays size-first to avoid bottom-edge clamping (#598).
+            (rect(150., 50., 624., 780.), true, &["size", "position"]),
+            // Leftward grow moves before resizing so AppKit does not clamp AXSize at the old origin.
             (rect(10., 30., 764., 800.), true, &["position", "size"]),
-            // Mixed-axis resize during a transition uses a single AXSize instead of two reflows.
             (rect(20., 40., 800., 700.), true, &["size", "position"]),
         ] {
             write_interactive_frame(&window, &mut hint, frame, resize, FrameSource::Ordinary);
@@ -3465,86 +3534,6 @@ mod frame_tests {
             FrameSource::Viewport,
         );
         assert_eq!(viewport_window.calls.take(), ["size", "position", "size"]);
-    }
-
-    #[test]
-    fn free_right_edge_shrink_moves_before_resizing_without_affecting_other_shrinks() {
-        let free_right = FrameAuthority(None, None, Some(1512.));
-        let blocked_right = FrameAuthority(None, None, None);
-
-        // Right-anchored horizontal shrink against a free right screen edge moves
-        // first so the temporary overhang clips off-screen rather than exposing a gap.
-        let start = rect(0., 32., 1512., 950.);
-        let mut hint = start;
-        let window = FakeWindow {
-            frame: Cell::new(start),
-            ..Default::default()
-        };
-        let target = AuthorizedFrameTarget {
-            target: &window,
-            authority: &free_right,
-        };
-        let step = rect(120., 32., 1392., 950.);
-        write_interactive_frame(&target, &mut hint, step, true, FrameSource::Ordinary);
-        assert_eq!(window.calls.take(), ["position", "size"]);
-        assert_eq!(window.frame.get(), step);
-
-        // Grid-snapped windows whose width lands slightly short of the screen edge
-        // still move before shrinking on Frame 1 and on end-of-animation repair.
-        let grid_start = rect(0., 32., 1504., 950.);
-        let mut hint = grid_start;
-        window.frame.set(grid_start);
-        write_interactive_frame(&target, &mut hint, step, true, FrameSource::Ordinary);
-        assert_eq!(window.calls.take(), ["position", "size"]);
-
-        window.frame.set(rect(700., 32., 812., 950.));
-        assert_eq!(
-            reconcile_frame(
-                &target,
-                window.frame.get(),
-                rect(756., 32., 756., 950.),
-                FrameMode::Full,
-                || {}
-            )
-            .unwrap(),
-            rect(756., 32., 756., 950.)
-        );
-        assert_eq!(window.calls.take(), ["position", "size", "frame"]);
-
-        // When a neighbor display blocks the right edge, keep size-first.
-        let mut hint = start;
-        window.frame.set(start);
-        let blocked_target = AuthorizedFrameTarget {
-            target: &window,
-            authority: &blocked_right,
-        };
-        write_interactive_frame(&blocked_target, &mut hint, step, true, FrameSource::Ordinary);
-        assert_eq!(window.calls.take(), ["size", "position"]);
-
-        // Middle tile shrink (right edge away from screen edge) keeps size-first.
-        let mid_start = rect(0., 32., 1000., 950.);
-        let mut hint = mid_start;
-        window.frame.set(mid_start);
-        write_interactive_frame(
-            &target,
-            &mut hint,
-            rect(100., 32., 900., 950.),
-            true,
-            FrameSource::Ordinary,
-        );
-        assert_eq!(window.calls.take(), ["size", "position"]);
-
-        // Vertical shrink keeps size-first to avoid bottom-edge clamping (#598).
-        let mut hint = start;
-        window.frame.set(start);
-        write_interactive_frame(
-            &target,
-            &mut hint,
-            rect(120., 132., 1392., 850.),
-            true,
-            FrameSource::Ordinary,
-        );
-        assert_eq!(window.calls.take(), ["size", "position"]);
     }
 
     #[test]
@@ -3591,6 +3580,28 @@ mod frame_tests {
             target
         );
         assert_eq!(*no_cgs.calls.borrow(), vec!["frame"]);
+    }
+
+    #[test]
+    fn full_writes_skip_ax_readback_only_when_window_server_confirms_them() {
+        let start = rect(0., 0., 400., 300.);
+        let target = rect(100., 50., 800., 600.);
+        let moved = rect(100., 50., 400., 300.);
+
+        for (to, mode, server, calls) in [
+            (target, FrameMode::Full, target, &["position", "size"][..]),
+            (target, FrameMode::Full, start, &["position", "size", "frame"]),
+            (moved, FrameMode::Position, moved, &["position", "frame"]),
+        ] {
+            let window = FakeWindow {
+                frame: Cell::new(start),
+                server_frame: Some(server),
+                ..Default::default()
+            };
+
+            assert_eq!(reconcile_frame(&window, start, to, mode, || {}).unwrap(), to);
+            assert_eq!(window.calls.take(), calls);
+        }
     }
 }
 

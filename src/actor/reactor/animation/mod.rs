@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::CGRect;
 use parking_lot::Mutex;
 use tracing::{debug, trace};
 pub use transition::Animation;
-use transition::{ActiveAnimation, TransitionSample, TransitionWindow};
+use transition::{
+    ActiveAnimation, DeferredState, DeferredWindow, TransitionSample, TransitionWindow,
+};
 pub use viewport::CameraAnimation;
 pub(super) use viewport::{ViewportHandle, scrolling_bounds};
 use viewport::{ViewportSample, ViewportWindow};
@@ -20,9 +23,9 @@ use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, Window
 use crate::actor::reactor::Reactor;
 use crate::common::collections::{HashMap, HashSet};
 use crate::sys::display_link::DisplayLink;
-use crate::sys::geometry::{Round, SameAs};
+use crate::sys::geometry::{CGRectExt, Round, SameAs};
 use crate::sys::power;
-use crate::sys::screen::SpaceId;
+use crate::sys::screen::{ScreenInfo, SpaceId};
 
 #[derive(Debug)]
 pub struct AnimationSender {
@@ -122,14 +125,10 @@ enum Motion {
 
 type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
 
-type BatchKey = (pid_t, bool, Option<u64>);
+type BatchKey = (pid_t, bool);
 
 fn batch_key(pid: pid_t, handle: &AppThreadHandle) -> BatchKey {
-    (
-        pid,
-        handle.constrains_scrolling(),
-        handle.free_right_edge().map(f64::to_bits),
-    )
+    (pid, handle.constrains_scrolling())
 }
 
 /// Reusable presenter-local batches: all motions on a display publish through
@@ -187,6 +186,8 @@ fn stage_transition_windows(
     sample: TransitionSample,
     frames: &mut FrameBatch,
 ) {
+    // Windows that move together share dividers, so only an isolated one may snap early.
+    let allow_early_resize_settle = windows.len() == 1;
     for group in windows
         .chunk_by_mut(|a, b| batch_key(a.wid.pid, &a.handle) == batch_key(b.wid.pid, &b.handle))
     {
@@ -194,7 +195,9 @@ fn stage_transition_windows(
         frames.extend(
             &handle,
             group[0].wid.pid,
-            group.iter_mut().filter_map(|window| window.sample(sample)),
+            group
+                .iter_mut()
+                .filter_map(|window| window.sample(sample, allow_early_resize_settle)),
         );
     }
 }
@@ -274,7 +277,15 @@ impl AnimationManager {
                             // A command queued before cancellation cannot resurrect its
                             // windows or replay an obsolete instant-layout target.
                             match &mut message {
-                                Message::Replace(a) => a.windows.retain(|w| !shared.cancelled.contains(&w.wid)),
+                                Message::Replace(a) => {
+                                    a.windows.retain(|w| !shared.cancelled.contains(&w.wid));
+                                    a.deferred_windows.retain_mut(|d| {
+                                        let cancelled = shared.cancelled.contains(&d.wid)
+                                            || shared.cancelled.contains(&d.cover);
+                                        if cancelled { d.abandon(); }
+                                        !cancelled
+                                    });
+                                }
                                 Message::Camera(c) => {
                                     c.windows.retain(|w| !shared.cancelled.contains(&w.wid));
                                     c.active = !c.windows.is_empty();
@@ -504,8 +515,10 @@ impl AnimationManager {
         let setting = reactor.layout_manager.layout_engine.layout_specific_animate_settings(space);
         setting.unwrap_or(reactor.config.settings.animate)
             && !(setting.is_none() && power::is_low_power_mode_enabled())
+            && !reduce_motion_enabled()
     }
 
+    #[cfg(test)]
     pub(super) fn apply_layout(
         reactor: &mut Reactor,
         space: SpaceId,
@@ -514,13 +527,34 @@ impl AnimationManager {
         skip_wid: Option<WindowId>,
         bounds: Option<ScrollingDisplayBounds>,
     ) -> bool {
+        let mut occluded = Vec::new();
+        Self::apply_layout_with_occluded(
+            reactor,
+            space,
+            layout,
+            presentation,
+            skip_wid,
+            bounds,
+            &mut occluded,
+        )
+    }
+
+    pub(super) fn apply_layout_with_occluded(
+        reactor: &mut Reactor,
+        space: SpaceId,
+        layout: &[(WindowId, CGRect)],
+        presentation: Presentation,
+        skip_wid: Option<WindowId>,
+        bounds: Option<ScrollingDisplayBounds>,
+        occluded: &mut Vec<(WindowId, WindowId)>,
+    ) -> bool {
         let animate = Self::should_animate(reactor, space);
         let active_gesture = reactor
             .viewport_gesture
             .as_ref()
             .is_some_and(|session| !session.released && session.context.space == space);
         if presentation == Presentation::Animated && (animate || active_gesture) {
-            Self::animate_layout(reactor, space, layout, animate, skip_wid, bounds)
+            Self::animate_layout(reactor, space, layout, animate, skip_wid, bounds, occluded)
         } else {
             let changed =
                 Self::instant_layout(reactor, space, layout, skip_wid, bounds, presentation);
@@ -538,6 +572,7 @@ impl AnimationManager {
         animate_camera: bool,
         skip_wid: Option<WindowId>,
         bounds: Option<ScrollingDisplayBounds>,
+        occluded: &mut Vec<(WindowId, WindowId)>,
     ) -> bool {
         let presentation = reactor.present_camera(space, animate_camera, None, skip_wid, bounds);
         let camera = presentation.is_some();
@@ -564,25 +599,39 @@ impl AnimationManager {
             return false;
         };
         anim.display = screen.id.as_u32();
-        anim.scale = screen.backing_scale.max(1.0);
-        let has_right_display = reactor.space_state.screens.iter().any(|other| {
-            other.id != screen.id
-                && other.frame.max().y > screen.frame.origin.y
-                && other.frame.origin.y < screen.frame.max().y
-                && other.frame.max().x > screen.frame.max().x
-        });
-        let outer_right = reactor
-            .config
-            .settings
-            .layout
-            .gaps
-            .effective_for_display(screen.display_uuid_opt())
-            .outer
-            .right
-            .max(0.0);
-        let free_right_edge = (!has_right_display && outer_right <= 24.0)
-            .then_some(screen.frame.max().x - outer_right);
+        let right_edge = FreeRightEdge::for_screen(reactor, screen);
+        let stack_offset = reactor.config.settings.layout.stack.stack_offset.max(0.0);
+
+        let front_cover = reactor
+            .layout_manager
+            .layout_engine
+            .selected_window(space)
+            .or_else(|| reactor.main_window())
+            .filter(|wid| {
+                !presented.contains(wid)
+                    && skip_wid != Some(*wid)
+                    && reactor.windows.workspace_for_window(*wid) == Some(active_ws)
+                    && !reactor.layout_manager.layout_engine.is_window_floating(*wid)
+            })
+            .and_then(|wid| {
+                let (_, to) = layout.iter().find(|(window, _)| *window == wid)?;
+                let to = to.round();
+                let window = reactor.windows.window(wid)?;
+                let from = window.frame_monotonic;
+                let write = window
+                    .info
+                    .sys_id
+                    .and_then(|id| reactor.window_tx_store.get(&id))
+                    .unwrap_or_default();
+                let hides_writes = reactor.main_window() == Some(wid)
+                    && write.target().is_none()
+                    && !write.needs_full_retry()
+                    && !from.size.same_as(to.size);
+                Some(FrontCover { wid, from, to, hides_writes })
+            });
+
         let mut any_frame_changed = camera;
+        let mut hid_sibling = false;
 
         for &(wid, target_frame) in layout {
             if presented.contains(&wid) {
@@ -604,8 +653,31 @@ impl AnimationManager {
             };
             let current_frame = window.frame_monotonic;
             let window_server_id = window.info.sys_id;
-            let transactions = &reactor.window_tx_store;
-            let write = window_server_id.and_then(|id| transactions.get(&id)).unwrap_or_default();
+            let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
+            let is_floating = reactor.layout_manager.layout_engine.is_window_floating(wid);
+
+            let cover = front_cover
+                .filter(|cover| animate_camera && is_active && !is_floating && cover.wid != wid);
+            let revealed = cover.is_some_and(|cover| {
+                occluded_by_cover(cover.from, current_frame, target_frame, stack_offset, true)
+            });
+            let covered = cover.is_some_and(|cover| {
+                occluded_by_cover(cover.to, current_frame, target_frame, stack_offset, false)
+            });
+            // Record this before skipping deduplicated writes: a rapid reversal must
+            // not raise the sibling either.
+            if let Some(cover) = cover
+                && (revealed
+                    || covered
+                    || mostly_covers(cover.from, current_frame)
+                    || mostly_covers(cover.to, target_frame))
+            {
+                occluded.push((cover.wid, wid));
+            }
+
+            let write = window_server_id
+                .and_then(|id| reactor.window_tx_store.get(&id))
+                .unwrap_or_default();
             if write.covers(target_frame, current_frame) {
                 continue;
             }
@@ -614,24 +686,38 @@ impl AnimationManager {
                 continue;
             };
             any_frame_changed = true;
-            let txid = window_server_id
-                .map(|wsid| transactions.begin(wsid, Some(target_frame)))
-                .unwrap_or_default();
-            let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
+            let idle = write.target().is_none();
 
             let handle = app_state
                 .handle
-                .with_scrolling_bounds(bounds.filter(|_| {
-                    is_active && !reactor.layout_manager.layout_engine.is_window_floating(wid)
-                }))
-                .with_free_right_edge(free_right_edge);
+                .with_scrolling_bounds(bounds.filter(|_| is_active && !is_floating));
             let resize_already_at_target =
                 write.is_interactive_resize() && current_frame.same_as(target_frame);
-            if animate_camera && is_active && !write.needs_full_retry() && !resize_already_at_target
-            {
-                trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
-                anim.add_window(&handle, wid, current_frame, target_frame, txid);
-            } else {
+            let animated = animate_camera
+                && is_active
+                && !write.needs_full_retry()
+                && !resize_already_at_target;
+            // One hidden sibling of the same app can resize once behind the cover:
+            // before the cover shrinks, or after it has grown.
+            let hidden_by = cover.filter(|cover| {
+                (revealed || covered)
+                    && animated
+                    && idle
+                    && !hid_sibling
+                    && cover.hides_writes
+                    && cover.wid.pid == wid.pid
+                    && !current_frame.size.same_as(target_frame.size)
+            });
+            hid_sibling |= hidden_by.is_some();
+            let direct = !animated || (revealed && hidden_by.is_some());
+            if direct {
+                reactor.cancel_window_presentations(vec![wid]);
+            }
+
+            let txid = window_server_id
+                .map(|wsid| reactor.window_tx_store.begin(wsid, Some(target_frame)))
+                .unwrap_or_default();
+            if direct {
                 anim.mark_handled(wid);
                 trace!(
                     ?wid,
@@ -645,10 +731,46 @@ impl AnimationManager {
                     debug!(?wid, ?e, "Failed to send frame request");
                     continue;
                 }
+            } else if let Some(cover) = hidden_by {
+                anim.deferred_windows.push(DeferredWindow {
+                    handle,
+                    wid,
+                    wsid: window_server_id,
+                    store: reactor.window_tx_store.clone(),
+                    cover: cover.wid,
+                    cover_txid: TransactionId::default(),
+                    stack_offset,
+                    from: current_frame,
+                    to: target_frame,
+                    txid,
+                    state: DeferredState::Pending,
+                });
+            } else {
+                trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
+                anim.add_window(&handle, wid, current_frame, target_frame, txid);
+                if idle
+                    && right_edge.as_ref().is_some_and(|e| e.can_slide(current_frame, target_frame))
+                    && let Some(window) = anim.windows.last_mut()
+                {
+                    window.slide = Some(current_frame.size);
+                }
             }
 
             if let Some(window) = reactor.windows.window_mut(wid) {
                 window.frame_monotonic = target_frame;
+            }
+        }
+
+        // The cover may come later in the layout, or not animate at all.
+        for mut deferred in std::mem::take(&mut anim.deferred_windows) {
+            if let Some(cover) = anim.windows.iter().find(|w| w.wid == deferred.cover) {
+                deferred.cover_txid = cover.txid;
+                anim.deferred_windows.push(deferred);
+            } else {
+                let DeferredWindow {
+                    handle, wid, from, to, txid, ..
+                } = deferred;
+                anim.add_window(&handle, wid, from, to, txid);
             }
         }
 
@@ -830,7 +952,7 @@ impl Motion {
                 if let Some(wait) = sample_delay(now, next, c.interval, refresh) {
                     return Some(wait);
                 }
-                let next = advance_sample(now, next, c.interval);
+                let next = advance_sample(now, next, c.interval, refresh);
                 c.next_sample = Some(next);
                 c.sample_into(now, frames);
                 c.active.then(|| next.saturating_duration_since(now))
@@ -846,8 +968,11 @@ impl Motion {
                         return Some(wait.min(end - now));
                     }
                 }
-                a.next_sample = advance_sample(now, a.next_sample, a.animation.interval);
-                a.send_frame(now, frames);
+                if now > a.sampled {
+                    a.next_sample =
+                        advance_sample(now, a.next_sample, a.animation.interval, refresh);
+                    a.send_frame(now, frames);
+                }
                 (!a.is_complete())
                     .then(|| a.next_sample.min(a.deadline()).saturating_duration_since(now))
             }
@@ -875,6 +1000,122 @@ impl Motion {
     }
 }
 
+fn reduce_motion_enabled() -> bool {
+    // Tests must not depend on the host's accessibility settings.
+    !cfg!(test) && NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+/// The focused tile, which stays in front of its siblings during a transition.
+#[derive(Clone, Copy)]
+struct FrontCover {
+    wid: WindowId,
+    from: CGRect,
+    to: CGRect,
+    /// It is the main window and resizes from a confirmed frame, so a sibling
+    /// behind it can be written out of sight.
+    hides_writes: bool,
+}
+
+/// A right tiling edge where a window may overhang without reaching another display.
+struct FreeRightEdge {
+    x: f64,
+    other_displays: Vec<CGRect>,
+}
+
+impl FreeRightEdge {
+    fn for_screen(reactor: &Reactor, screen: &ScreenInfo) -> Option<Self> {
+        let gaps = &reactor.config.settings.layout.gaps;
+        let gap = gaps.effective_for_display(screen.display_uuid_opt()).outer.right.max(0.0);
+        let occluders = &reactor.layout_manager.parking_occluders;
+        let physical = occluders.known_physical_bounds(screen.id)?;
+        let has_right_inset = (physical.max().x - screen.frame.max().x).abs() > 2.0;
+        if gap > 16.0 || has_right_inset {
+            return None;
+        }
+
+        let other_displays = reactor
+            .space_state
+            .screens
+            .iter()
+            .filter(|other| other.id != screen.id)
+            .map(|other| occluders.known_physical_bounds(other.id))
+            .collect::<Option<_>>()?;
+
+        Some(Self {
+            x: screen.frame.max().x - gap,
+            other_displays,
+        })
+    }
+
+    /// Whether a horizontal shrink anchored to this edge can move at its old size
+    /// and trim once on settle, with the overhang clipped off-screen.
+    fn can_slide(&self, from: CGRect, to: CGRect) -> bool {
+        let shrinks_rightward =
+            to.origin.x > from.origin.x + 1.0 && to.size.width < from.size.width - 1.0;
+        let same_row = (from.origin.y - to.origin.y).abs() <= 0.5
+            && (from.size.height - to.size.height).abs() <= 0.5;
+        let anchored = [from, to].iter().all(|frame| (frame.max().x - self.x).abs() <= 4.0);
+        let overhang = CGRect::new(to.origin, from.size);
+
+        shrinks_rightward
+            && same_row
+            && anchored
+            && self
+                .other_displays
+                .iter()
+                .all(|other| overhang.intersection(other).area() == 0.0)
+    }
+}
+
+fn mostly_covers(cover: CGRect, frame: CGRect) -> bool {
+    frame.area() > 0.0 && cover.intersection(&frame).area() >= frame.area() * 0.5
+}
+
+/// Whether `cover` hides `back` in both frames, as in a fullscreen or stack
+/// transition. A stack may leave a strip of up to `stack_offset` exposed on one
+/// side; `stacked_is_from` says which of the two frames is the stacked one.
+fn occluded_by_cover(
+    cover: CGRect,
+    back_from: CGRect,
+    back_to: CGRect,
+    stack_offset: f64,
+    stacked_is_from: bool,
+) -> bool {
+    const EPS: f64 = 2.0;
+    type Span = (f64, f64);
+
+    let near = |a: f64, b: f64| (a - b).abs() <= EPS;
+    let hidden = |main: fn(CGRect) -> Span, cross: fn(CGRect) -> Span| {
+        let (cover_cross, from_cross, to_cross) = (cross(cover), cross(back_from), cross(back_to));
+        let spans_cross = [from_cross, to_cross]
+            .iter()
+            .all(|back| cover_cross.0 <= back.0 + EPS && cover_cross.1 >= back.1 - EPS);
+        if !spans_cross || !near(from_cross.0, to_cross.0) || !near(from_cross.1, to_cross.1) {
+            return false;
+        }
+
+        let (cover, from, to) = (main(cover), main(back_from), main(back_to));
+        let before = [cover.0 - from.0, cover.0 - to.0];
+        let after = [from.1 - cover.1, to.1 - cover.1];
+        let strip = match (before.map(|d| d > EPS), after.map(|d| d > EPS)) {
+            ([false, false], [false, false]) => return from.1 > from.0 && to.1 > to.0,
+            ([true, true], [false, false]) => before,
+            ([false, false], [true, true]) => after,
+            _ => return false,
+        };
+        let stacked = if stacked_is_from { from } else { to };
+
+        near(cover.1 - cover.0, stacked.1 - stacked.0)
+            && near(strip[0], strip[1])
+            && strip[0] <= stack_offset + EPS
+            && [from, to].iter().all(|back| back.1 >= cover.0 - EPS && back.0 <= cover.1 + EPS)
+    };
+    let x = |frame: CGRect| (frame.origin.x, frame.max().x);
+    let y = |frame: CGRect| (frame.origin.y, frame.max().y);
+
+    hidden(x, y) || hidden(y, x)
+}
+
 const FALLBACK_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
 fn animation_interval(fps: f64) -> Duration {
@@ -893,13 +1134,19 @@ fn fallback_interval(interval: Duration) -> Duration {
     }
 }
 
+fn follows_native_refresh(interval: Duration, refresh: Option<Duration>) -> bool {
+    // The 0.11% slack pairs 60 with 59.94 Hz and 120 with 119.88 Hz, while a real
+    // cap such as 119 FPS on a 120 Hz panel still applies.
+    refresh.is_some_and(|period| interval.is_zero() || interval <= period + period / 900)
+}
+
 fn sample_delay(
     now: Instant,
     next: Instant,
     interval: Duration,
     refresh: Option<Duration>,
 ) -> Option<Duration> {
-    if interval.is_zero() && refresh.is_some() {
+    if follows_native_refresh(interval, refresh) {
         return None;
     }
     let tolerance = refresh.map_or(Duration::from_micros(1), |period| period / 2);
@@ -907,9 +1154,14 @@ fn sample_delay(
     (wait > tolerance.min(fallback_interval(interval) / 2)).then_some(wait)
 }
 
-fn advance_sample(now: Instant, next: Instant, interval: Duration) -> Instant {
-    if interval.is_zero() {
-        return now + FALLBACK_INTERVAL;
+fn advance_sample(
+    now: Instant,
+    next: Instant,
+    interval: Duration,
+    refresh: Option<Duration>,
+) -> Instant {
+    if interval.is_zero() || follows_native_refresh(interval, refresh) {
+        return now + fallback_interval(interval);
     }
     let missed = now.saturating_duration_since(next).as_nanos() / interval.as_nanos();
     next + interval.mul_f64((missed + 1) as f64)
@@ -917,6 +1169,8 @@ fn advance_sample(now: Instant, next: Instant, interval: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use objc2_core_foundation::{CGPoint, CGSize};
 
     use super::transition::{SpringStep, get_frame};
@@ -2484,6 +2738,44 @@ mod tests {
     }
 
     #[test]
+    fn spring_three_tile_rebalance_keeps_both_dividers_locked_every_sample() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let refresh = Duration::from_secs_f64(1.0 / 120.0);
+        let tiles = |dividers: [f64; 2]| {
+            [
+                rect(0.0, 0.0, dividers[0], 900.0),
+                rect(dividers[0], 0.0, dividers[1] - dividers[0], 900.0),
+                rect(dividers[1], 0.0, 1440.0 - dividers[1], 900.0),
+            ]
+        };
+        let mut frames = tiles([720.0, 1080.0]);
+        let targets = tiles([480.0, 840.0]);
+
+        let mut anim = Animation::new(0.0, 0.21, AnimationEasing::Spring);
+        for (idx, (from, to)) in frames.into_iter().zip(targets).enumerate() {
+            let wid = WindowId::new(1, idx as u32 + 1);
+            anim.add_window(&handle, wid, from, to, TransactionId::default());
+        }
+        let mut manager = AnimationManager::new();
+        manager.refresh = Some(refresh);
+        manager.handle_message(Message::Replace(anim));
+
+        let mut now = transition_state(&manager).unwrap().sampled;
+        while manager.has_work() {
+            now += refresh;
+            manager.tick_near(now, Some(refresh));
+            for observed in collect_requests(&mut rx) {
+                if let Observed::Frame { wid, frame, .. } = observed {
+                    frames[wid.idx.get() as usize - 1] = frame;
+                }
+            }
+            assert_eq!(frames[0].max().x, frames[1].origin.x, "{frames:?}");
+            assert_eq!(frames[1].max().x, frames[2].origin.x, "{frames:?}");
+        }
+        assert_eq!(frames, targets);
+    }
+
+    #[test]
     fn spring_cold_start_phase_locks_to_first_display_tick_without_double_stepping() {
         let (handle, mut rx) = AppThreadHandle::channel();
         let wid = WindowId::new(1, 1);
@@ -2515,7 +2807,7 @@ mod tests {
 
         let mut expected_vel = [0.0; 4];
         let expected_x = SpringStep::new(refresh + Duration::from_millis(1), duration)
-            .advance(from, to, &mut expected_vel, 1.0)
+            .advance(from, to, &mut expected_vel, [0.5, 0.5])
             .origin
             .x;
         assert!(
@@ -2525,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn spring_pure_moves_align_to_retina_pixels_without_resizing() {
+    fn spring_pure_moves_align_to_whole_points_without_resizing() {
         let (handle, mut rx) = AppThreadHandle::channel();
         let wid = WindowId::new(1, 1);
         let from = rect(0.0, 0.0, 500.0, 400.0);
@@ -2533,7 +2825,6 @@ mod tests {
         let refresh = Duration::from_secs_f64(1.0 / 120.0);
 
         let mut anim = Animation::new(0.0, 0.3, AnimationEasing::Spring);
-        anim.scale = 2.0;
         anim.add_window(&handle, wid, from, to, TransactionId::default());
 
         let mut manager = AnimationManager::new();
@@ -2541,15 +2832,18 @@ mod tests {
         manager.handle_message(Message::Replace(anim));
 
         let mut now = transition_state(&manager).unwrap().sampled;
-        let mut saw_half_point = false;
+        let mut frames_seen = 0;
         for _ in 0..60 {
             for observed in collect_requests(&mut rx) {
                 if let Observed::Frame { frame, set_size, .. } = observed {
-                    assert!(!set_size, "Retina pure move must never emit set_size");
+                    assert!(!set_size, "pure move must never emit set_size");
                     assert_eq!(frame.size, from.size);
-                    if (frame.origin.x.fract().abs() - 0.5).abs() < 1e-9 {
-                        saw_half_point = true;
-                    }
+                    assert_eq!(
+                        frame.origin.x.fract(),
+                        0.0,
+                        "pure move origin must round to whole points: {frame:?}"
+                    );
+                    frames_seen += 1;
                 }
             }
             if !manager.has_work() {
@@ -2558,11 +2852,333 @@ mod tests {
             now += refresh;
             manager.tick_near(now, Some(refresh));
         }
-        assert!(
-            saw_half_point,
-            "2x Retina pure moves should glide at 0.5 pt physical-pixel resolution"
-        );
+        assert!(frames_seen > 1, "expected multiple move frames");
         assert!(!manager.has_work());
+    }
+
+    #[test]
+    fn native_rate_animation_fps_follows_display_link_without_phase_drops() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let wid = WindowId::new(1, 1);
+        let refresh = Duration::from_secs_f64(1.0 / 119.88);
+        let mut anim = Animation::new(120.0, 1.0, AnimationEasing::Linear);
+        anim.add_window(
+            &handle,
+            wid,
+            rect(0.0, 0.0, 10.0, 10.0),
+            rect(1000.0, 0.0, 10.0, 10.0),
+            TransactionId::default(),
+        );
+
+        let mut manager = AnimationManager::new();
+        manager.refresh = Some(refresh);
+        manager.handle_message(Message::Replace(anim));
+        collect_requests(&mut rx);
+
+        // Start native ticks unaligned (+2 ms after cold start) at 119.88 Hz.
+        let mut tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(2);
+        let mut emitted = 0;
+        for i in 0..30 {
+            if i > 0 {
+                tick += refresh;
+            }
+            manager.tick_near(tick, Some(refresh));
+            emitted += collect_requests(&mut rx)
+                .iter()
+                .filter(|r| matches!(r, Observed::Frame { .. }))
+                .count();
+        }
+        assert_eq!(
+            emitted, 30,
+            "configured fps matching native refresh must not drop ticks on phase offset or drift"
+        );
+
+        // Switching directly from 119.88 Hz to 144 Hz must not stall on scheduling debt.
+        let faster = Duration::from_secs_f64(1.0 / 144.0);
+        tick += faster;
+        manager.tick_near(tick, Some(faster));
+        let after_switch = collect_requests(&mut rx)
+            .iter()
+            .filter(|r| matches!(r, Observed::Frame { .. }))
+            .count();
+        assert_eq!(
+            after_switch, 1,
+            "refresh switch must not accumulate scheduling debt"
+        );
+
+        // Caps below the refresh rate still apply.
+        let refresh = Some(Duration::from_secs_f64(1.0 / 120.0));
+        assert!(follows_native_refresh(animation_interval(120.0), refresh));
+        assert!(!follows_native_refresh(animation_interval(119.0), refresh));
+    }
+
+    #[test]
+    fn occlusion_accepts_stack_and_fullscreen_pairs_only() {
+        let front = rect(0.0, 0.0, 3337.0, 2000.0);
+        let stacked = rect(103.0, 0.0, 3337.0, 2000.0);
+        let tiled = rect(1720.0, 0.0, 1720.0, 2000.0);
+        assert!(occluded_by_cover(front, stacked, tiled, 103.0, true));
+        assert!(occluded_by_cover(front, tiled, stacked, 103.0, false));
+
+        let full = rect(0.0, 0.0, 1720.0, 1000.0);
+        let half = rect(0.0, 0.0, 860.0, 1000.0);
+        assert!(occluded_by_cover(full, full, half, 0.0, true));
+
+        // Swaps, ratio changes and plain splits leave the back window visible.
+        for (cover, from, to) in [
+            (
+                rect(0.0, 0.0, 1000.0, 1000.0),
+                rect(1000.0, 0.0, 600.0, 1000.0),
+                rect(0.0, 0.0, 700.0, 1000.0),
+            ),
+            (
+                rect(0.0, 0.0, 1200.0, 1000.0),
+                rect(1200.0, 0.0, 400.0, 1000.0),
+                rect(400.0, 0.0, 1200.0, 1000.0),
+            ),
+            (
+                rect(0.0, 0.0, 1720.0, 2000.0),
+                rect(1720.0, 0.0, 1720.0, 2000.0),
+                rect(1146.0, 0.0, 2294.0, 2000.0),
+            ),
+        ] {
+            assert!(!occluded_by_cover(cover, from, to, 40.0, true));
+        }
+    }
+
+    #[test]
+    fn slide_overhang_must_not_reach_a_staggered_display() {
+        let from = rect(103.0, 0.0, 3337.0, 2000.0);
+        let to = rect(1720.0, 0.0, 1720.0, 2000.0);
+        let mut edge = FreeRightEdge {
+            x: 3440.0,
+            other_displays: vec![],
+        };
+        assert!(edge.can_slide(from, to));
+
+        edge.other_displays.push(rect(3440.0, 1500.0, 1920.0, 1080.0));
+        assert!(!edge.can_slide(from, to));
+    }
+
+    const FRONT: WindowId = WindowId { pid: 1, idx: NonZeroU32::MIN };
+
+    /// Animates `FRONT` over a sibling whose write waits for it to settle.
+    fn covered_animation(
+        handle: &AppThreadHandle,
+        store: &WindowTxStore,
+        front: (CGRect, CGRect),
+        back: (CGRect, CGRect),
+    ) -> Animation {
+        let back_server = WindowServerId::new(2);
+        let cover_txid = store.begin(WindowServerId::new(1), Some(front.1));
+        let mut anim = Animation::new(0.0, 0.18, AnimationEasing::Spring);
+        anim.add_window(handle, FRONT, front.0, front.1, cover_txid);
+        anim.deferred_windows.push(DeferredWindow {
+            handle: handle.clone(),
+            wid: WindowId::new(1, 2),
+            wsid: Some(back_server),
+            store: store.clone(),
+            cover: FRONT,
+            cover_txid,
+            stack_offset: 12.0,
+            from: back.0,
+            to: back.1,
+            txid: store.begin(back_server, Some(back.1)),
+            state: DeferredState::Pending,
+        });
+        anim
+    }
+
+    fn run_to_end(
+        manager: &mut AnimationManager,
+        rx: &mut crate::actor::Receiver<Request>,
+    ) -> Vec<Observed> {
+        let refresh = Duration::from_secs_f64(1.0 / 120.0);
+        let mut now = transition_state(manager).unwrap().sampled;
+        let mut observed = collect_requests(rx);
+        while manager.has_work() {
+            now += refresh;
+            manager.tick_near(now, Some(refresh));
+            observed.extend(collect_requests(rx));
+        }
+        observed
+    }
+
+    #[test]
+    fn slide_resizes_once_and_covered_sibling_waits_for_the_whole_app() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let store = WindowTxStore::new();
+        let wide = rect(12.0, 0.0, 1588.0, 1000.0);
+        let trimmed = rect(800.0, 0.0, 800.0, 1000.0);
+        let back = (rect(0.0, 0.0, 800.0, 1000.0), rect(0.0, 0.0, 1588.0, 1000.0));
+        let mut anim = covered_animation(&handle, &store, (wide, trimmed), back);
+        anim.windows[0].slide = Some(wide.size);
+        // Travels farther than the cover, so it settles later.
+        let slow = WindowId::new(1, 3);
+        anim.add_window(
+            &handle,
+            slow,
+            rect(0.0, 0.0, 200.0, 200.0),
+            rect(4000.0, 0.0, 200.0, 200.0),
+            TransactionId::default(),
+        );
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(anim));
+        let observed = run_to_end(&mut manager, &mut rx);
+
+        let front: Vec<_> = observed
+            .iter()
+            .filter_map(|item| match item {
+                Observed::Frame {
+                    wid: FRONT, frame, set_size, ..
+                } => Some((*frame, *set_size)),
+                _ => None,
+            })
+            .collect();
+        let (last, flight) = front.split_last().unwrap();
+        assert_eq!(*last, (trimmed, true));
+        assert!(flight.len() > 5);
+        assert!(flight.iter().all(|(frame, set_size)| !set_size && frame.size == wide.size));
+
+        let position = |matches: fn(&Observed) -> bool| observed.iter().position(matches).unwrap();
+        let front_settled =
+            position(|item| matches!(item, Observed::Frame { wid: FRONT, set_size: true, .. }));
+        let slow_settled = observed
+            .iter()
+            .rposition(|item| matches!(item, Observed::Frame { wid, .. } if *wid == slow))
+            .unwrap();
+        let first_end =
+            position(|item| matches!(item, Observed::Request(Request::EndWindowAnimation(..))));
+        let covered = position(|item| {
+            matches!(item, Observed::Request(Request::SetCoveredWindowFrame { .. }))
+        });
+        assert!(front_settled < slow_settled && slow_settled < first_end);
+        assert_eq!(covered, observed.len() - 1, "{observed:?}");
+        assert!(matches!(
+            &observed[covered],
+            Observed::Request(Request::SetCoveredWindowFrame { frame, expected_cover, .. })
+                if *frame == back.1 && *expected_cover == trimmed
+        ));
+    }
+
+    #[test]
+    fn cancelling_a_cover_fails_its_deferred_sibling() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let store = WindowTxStore::new();
+        let left = rect(0.0, 0.0, 800.0, 1000.0);
+        let right = rect(800.0, 0.0, 800.0, 1000.0);
+        let front_stacked = rect(0.0, 0.0, 1588.0, 1000.0);
+        let back_stacked = rect(12.0, 0.0, 1588.0, 1000.0);
+        let anim = covered_animation(&handle, &store, (left, front_stacked), (right, back_stacked));
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(anim));
+        manager.stop_windows(&[FRONT]);
+        manager.retire();
+
+        assert!(!collect_requests(&mut rx).iter().any(|item| matches!(
+            item,
+            Observed::Request(Request::SetWindowFrames(..) | Request::SetCoveredWindowFrame { .. })
+        )));
+        assert!(store.get(&WindowServerId::new(2)).unwrap().needs_full_retry());
+    }
+
+    #[test]
+    fn retargeted_cover_keeps_its_deferred_sibling_only_while_hiding_it() {
+        let left = rect(0.0, 0.0, 800.0, 1000.0);
+        let right = rect(800.0, 0.0, 800.0, 1000.0);
+        let front_stacked = rect(0.0, 0.0, 1588.0, 1000.0);
+        let back_stacked = rect(12.0, 0.0, 1588.0, 1000.0);
+        let full = rect(0.0, 0.0, 1600.0, 1000.0);
+
+        for (target, still_hidden) in [(full, true), (left, false)] {
+            let (handle, mut rx) = AppThreadHandle::channel();
+            let store = WindowTxStore::new();
+            let anim =
+                covered_animation(&handle, &store, (left, front_stacked), (right, back_stacked));
+            let mut manager = AnimationManager::new();
+            manager.handle_message(Message::Replace(anim));
+
+            // The sibling's own target is unchanged, so the new layout omits it.
+            let txid = store.begin(WindowServerId::new(1), Some(target));
+            let mut retarget = Animation::new(0.0, 0.18, AnimationEasing::Spring);
+            retarget.add_window(&handle, FRONT, front_stacked, target, txid);
+            manager.handle_message(Message::Replace(retarget));
+
+            let observed = run_to_end(&mut manager, &mut rx);
+            let covered = observed.iter().find_map(|item| match item {
+                Observed::Request(Request::SetCoveredWindowFrame {
+                    frame,
+                    cover_txid,
+                    expected_cover,
+                    ..
+                }) => Some((*frame, *cover_txid, *expected_cover)),
+                _ => None,
+            });
+            let animated = observed.iter().rev().find_map(|item| match item {
+                Observed::Frame { wid, frame, .. } if *wid != FRONT => Some(*frame),
+                _ => None,
+            });
+            assert_eq!(covered, still_hidden.then_some((back_stacked, txid, target)));
+            assert_eq!(animated, (!still_hidden).then_some(back_stacked));
+        }
+    }
+
+    #[test]
+    fn reversing_a_grow_does_not_jump_to_the_slide_size() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let small = rect(868.0, 42.0, 852.0, 1067.0);
+        let large = rect(20.0, 42.0, 1700.0, 1067.0);
+        let refresh = Duration::from_secs_f64(1.0 / 120.0);
+        let mut grow = Animation::new(0.0, 0.21, AnimationEasing::Spring);
+        grow.add_window(&handle, FRONT, small, large, TransactionId::default());
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(grow));
+        let now = transition_state(&manager).unwrap().sampled + refresh * 4;
+        manager.tick_near(now, Some(refresh));
+        collect_requests(&mut rx);
+
+        let mut reverse = Animation::new(0.0, 0.21, AnimationEasing::Spring);
+        reverse.add_window(&handle, FRONT, large, small, TransactionId::default());
+        reverse.windows[0].slide = Some(large.size);
+        manager.handle_message(Message::Replace(reverse));
+        manager.tick_near(now + refresh, Some(refresh));
+
+        let requests = collect_requests(&mut rx);
+        let width = requests
+            .iter()
+            .find_map(|item| match item {
+                Observed::Frame { frame, .. } => Some(frame.size.width),
+                _ => None,
+            })
+            .unwrap();
+        assert!(width < 1600.0, "jumped to {width}");
+    }
+
+    #[test]
+    fn isolated_resize_settles_before_an_equal_move() {
+        let ticks = |from: CGRect, to: CGRect| {
+            let (handle, mut rx) = AppThreadHandle::channel();
+            let mut anim = Animation::new(0.0, 0.21, AnimationEasing::Spring);
+            anim.add_window(&handle, FRONT, from, to, TransactionId::default());
+            let mut manager = AnimationManager::new();
+            manager.handle_message(Message::Replace(anim));
+
+            let refresh = Duration::from_secs_f64(1.0 / 120.0);
+            let started = transition_state(&manager).unwrap().sampled;
+            let mut ticks = 0;
+            while manager.has_work() {
+                ticks += 1;
+                manager.tick_near(started + refresh * ticks, Some(refresh));
+                collect_requests(&mut rx);
+            }
+            ticks
+        };
+        let wide = rect(0.0, 0.0, 3440.0, 2000.0);
+        let left = rect(0.0, 0.0, 1720.0, 2000.0);
+        let right = rect(1720.0, 0.0, 1720.0, 2000.0);
+
+        let (resize, travel) = (ticks(wide, left), ticks(left, right));
+        assert!(resize + 3 <= travel, "resize={resize}, move={travel}");
     }
 
     #[test]

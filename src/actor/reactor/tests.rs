@@ -5049,6 +5049,156 @@ fn stacking_dispatches_before_final_focus() {
     );
     reactor.handle_event(Event::StackFinished(blocked.generation));
     assert!(apps.requests().is_empty());
+
+    // The focused window is raised last within its own batch.
+    reactor.commit_test(|reactor, changes| {
+        reactor.stage_raise(changes, vec![front, back], Some((front, None)), Quiet::No);
+    });
+    let requests = apps.requests();
+    let [Request::Stack(windows, same_pid)] = requests.as_slice() else {
+        panic!("expected same-PID stacking batch: {requests:?}");
+    };
+    assert_eq!(windows, &[back, front]);
+    reactor.handle_event(Event::StackFinished(same_pid.generation));
+    assert!(
+        matches!(apps.requests().as_slice(), [Request::Focus(window, _, _)] if *window == front)
+    );
+}
+
+#[test]
+fn rapid_stack_bsp_round_trip_never_raises_the_hidden_sibling() {
+    let (mut apps, mut reactor) = test_context();
+    let (tx, _rx) = animation::AnimationSender::channel();
+    reactor.animation_tx = Some(tx);
+    reactor.config.settings.animate = true;
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1600., 1000.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    set_layout_mode(&mut reactor, LayoutMode::Bsp);
+    apps.simulate_until_quiet(&mut reactor);
+
+    let focused = reactor.layout_manager.layout_engine.selected_window(space).unwrap();
+    reactor.handle_event(Event::ApplicationGloballyActivated(focused.pid));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(
+        focused.pid,
+        Some(focused),
+        Quiet::No,
+    ));
+    apps.requests();
+
+    // The second command arrives before the first transition settles.
+    for mode in [LayoutMode::Stack, LayoutMode::Bsp] {
+        set_layout_mode(&mut reactor, mode);
+        let requests = apps.requests();
+        assert!(
+            !requests.iter().any(|request| {
+                matches!(request, Request::Stack(windows, _) if windows.iter().any(|w| *w != focused))
+            }),
+            "{mode:?} raised the hidden sibling: {requests:?}"
+        );
+    }
+}
+
+fn set_layout_mode(reactor: &mut Reactor, mode: LayoutMode) {
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout { workspace: None, mode });
+}
+
+#[test]
+fn singleton_raise_is_skipped_only_when_nothing_can_be_above_the_window() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
+    let window = WindowId::new(1, 1);
+    let sibling = WindowId::new(1, 2);
+    let focus = |reactor: &mut Reactor, window: WindowId| {
+        reactor.handle_event(Event::ApplicationGloballyActivated(window.pid));
+        reactor.handle_event(Event::WindowServerFocusChanged(window, space, None));
+    };
+    let raises = |apps: &mut Apps, reactor: &mut Reactor| {
+        apps.requests();
+        reactor.commit_test(|reactor, changes| {
+            reactor.stage_raise(changes, vec![window], None, Quiet::No);
+        });
+        apps.requests()
+            .iter()
+            .any(|request| matches!(request, Request::Stack(windows, _) if windows == &[window]))
+    };
+
+    focus(&mut reactor, window);
+    assert!(!raises(&mut apps, &mut reactor));
+
+    // Another app is frontmost.
+    reactor.handle_event(Event::ApplicationGloballyActivated(2));
+    assert!(raises(&mut apps, &mut reactor));
+
+    // A floating window may sit above it.
+    focus(&mut reactor, sibling);
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    focus(&mut reactor, window);
+    reactor.focus_input();
+    assert!(raises(&mut apps, &mut reactor));
+}
+
+#[test]
+fn bsp_to_stack_then_fullscreen_before_settle_completes_deferred_sibling() {
+    let (mut apps, mut reactor) = test_context();
+    let (sender, receiver) = animation::AnimationSender::channel();
+    reactor.animation_tx = Some(sender);
+    reactor.config.settings.animate = true;
+    reactor.config.settings.animation_easing = crate::common::config::AnimationEasing::Spring;
+    reactor.config.settings.layout.stack.stack_offset = 12.0;
+    reactor.config.settings.layout.stack.default_orientation =
+        crate::common::config::StackDefaultOrientation::Horizontal;
+    reactor.config.settings.ui.stack_line.enabled = false;
+    reactor
+        .layout_manager
+        .layout_engine
+        .set_layout_settings(&reactor.config.settings.layout);
+
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1600., 1000.));
+    let space = SpaceId::new(1);
+    let mut presenter = animation::AnimationManager::new();
+    let mut now = Instant::now();
+    let mut run = |apps: &mut Apps, reactor: &mut Reactor, ticks: u32| {
+        for _ in 0..ticks {
+            for message in receiver.commands.try_iter() {
+                presenter.handle_message(message);
+            }
+            now += Duration::from_millis(16);
+            presenter.tick_at(now);
+            apps.simulate_until_quiet(reactor);
+        }
+    };
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    set_layout_mode(&mut reactor, LayoutMode::Bsp);
+    run(&mut apps, &mut reactor, 40);
+
+    let mut windows = [WindowId::new(1, 1), WindowId::new(1, 2)];
+    windows
+        .sort_by(|a, b| apps.windows[a].frame.origin.x.total_cmp(&apps.windows[b].frame.origin.x));
+    let [front, back] = windows;
+    reactor.handle_event(Event::ApplicationGloballyActivated(front.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(front, space, None));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(
+        front.pid,
+        Some(front),
+        Quiet::No,
+    ));
+    apps.requests();
+
+    set_layout_mode(&mut reactor, LayoutMode::Stack);
+    run(&mut apps, &mut reactor, 2);
+    assert_eq!(apps.windows[&back].frame.origin.x, 800.0, "sibling should wait");
+    reactor.handle_test_layout_command(LayoutCommand::ToggleFullscreen);
+    run(&mut apps, &mut reactor, 80);
+
+    let stacked = CGRect::new(CGPoint::new(12.0, 0.0), CGSize::new(1588.0, 1000.0));
+    for (window, frame) in [(front, screen), (back, stacked)] {
+        assert_eq!(apps.windows[&window].frame, frame);
+        assert_eq!(reactor.windows.window(window).unwrap().frame_monotonic, frame);
+    }
 }
 
 #[test]

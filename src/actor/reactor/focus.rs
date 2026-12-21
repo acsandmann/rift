@@ -207,17 +207,15 @@ impl Reactor {
                 .iter()
                 .any(|batch| batch.contains(&window) && batch.len() > 1);
             for batch in &mut plan.raise_windows {
+                let contained = batch.contains(&window);
                 batch.retain(|wid| *wid != window);
+                // Raise the focused window last in its own batch, so no sibling is
+                // left on top until the focus request runs.
+                if contained && !batch.is_empty() {
+                    batch.push(window);
+                }
             }
-            let space = overview
-                .map(|(space, _)| space)
-                .or_else(|| self.assigned_space_for_window_id(window))
-                .or_else(|| self.windows.native_space(window))
-                .or_else(|| {
-                    self.windows
-                        .window(window)
-                        .and_then(|state| self.best_space_for_frame(&state.frame_monotonic))
-                });
+            let space = overview.map(|(space, _)| space).or_else(|| self.focus_space(window));
             self.focus.latest = Some(FocusIntent {
                 window,
                 pointer: plan.pointer,
@@ -238,6 +236,12 @@ impl Reactor {
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
+        } else if let [batch] = plan.raise_windows.as_slice()
+            && let &[window] = batch.as_slice()
+            && self.is_already_on_top(window, now)
+        {
+            // Raising it again can block a Chromium AX thread for over 100 ms.
+            plan.raise_windows.clear();
         }
 
         if plan.raise_windows.iter().any(|batch| !batch.is_empty()) {
@@ -250,6 +254,31 @@ impl Reactor {
         } else {
             self.dispatch_focus();
         }
+    }
+
+    fn focus_space(&self, window: WindowId) -> Option<SpaceId> {
+        self.assigned_space_for_window_id(window)
+            .or_else(|| self.windows.native_space(window))
+            .or_else(|| {
+                self.windows
+                    .window(window)
+                    .and_then(|state| self.best_space_for_frame(&state.frame_monotonic))
+            })
+    }
+
+    /// Whether `window` has native focus and nothing else could be above it: no
+    /// floating window on its space and no earlier focus effect still landing.
+    fn is_already_on_top(&self, window: WindowId, now: Instant) -> bool {
+        self.focus_space(window).is_some_and(|space| {
+            self.main_window_tracker.is_globally_frontmost(window.pid)
+                && self.main_window_tracker.native_focus_at(window, Some(space))
+                && self.focus.superseded.iter().all(|(_, until)| *until <= now)
+                && !self.layout_manager.layout_engine.has_other_active_floating_window(
+                    &self.windows,
+                    space,
+                    window,
+                )
+        })
     }
 
     pub(super) fn advance_stacking(&mut self, generation: u64, expired: bool) {

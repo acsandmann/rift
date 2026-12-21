@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use objc2_app_kit::NSWorkspace;
 use objc2_application_services::AXError;
 use tracing::debug;
 
@@ -7,14 +8,14 @@ use crate::sys::axuielement::{AXUIElement, Error as AxError};
 
 const ATTRIBUTE: &str = "AXEnhancedUserInterface";
 /// Short TTL for an observed `false` value: skips redundant synchronous AX
-/// probes across animation frames and rapid consecutive bursts while still
-/// noticing if assistive tech turns Enhanced UI on shortly afterward.
+/// probes across animation frames and rapid consecutive bursts. Cache hits do
+/// not extend it.
 const CONFIRMED_OFF_TTL: Duration = Duration::from_millis(500);
-/// Cooldown before restoring `AXEnhancedUserInterface = true` after the last
+/// Idle time before restoring `AXEnhancedUserInterface = true` after the last
 /// active write/animation lease ends. Prevents Chromium/Gecko/Electron from
-/// tearing down and rebuilding their accessibility trees between rapid
-/// consecutive layout commands.
-const DEFERRED_RESTORE_DELAY: Duration = Duration::from_millis(250);
+/// tearing down and rebuilding their accessibility trees between window
+/// commands a second or two apart.
+const DEFERRED_RESTORE_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default)]
 pub struct EnhancedUi {
@@ -22,6 +23,9 @@ pub struct EnhancedUi {
     suppression: Suppression,
     confirmed_off_until: Option<Instant>,
     restore_at: Option<Instant>,
+    restore_retried: bool,
+    // Survives lease bursts so a pending restore is never forgotten.
+    disabled_by_us: bool,
     unsupported: bool,
 }
 
@@ -29,10 +33,8 @@ pub struct EnhancedUi {
 enum Suppression {
     #[default]
     Inactive,
-    /// Confirmed disabled by the app for the active lease burst; no restore needed.
-    ConfirmedOff,
-    Disabled,
-    RestorePending,
+    Active,
+    Uncertain,
 }
 
 trait EnhancedUiTarget {
@@ -50,6 +52,11 @@ impl EnhancedUiTarget for AXUIElement {
     }
 }
 
+fn assistive_technology_active() -> bool {
+    let workspace = NSWorkspace::sharedWorkspace();
+    workspace.isVoiceOverEnabled() || workspace.isSwitchControlEnabled()
+}
+
 impl EnhancedUi {
     /// Apps can publish EUI when they open a window. Recheck support on the
     /// next write without disturbing any active suppression.
@@ -59,23 +66,36 @@ impl EnhancedUi {
     }
 
     /// Check once per write burst while support or suppression is uncertain.
-    pub fn acquire(&mut self, app: &AXUIElement) { self.acquire_target(app, Instant::now()); }
+    pub fn acquire(&mut self, app: &AXUIElement) {
+        self.acquire_target(app, Instant::now(), assistive_technology_active);
+    }
 
-    fn acquire_target(&mut self, app: &impl EnhancedUiTarget, now: Instant) {
+    fn acquire_target(
+        &mut self,
+        app: &impl EnhancedUiTarget,
+        now: Instant,
+        assistive_technology_active: impl FnOnce() -> bool,
+    ) {
         self.depth += 1;
         self.restore_at = None;
-        if self.unsupported
-            || matches!(
-                self.suppression,
-                Suppression::Disabled | Suppression::ConfirmedOff
-            )
-        {
+        self.restore_retried = false;
+        if self.depth > 1 && self.suppression == Suppression::Active {
             return;
         }
+
+        if assistive_technology_active() {
+            self.try_restore(app);
+            return;
+        }
+
+        if self.unsupported {
+            return;
+        }
+
         if self.suppression == Suppression::Inactive
             && self.confirmed_off_until.is_some_and(|until| now < until)
         {
-            self.suppression = Suppression::ConfirmedOff;
+            self.suppression = Suppression::Active;
             return;
         }
 
@@ -83,22 +103,22 @@ impl EnhancedUi {
             Ok(true) => {
                 self.confirmed_off_until = None;
                 match set_enabled(app, false) {
-                    Ok(()) => self.suppression = Suppression::Disabled,
+                    Ok(()) => {
+                        self.suppression = Suppression::Active;
+                        self.disabled_by_us = true;
+                        self.confirmed_off_until = Some(now + CONFIRMED_OFF_TTL);
+                    }
                     Err(AxError::Ax(AXError::AttributeUnsupported)) => self.unsupported = true,
                     Err(AxError::NotFound) => {}
                     Err(err) => {
-                        // An AX setter can apply its change despite an error.
-                        self.suppression = Suppression::RestorePending;
+                        self.suppression = Suppression::Uncertain;
+                        self.disabled_by_us = true;
                         debug!(?err, "Could not confirm Enhanced UI was disabled");
                     }
                 }
             }
-            Ok(false) if self.suppression == Suppression::RestorePending => {
-                self.confirmed_off_until = None;
-                self.suppression = Suppression::Disabled;
-            }
             Ok(false) => {
-                self.suppression = Suppression::ConfirmedOff;
+                self.suppression = Suppression::Active;
                 self.confirmed_off_until = Some(now + CONFIRMED_OFF_TTL);
             }
             Err(AxError::Ax(AXError::AttributeUnsupported)) => {
@@ -128,17 +148,12 @@ impl EnhancedUi {
         if self.depth == 0 {
             return;
         }
+
         self.depth -= 1;
         if self.depth == 0 {
-            match self.suppression {
-                Suppression::Inactive => self.restore_at = None,
-                Suppression::ConfirmedOff => {
-                    self.suppression = Suppression::Inactive;
-                    self.restore_at = None;
-                }
-                Suppression::Disabled | Suppression::RestorePending => {
-                    self.restore_at = Some(now + DEFERRED_RESTORE_DELAY);
-                }
+            self.suppression = Suppression::Inactive;
+            if self.disabled_by_us {
+                self.restore_at = Some(now + DEFERRED_RESTORE_DELAY);
             }
         }
     }
@@ -155,6 +170,12 @@ impl EnhancedUi {
         if self.depth == 0 && self.restore_at.is_some_and(|at| now >= at) {
             self.restore_at = None;
             self.try_restore(app);
+            // A transient AX error left EUI off. Retry once; an unresponsive app must
+            // not keep the timer running.
+            if self.disabled_by_us && !self.restore_retried {
+                self.restore_retried = true;
+                self.restore_at = Some(now + DEFERRED_RESTORE_DELAY);
+            }
         }
     }
 
@@ -177,27 +198,29 @@ impl EnhancedUi {
     }
 
     fn try_restore(&mut self, app: &impl EnhancedUiTarget) {
-        match self.suppression {
-            Suppression::Inactive => return,
-            Suppression::ConfirmedOff => {
-                self.suppression = Suppression::Inactive;
-                return;
-            }
-            Suppression::Disabled | Suppression::RestorePending => {}
+        if !self.disabled_by_us {
+            self.suppression = Suppression::Inactive;
+            return;
         }
 
+        self.confirmed_off_until = None;
         match set_enabled(app, true) {
             Ok(()) => {
                 self.suppression = Suppression::Inactive;
+                self.disabled_by_us = false;
                 self.unsupported = false;
             }
             Err(AxError::Ax(AXError::AttributeUnsupported)) => {
                 self.suppression = Suppression::Inactive;
+                self.disabled_by_us = false;
                 self.unsupported = true;
             }
-            Err(AxError::NotFound) => self.suppression = Suppression::Inactive,
+            Err(AxError::NotFound) => {
+                self.suppression = Suppression::Inactive;
+                self.disabled_by_us = false;
+            }
             Err(err) => {
-                self.suppression = Suppression::RestorePending;
+                self.suppression = Suppression::Uncertain;
                 debug!(?err, "Could not confirm Enhanced UI was restored");
             }
         }
@@ -224,6 +247,7 @@ mod tests {
 
     struct FakeApp {
         enabled: RefCell<Result<bool, AxError>>,
+        write_error: RefCell<Option<AxError>>,
         reads: Cell<usize>,
         writes: RefCell<Vec<bool>>,
     }
@@ -232,6 +256,7 @@ mod tests {
         fn new(enabled: Result<bool, AxError>) -> Self {
             Self {
                 enabled: RefCell::new(enabled),
+                write_error: RefCell::new(None),
                 reads: Cell::new(0),
                 writes: RefCell::new(Vec::new()),
             }
@@ -246,6 +271,9 @@ mod tests {
 
         fn set_bool_attribute(&self, _name: &'static str, value: bool) -> Result<(), AxError> {
             self.writes.borrow_mut().push(value);
+            if let Some(err) = self.write_error.borrow().clone() {
+                return Err(err);
+            }
             *self.enabled.borrow_mut() = Ok(value);
             Ok(())
         }
@@ -257,14 +285,16 @@ mod tests {
         let mut eui = EnhancedUi::default();
         let t0 = Instant::now();
 
-        eui.acquire_target(&app, t0);
+        eui.acquire_target(&app, t0, || false);
         eui.retain();
         eui.release_target(&app);
         assert_eq!(app.reads.get(), 1);
         assert!(app.writes.borrow().is_empty());
 
         for _ in 0..10 {
-            eui.acquire_target(&app, t0 + Duration::from_millis(8));
+            eui.acquire_target(&app, t0 + Duration::from_millis(8), || {
+                unreachable!("nested leases must not recheck assistive technology")
+            });
             eui.release_target(&app);
         }
         assert_eq!(app.reads.get(), 1);
@@ -273,14 +303,16 @@ mod tests {
         eui.release_target(&app);
         assert!(app.writes.borrow().is_empty());
 
-        // A rapid consecutive burst within the short TTL reuses ConfirmedOff without reading.
-        eui.acquire_target(&app, t0 + Duration::from_millis(200));
-        eui.release_target(&app);
+        // Rapid bursts within the TTL reuse the confirmed value without extending it.
+        for ms in [200, 400] {
+            eui.acquire_target(&app, t0 + Duration::from_millis(ms), || false);
+            eui.release_target(&app);
+        }
         assert_eq!(app.reads.get(), 1);
 
         // Once the TTL expires, a later burst re-checks once in case the app enabled EUI.
         *app.enabled.borrow_mut() = Ok(true);
-        eui.acquire_target(&app, t0 + CONFIRMED_OFF_TTL + Duration::from_millis(1));
+        eui.acquire_target(&app, t0 + CONFIRMED_OFF_TTL + Duration::from_millis(1), || false);
         assert_eq!(app.reads.get(), 2);
         assert_eq!(*app.writes.borrow(), vec![false]);
         eui.release_target(&app);
@@ -294,7 +326,7 @@ mod tests {
         let t0 = Instant::now();
 
         // First burst disables EUI and schedules a deferred restore.
-        eui.acquire_target(&app, t0);
+        eui.acquire_target(&app, t0, || false);
         eui.release_deferred_at(t0);
         assert_eq!(app.reads.get(), 1);
         assert_eq!(*app.writes.borrow(), vec![false]);
@@ -302,7 +334,7 @@ mod tests {
 
         // Second burst arriving 100 ms later cancels the restore and avoids toggling EUI.
         let t1 = t0 + Duration::from_millis(100);
-        eui.acquire_target(&app, t1);
+        eui.acquire_target(&app, t1, || false);
         assert_eq!(eui.restore_deadline(), None);
         assert_eq!(app.reads.get(), 1);
         assert_eq!(*app.writes.borrow(), vec![false]);
@@ -318,22 +350,68 @@ mod tests {
     }
 
     #[test]
+    fn assistive_technology_restores_eui_despite_a_cached_off_value() {
+        let app = FakeApp::new(Ok(true));
+        let mut eui = EnhancedUi::default();
+        let t0 = Instant::now();
+
+        eui.acquire_target(&app, t0, || false);
+        eui.release_deferred_at(t0);
+        assert_eq!(*app.writes.borrow(), vec![false]);
+
+        let t1 = t0 + Duration::from_millis(20);
+        eui.acquire_target(&app, t1, || true);
+        eui.release_deferred_at(t1);
+        assert_eq!(*app.writes.borrow(), vec![false, true]);
+        assert_eq!(eui.restore_deadline(), None);
+
+        // The earlier confirmation is stale once EUI is back on.
+        eui.acquire_target(&app, t1 + Duration::from_millis(10), || false);
+        assert_eq!(*app.writes.borrow(), vec![false, true, false]);
+    }
+
+    #[test]
     fn transient_read_errors_retry_on_subsequent_frames() {
         let app = FakeApp::new(Err(AxError::Ax(AXError::CannotComplete)));
         let mut eui = EnhancedUi::default();
         let t0 = Instant::now();
 
-        eui.acquire_target(&app, t0);
+        eui.acquire_target(&app, t0, || false);
         eui.retain();
         eui.release_target(&app);
         assert_eq!(app.reads.get(), 1);
 
         *app.enabled.borrow_mut() = Ok(true);
-        eui.acquire_target(&app, t0 + Duration::from_millis(8));
+        eui.acquire_target(&app, t0 + Duration::from_millis(8), || false);
         assert_eq!(app.reads.get(), 2);
         assert_eq!(*app.writes.borrow(), vec![false]);
         eui.release_target(&app);
         eui.release_target(&app);
         assert_eq!(*app.writes.borrow(), vec![false, true]);
+    }
+
+    #[test]
+    fn failed_deferred_restore_retries_once_until_the_next_burst() {
+        let app = FakeApp::new(Ok(true));
+        let mut eui = EnhancedUi::default();
+        let t0 = Instant::now();
+
+        eui.acquire_target(&app, t0, || false);
+        eui.release_deferred_at(t0);
+
+        *app.write_error.borrow_mut() = Some(AxError::Ax(AXError::CannotComplete));
+        let retry = t0 + DEFERRED_RESTORE_DELAY * 2;
+        eui.flush_deferred_restore_target(&app, t0 + DEFERRED_RESTORE_DELAY);
+        assert_eq!(eui.restore_deadline(), Some(retry));
+        eui.flush_deferred_restore_target(&app, retry);
+        assert_eq!(eui.restore_deadline(), None);
+
+        // The next burst still remembers that Rift turned EUI off.
+        *app.write_error.borrow_mut() = None;
+        eui.acquire_target(&app, retry, || false);
+        eui.release_deferred_at(retry);
+        eui.flush_deferred_restore_target(&app, retry + DEFERRED_RESTORE_DELAY);
+        assert_eq!(*app.writes.borrow(), vec![false, true, true, true]);
+        assert_eq!(eui.restore_deadline(), None);
     }
 }
