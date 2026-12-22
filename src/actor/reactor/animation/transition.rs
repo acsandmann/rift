@@ -6,14 +6,12 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use super::{
-    Frame, FrameBatch, PresenterControl, animation_interval, fallback_interval, occluded_by_cover,
+    Frame, FrameBatch, PresenterControl, animation_interval, fallback_interval,
     stage_transition_windows,
 };
 use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
 use crate::actor::reactor::TransactionId;
 use crate::common::config::AnimationEasing;
-use crate::model::tx_store::WindowTxStore;
-use crate::sys::window_server::WindowServerId;
 
 /// At nine time constants a cold spring has covered 99.88% of the distance.
 /// A 215 ms settle time corresponds to a 150 ms response (2π / ω).
@@ -139,52 +137,7 @@ pub struct Animation {
     pub(super) duration: Duration,
     pub(super) display: u32,
     pub(super) windows: Vec<TransitionWindow>,
-    pub(super) deferred_windows: Vec<DeferredWindow>,
     pub(super) handled_windows: Vec<WindowId>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DeferredState {
-    Pending,
-    Flushed,
-    Abandoned,
-}
-
-/// A window hidden behind `cover` that moves once, after the cover settles.
-#[derive(Debug)]
-pub(super) struct DeferredWindow {
-    pub(super) handle: AppThreadHandle,
-    pub(super) wid: WindowId,
-    pub(super) wsid: Option<WindowServerId>,
-    pub(super) store: WindowTxStore,
-    pub(super) cover: WindowId,
-    pub(super) cover_txid: TransactionId,
-    pub(super) stack_offset: f64,
-    pub(super) from: CGRect,
-    pub(super) to: CGRect,
-    pub(super) txid: TransactionId,
-    pub(super) state: DeferredState,
-}
-
-impl DeferredWindow {
-    pub(super) fn is_pending(&self) -> bool { self.state == DeferredState::Pending }
-
-    fn still_pending_in_store(&self) -> bool {
-        self.wsid.is_none_or(|wsid| {
-            self.store
-                .get(&wsid)
-                .is_some_and(|rec| rec.txid == self.txid && rec.target().is_some())
-        })
-    }
-
-    pub(super) fn abandon(&mut self) {
-        if self.is_pending() {
-            self.state = DeferredState::Abandoned;
-            if let Some(wsid) = self.wsid {
-                self.store.fail(wsid, self.txid);
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -203,6 +156,8 @@ pub(super) struct TransitionWindow {
     pub(super) txid: TransactionId,
     // Size held while only the position animates; `to.size` is applied on settle.
     pub(super) slide: Option<CGSize>,
+    // Hidden behind a same-app cover; written once after the app's animated tiles settle.
+    pub(super) deferred: bool,
     pub(super) leased: bool,
     pub(super) announced: bool,
 }
@@ -224,7 +179,7 @@ pub(super) enum TransitionSample {
 
 impl TransitionWindow {
     fn begin(&mut self) {
-        if !std::mem::replace(&mut self.leased, true) {
+        if !self.deferred && !std::mem::replace(&mut self.leased, true) {
             let _ = self.handle.send(Request::BeginWindowAnimation(
                 self.wid,
                 FrameSource::Ordinary,
@@ -240,12 +195,13 @@ impl TransitionWindow {
     }
 
     pub(super) fn cancel(&mut self) {
-        self.leased = false;
-        self.handle.cancel_window_animation(self.wid);
+        if std::mem::replace(&mut self.leased, false) {
+            self.handle.cancel_window_animation(self.wid);
+        }
     }
 
     fn settled(&self) -> bool {
-        self.announced && self.from == self.to && self.velocity == [0.0; 4]
+        !self.deferred && self.announced && self.from == self.to && self.velocity == [0.0; 4]
     }
 
     pub(super) fn sample(
@@ -253,7 +209,7 @@ impl TransitionWindow {
         sample: TransitionSample,
         allow_early_resize_settle: bool,
     ) -> Option<Frame> {
-        if self.settled() {
+        if self.deferred || self.settled() {
             return None;
         }
 
@@ -348,78 +304,51 @@ impl ActiveAnimation {
         let springs = self.animation.easing == AnimationEasing::Spring
             && next.easing == AnimationEasing::Spring;
         for mut old in self.animation.windows {
-            if !old.leased {
+            if !old.leased && !old.deferred {
                 continue;
             }
             if let Some(window) = next.windows.iter_mut().find(|w| w.wid == old.wid) {
-                window.leased = true;
-                window.frame = old.frame;
-                let unchanged = same_profile && window.to == old.to;
-                // A slide survives only while its target and free edge are unchanged.
-                window.slide = window.slide.and(old.slide).filter(|_| unchanged);
-                if old.slide.is_some() && window.slide.is_none() {
-                    // The app still shows the held size, not the sampled one.
-                    window.from = old.frame;
-                    if unchanged || springs {
-                        let [vx, vy, ..] = old.velocity;
-                        window.velocity = [vx, vy, 0.0, 0.0];
-                    }
-                } else if unchanged || springs {
+                if old.deferred {
                     window.from = old.from;
-                    window.velocity = old.velocity;
-                } else {
+                    window.frame = old.from;
+                    window.slide = None;
+                } else if window.deferred {
+                    old.cancel();
                     window.from = old.frame;
+                    window.frame = old.frame;
+                } else {
+                    window.leased = true;
+                    window.frame = old.frame;
+                    let unchanged = same_profile && window.to == old.to;
+                    // A slide survives only while its target and free edge are unchanged.
+                    window.slide = window.slide.and(old.slide).filter(|_| unchanged);
+                    if old.slide.is_some() && window.slide.is_none() {
+                        // The app still shows the held size, not the sampled one.
+                        window.from = old.frame;
+                        if unchanged || springs {
+                            let [vx, vy, ..] = old.velocity;
+                            window.velocity = [vx, vy, 0.0, 0.0];
+                        }
+                    } else if unchanged || springs {
+                        window.from = old.from;
+                        window.velocity = old.velocity;
+                    } else {
+                        window.from = old.frame;
+                    }
+                    if unchanged {
+                        window.age = old.age;
+                        window.announced = old.announced && old.txid == window.txid;
+                    }
                 }
-                if unchanged {
-                    window.age = old.age;
-                    window.announced = old.announced && old.txid == window.txid;
-                }
-            } else if let Some(deferred) =
-                next.deferred_windows.iter_mut().find(|d| d.wid == old.wid)
-            {
-                old.cancel();
-                deferred.from = old.frame;
             } else if next.handled_windows.contains(&old.wid) {
                 old.cancel();
             } else {
-                if !same_profile {
+                if !old.deferred && !same_profile {
                     old.from = old.frame;
                     old.velocity = [0.0; 4];
                     old.age = Duration::ZERO;
                 }
                 next.windows.push(old);
-            }
-        }
-        for mut old in self.animation.deferred_windows {
-            if !old.is_pending() {
-                continue;
-            }
-            if let Some(window) = next.windows.iter_mut().find(|w| w.wid == old.wid) {
-                window.from = old.from;
-                window.frame = old.from;
-                window.slide = None;
-                continue;
-            }
-            if let Some(deferred) = next.deferred_windows.iter_mut().find(|d| d.wid == old.wid) {
-                deferred.from = old.from;
-                continue;
-            }
-            if next.handled_windows.contains(&old.wid) {
-                continue;
-            }
-
-            let cover = next.windows.iter().find(|w| w.wid == old.cover);
-            if cover.is_some_and(|w| w.txid == old.cover_txid) {
-                next.deferred_windows.push(old);
-            } else if !old.still_pending_in_store() {
-                old.abandon();
-            } else if let Some(cover) = cover
-                && occluded_by_cover(cover.to, old.from, old.to, old.stack_offset, false)
-            {
-                old.cover_txid = cover.txid;
-                next.deferred_windows.push(old);
-            } else {
-                next.add_window(&old.handle, old.wid, old.from, old.to, old.txid);
             }
         }
         next.windows.sort_unstable_by_key(|w| w.wid.pid);
@@ -448,7 +377,7 @@ impl ActiveAnimation {
             .animation
             .windows
             .iter()
-            .filter(|w| !w.settled())
+            .filter(|w| !w.deferred && !w.settled())
             .map(|w| self.animation.duration.saturating_sub(w.age))
             .min()
             .unwrap_or_default();
@@ -495,7 +424,6 @@ impl Animation {
             duration: Duration::from_secs_f64(duration),
             display: 0,
             windows: vec![],
-            deferred_windows: vec![],
             handled_windows: vec![],
         }
     }
@@ -519,6 +447,7 @@ impl Animation {
             age: Duration::ZERO,
             txid,
             slide: None,
+            deferred: false,
             leased: false,
         });
     }
@@ -534,21 +463,9 @@ impl Animation {
                 true,
             ));
         }
-        for window in &self.deferred_windows {
-            if window.is_pending() {
-                _ = window.handle.send(Request::set_window_frame(
-                    window.wid,
-                    window.to,
-                    window.txid,
-                    true,
-                ));
-            }
-        }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.deferred_windows.is_empty()
-    }
+    pub(super) fn is_empty(&self) -> bool { self.windows.is_empty() }
 
     fn begin(&mut self) {
         for window in &mut self.windows {
@@ -566,44 +483,23 @@ impl Animation {
     pub(super) fn end_settled(&mut self) {
         // Reconcile only after flushing the final frame. Keep readbacks off an
         // app's critical path while another of its tiles is still in motion.
-        let mut ended_pids = Vec::new();
         for group in self.windows.chunk_by_mut(|a, b| a.wid.pid == b.wid.pid) {
-            if group.iter().all(|w| w.settled() || !w.handle.can_write_frames()) {
-                ended_pids.push(group[0].wid.pid);
-                for window in group {
+            if group.iter().all(|w| w.deferred || w.settled() || !w.handle.can_write_frames()) {
+                for window in group.iter_mut().filter(|w| !w.deferred) {
                     window.end();
                 }
-            }
-        }
-        // The cover's EndWindowAnimation is queued on the same app actor by now, so
-        // the covered write runs after the cover's final frame is confirmed.
-        for deferred in &mut self.deferred_windows {
-            if !deferred.is_pending() {
-                continue;
-            }
-            let cover = self
-                .windows
-                .iter()
-                .find(|w| w.wid == deferred.cover && w.txid == deferred.cover_txid);
-            match cover {
-                Some(cover)
-                    if cover.handle.can_write_frames() && deferred.handle.can_write_frames() =>
-                {
-                    if !ended_pids.contains(&cover.wid.pid) {
-                        continue;
-                    }
-                    deferred.state = DeferredState::Flushed;
-                    let _ = deferred.handle.send(Request::SetCoveredWindowFrame {
-                        wid: deferred.wid,
-                        frame: deferred.to,
-                        txid: deferred.txid,
-                        cover: deferred.cover,
-                        cover_txid: deferred.cover_txid,
-                        expected_cover: cover.to,
-                        authority: Default::default(),
-                    });
+                for window in group.iter_mut().filter(|w| w.deferred) {
+                    window.deferred = false;
+                    window.from = window.to;
+                    window.frame = window.to;
+                    window.announced = true;
+                    let _ = window.handle.send(Request::set_window_frame(
+                        window.wid,
+                        window.to,
+                        window.txid,
+                        true,
+                    ));
                 }
-                _ => deferred.abandon(),
             }
         }
     }
@@ -617,25 +513,13 @@ impl Animation {
                 true
             }
         });
-        self.deferred_windows.retain_mut(|window| {
-            let cancelled =
-                [window.wid, window.cover].iter().any(|wid| windows.binary_search(wid).is_ok());
-            if cancelled {
-                window.abandon();
-            }
-            !cancelled
-        });
     }
 
     pub(super) fn stop(&mut self) {
         for window in &mut self.windows {
             window.cancel();
         }
-        for window in &mut self.deferred_windows {
-            window.abandon();
-        }
         self.windows.clear();
-        self.deferred_windows.clear();
     }
 
     pub(super) fn publish_into(&self, shared: &mut PresenterControl, initialize: bool) {
@@ -643,19 +527,6 @@ impl Animation {
             let (handle, frame) =
                 shared.frames.entry(w.wid).or_insert_with(|| (w.handle.clone(), w.frame));
             *frame = w.frame;
-            if initialize {
-                *handle = w.handle.clone();
-            }
-        }
-        for w in &self.deferred_windows {
-            let reported = if w.state == DeferredState::Flushed {
-                w.to
-            } else {
-                w.from
-            };
-            let (handle, frame) =
-                shared.frames.entry(w.wid).or_insert_with(|| (w.handle.clone(), reported));
-            *frame = reported;
             if initialize {
                 *handle = w.handle.clone();
             }

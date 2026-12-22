@@ -693,38 +693,6 @@ impl Apps {
                         }
                     }
                 }
-                Request::SetCoveredWindowFrame {
-                    wid,
-                    frame,
-                    txid,
-                    cover,
-                    cover_txid,
-                    expected_cover,
-                    ..
-                } => {
-                    let cover_ok = self.windows.get(&cover).is_some_and(|w| {
-                        !w.animating
-                            && w.last_seen_txid == cover_txid
-                            && w.frame.same_as(expected_cover)
-                    });
-                    if !cover_ok {
-                        events.push(Event::WindowFrameWriteFailed(wid, txid));
-                    } else {
-                        let window = self.windows.entry(wid).or_default();
-                        window.last_seen_txid = txid;
-                        let old_frame = window.frame;
-                        window.frame = frame;
-                        if !window.animating && !old_frame.same_as(window.frame) {
-                            events.push(Event::WindowFrameChanged(
-                                wid,
-                                window.frame,
-                                Some(txid),
-                                Requested(true),
-                                None,
-                            ));
-                        }
-                    }
-                }
                 Request::InteractiveFramesPending(frames) => {
                     frames.drain_with(|wid, frame, set_size, txid, _, _, _| {
                         let window = self.windows.entry(wid).or_default();

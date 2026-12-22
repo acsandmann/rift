@@ -506,8 +506,7 @@ impl AppThreadHandle {
                 );
                 *authority = self.frame_authority.clone();
             }
-            Request::SetCoveredWindowFrame { authority, .. }
-            | Request::BeginWindowAnimation(_, _, authority)
+            Request::BeginWindowAnimation(_, _, authority)
             | Request::EndWindowAnimation(_, authority) => {
                 *authority = self.frame_authority.clone()
             }
@@ -628,17 +627,6 @@ pub enum Request {
         bool,
         FrameAuthority,
     ),
-    /// Write `frame` only if `cover` settled at `expected_cover` on `cover_txid`;
-    /// otherwise fail `txid` without moving `wid`.
-    SetCoveredWindowFrame {
-        wid: WindowId,
-        frame: CGRect,
-        txid: TransactionId,
-        cover: WindowId,
-        cover_txid: TransactionId,
-        expected_cover: CGRect,
-        authority: FrameAuthority,
-    },
     #[doc(hidden)]
     InteractiveFramesPending(InteractiveFrameQueue),
 
@@ -660,7 +648,6 @@ impl Request {
     pub(crate) fn authorized(self) -> Option<(Self, FrameAuthority)> {
         let authority = match &self {
             Self::SetWindowFrames(_, _, _, _, authority)
-            | Self::SetCoveredWindowFrame { authority, .. }
             | Self::BeginWindowAnimation(_, _, authority)
             | Self::EndWindowAnimation(_, authority)
             | Self::CancelWindowAnimation(_, _, authority) => authority.clone(),
@@ -688,7 +675,6 @@ impl Request {
     fn disables_enhanced_ui(&self) -> bool {
         match self {
             Self::SetWindowFrames(_, _, _, enabled, _) => *enabled,
-            Self::SetCoveredWindowFrame { .. } => true,
             _ => false,
         }
     }
@@ -831,8 +817,6 @@ struct AppWindowState {
     animation_eui_held: bool,
     animation_authority: FrameAuthority,
     last_animation_frame: Option<(CGRect, FrameAuthority)>,
-    // Transaction and frame observed when the last animation ended normally.
-    settled_frame: Option<(TransactionId, CGRect)>,
     // Latest observed or intended geometry; only a hint for choosing AX setters.
     last_known_frame: CGRect,
     frame_source: FrameSource,
@@ -1730,12 +1714,6 @@ impl State {
             }
             return Ok(false);
         }
-        if let Request::SetCoveredWindowFrame { wid, txid, authority, .. } = &request
-            && !authority.is_current()
-        {
-            self.send_event(Event::WindowFrameWriteFailed(*wid, *txid));
-            return Ok(false);
-        }
         let Some((request, authority)) = request.authorized() else {
             return Ok(false);
         };
@@ -1791,7 +1769,6 @@ impl State {
                         continue;
                     };
                     window.last_seen_txid = txid;
-                    window.settled_frame = None;
                     window.frame_source = FrameSource::Ordinary;
                     let (elem, wsid, hint) = (
                         window.elem.clone(),
@@ -1832,35 +1809,6 @@ impl State {
                     ));
                 }
             }
-            Request::SetCoveredWindowFrame {
-                wid,
-                frame,
-                txid,
-                cover,
-                cover_txid,
-                expected_cover,
-                ..
-            } => {
-                let covered = self.windows.get(&cover).is_some_and(|cover| {
-                    self.frame_write_is_current(cover.window_server_id, cover_txid)
-                        && cover.settled_frame.is_some_and(|(txid, observed)| {
-                            txid == cover_txid && observed.same_as(expected_cover)
-                        })
-                });
-                if !covered {
-                    self.send_event(Event::WindowFrameWriteFailed(wid, txid));
-                    return Ok(false);
-                }
-
-                let write = Request::SetWindowFrames(
-                    vec![(wid, frame)],
-                    txid,
-                    FrameMode::Full,
-                    true,
-                    authority,
-                );
-                return self.handle_request(write, pending_frames, eui);
-            }
             Request::BeginWindowAnimation(wid, source, _) => {
                 // Scrolling (`Viewport`) keeps its exact observer teardown path;
                 // tiling transitions (`Ordinary`) keep AX observers attached so
@@ -1869,7 +1817,6 @@ impl State {
                 let (elem, suppress_observers) = {
                     let window = self.window_mut(wid)?;
                     window.animation_authority = authority;
-                    window.settled_frame = None;
                     let started_animation = !std::mem::replace(&mut window.is_animating, true);
                     if started_animation {
                         window.last_animation_frame = None;
@@ -2025,9 +1972,7 @@ impl State {
                 let Some(frame) = finish_result? else {
                     return Ok(false);
                 };
-                let window = self.window_mut(wid)?;
-                window.last_known_frame = frame;
-                window.settled_frame = through.is_none().then_some((last_seen_txid, frame));
+                self.window_mut(wid)?.last_known_frame = frame;
                 self.send_event(Event::WindowFrameChanged(
                     wid,
                     frame,
@@ -2594,7 +2539,6 @@ impl State {
             animation_eui_held: false,
             animation_authority: Default::default(),
             last_animation_frame: None,
-            settled_frame: None,
             last_known_frame: info.frame,
             frame_source: FrameSource::Ordinary,
         });

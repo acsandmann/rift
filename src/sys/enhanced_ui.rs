@@ -53,6 +53,9 @@ impl EnhancedUiTarget for AXUIElement {
 }
 
 fn assistive_technology_active() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     let workspace = NSWorkspace::sharedWorkspace();
     workspace.isVoiceOverEnabled() || workspace.isSwitchControlEnabled()
 }

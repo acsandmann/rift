@@ -292,13 +292,12 @@ fn geometry_commands_request_arrangement_without_camera_movement() {
 }
 
 #[test]
-fn scrolling_fullscreen_animates_enter_and_exit_via_ordinary_transitions() {
+fn scrolling_fullscreen_animates_enter_exit_and_reversal_via_ordinary_transitions() {
     use crate::actor::app::FrameSource;
 
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
     let space = SpaceId::new(1);
-    let left = WindowId::new(1, 1);
-    let right = WindowId::new(2, 1);
+    let (left, right) = (WindowId::new(1, 1), WindowId::new(2, 1));
     let inset = CGRect::new(CGPoint::new(10., 10.), CGSize::new(980., 980.));
     for animate in [false, true] {
         for (command, expected) in [
@@ -326,8 +325,8 @@ fn scrolling_fullscreen_animates_enter_and_exit_via_ordinary_transitions() {
             apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
             reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, right));
             apps.simulate_until_quiet(&mut reactor);
-            let normal_left = apps.windows[&left].frame;
-            let normal_right = apps.windows[&right].frame;
+            let (normal_left, normal_right) =
+                (apps.windows[&left].frame, apps.windows[&right].frame);
             assert!(normal_right.origin.x >= 500.);
 
             let (sender, receiver) = super::animation::AnimationSender::channel();
@@ -337,151 +336,85 @@ fn scrolling_fullscreen_animates_enter_and_exit_via_ordinary_transitions() {
                 crate::common::config::AnimationEasing::Spring;
             let mut presenter = super::animation::AnimationManager::new();
             let mut now = Instant::now();
+            let mut step = |apps: &mut Apps, reactor: &mut Reactor, ticks: u32| {
+                let mut seen = Vec::new();
+                for message in receiver.commands.try_iter() {
+                    presenter.handle_message(message);
+                }
+                for _ in 0..ticks {
+                    now += Duration::from_millis(16);
+                    presenter.tick_at(now);
+                    apps.simulate_until_quiet(reactor);
+                    seen.push(apps.windows[&right].frame);
+                    for message in receiver.commands.try_iter() {
+                        presenter.handle_message(message);
+                    }
+                }
+                seen
+            };
 
-            // Enter fullscreen.
             reactor.handle_test_layout_command(command.clone());
-            for message in receiver.commands.try_iter() {
-                presenter.handle_message(message);
-            }
+            step(&mut apps, &mut reactor, 0);
             if !animate {
-                let first = frame_writes(&mut apps).into_iter().find(|(wid, _)| *wid == right);
-                assert_eq!(first, Some((right, expected)));
+                assert_eq!(
+                    frame_writes(&mut apps).into_iter().find(|(wid, _)| *wid == right),
+                    Some((right, expected))
+                );
                 continue;
             }
 
-            let enter_start = apps.requests();
-            assert!(
-                enter_start.iter().any(|r| matches!(
-                    r,
-                    Request::BeginWindowAnimation(w, FrameSource::Ordinary, _) if *w == right
-                )),
-                "expected ordinary transition on fullscreen enter: {enter_start:?}"
-            );
-            assert!(
-                !enter_start.iter().any(|r| matches!(
-                    r,
-                    Request::BeginWindowAnimation(_, FrameSource::Viewport, _)
-                        | Request::SetWindowFrames(..)
-                )),
-                "fullscreen enter must not snap via SetWindowFrames or Viewport: {enter_start:?}"
-            );
-            apps.simulate_events_for_requests(enter_start);
+            let start = apps.requests();
+            assert!(start.iter().any(|r| matches!(
+                r,
+                Request::BeginWindowAnimation(w, FrameSource::Ordinary, _) if *w == right
+            )));
+            assert!(!start.iter().any(|r| matches!(
+                r,
+                Request::BeginWindowAnimation(_, FrameSource::Viewport, _)
+                    | Request::SetWindowFrames(..)
+            )));
+            apps.simulate_events_for_requests(start);
 
-            let mut saw_intermediate_enter = false;
-            for _ in 0..80 {
-                for message in receiver.commands.try_iter() {
-                    presenter.handle_message(message);
-                }
-                now += Duration::from_millis(16);
-                presenter.tick_at(now);
-                let requests = apps.requests();
-                apps.simulate_events_for_requests(requests);
-                let cur = apps.windows[&right].frame;
-                if cur.size.width > normal_right.size.width + 1.
-                    && cur.size.width < expected.size.width - 1.
-                {
-                    saw_intermediate_enter = true;
-                }
-            }
-            assert!(
-                saw_intermediate_enter,
-                "fullscreen enter should animate smoothly"
-            );
+            let enter = step(&mut apps, &mut reactor, 80);
+            assert!(enter.iter().any(|f| {
+                f.size.width > normal_right.size.width + 1.
+                    && f.size.width < expected.size.width - 1.
+            }));
             assert_eq!(apps.windows[&right].frame, expected);
 
-            // Exit fullscreen: must not snap narrow at the left edge before moving right.
-            reactor.handle_test_layout_command(command);
-            for message in receiver.commands.try_iter() {
-                presenter.handle_message(message);
-            }
+            // Exit fullscreen: must not snap narrow at the left edge.
+            reactor.handle_test_layout_command(command.clone());
+            step(&mut apps, &mut reactor, 0);
             let exit_start = apps.requests();
-            assert!(
-                exit_start.iter().any(|r| matches!(
-                    r,
-                    Request::BeginWindowAnimation(w, FrameSource::Ordinary, _) if *w == right
-                )),
-                "expected ordinary transition on fullscreen exit: {exit_start:?}"
-            );
-            assert!(
-                !exit_start.iter().any(|r| matches!(
-                    r,
-                    Request::BeginWindowAnimation(_, FrameSource::Viewport, _)
-                        | Request::SetWindowFrames(..)
-                )),
-                "fullscreen exit must not snap narrow in place via SetWindowFrames or Viewport: {exit_start:?}"
-            );
+            assert!(!exit_start.iter().any(|r| matches!(
+                r,
+                Request::BeginWindowAnimation(_, FrameSource::Viewport, _)
+                    | Request::SetWindowFrames(..)
+            )));
             apps.simulate_events_for_requests(exit_start);
-
-            for _ in 0..80 {
-                for message in receiver.commands.try_iter() {
-                    presenter.handle_message(message);
-                }
-                now += Duration::from_millis(16);
-                presenter.tick_at(now);
-                let requests = apps.requests();
-                apps.simulate_events_for_requests(requests);
-                let cur = apps.windows[&right].frame;
-                // Right column must never shrink narrow while still pinned at the left edge.
+            for frame in step(&mut apps, &mut reactor, 80) {
                 assert!(
-                    cur.origin.x > expected.origin.x + 1.
-                        || cur.size.width > normal_right.size.width + 1.,
-                    "right column snapped narrow at left edge on fullscreen exit: {cur:?}"
+                    frame.origin.x > expected.origin.x + 1.
+                        || frame.size.width > normal_right.size.width + 1.,
+                    "right column snapped narrow at left edge: {frame:?}"
                 );
             }
-            assert_eq!(apps.windows[&right].frame, normal_right);
-            assert_eq!(apps.windows[&left].frame, normal_left);
+            assert_eq!(
+                (apps.windows[&left].frame, apps.windows[&right].frame),
+                (normal_left, normal_right)
+            );
+
+            // Mid-flight reversal settles cleanly.
+            reactor.handle_test_layout_command(command.clone());
+            step(&mut apps, &mut reactor, 3);
+            reactor.handle_test_layout_command(command);
+            step(&mut apps, &mut reactor, 80);
+            assert_eq!(
+                (apps.windows[&left].frame, apps.windows[&right].frame),
+                (normal_left, normal_right)
+            );
         }
     }
-}
-
-#[test]
-fn scrolling_fullscreen_mid_flight_reversal_settles_cleanly() {
-    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
-    let space = SpaceId::new(1);
-    let left = WindowId::new(1, 1);
-    let right = WindowId::new(2, 1);
-    let (mut apps, mut reactor) = test_context();
-    let layout = &mut reactor.config.settings.layout;
-    layout.gaps = Default::default();
-    layout.scrolling.animate = Some(true);
-    layout.scrolling.column_width_ratio = 0.5;
-    layout.scrolling.preserve_window_sizes = false;
-    reactor.layout_manager.layout_engine.set_layout_settings(layout);
-    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Scrolling,
-    });
-    apps.make_app_and_settle(&mut reactor, 1, make_windows(1));
-    apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
-    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, right));
-    apps.simulate_until_quiet(&mut reactor);
-    let normal_left = apps.windows[&left].frame;
-    let normal_right = apps.windows[&right].frame;
-
-    let (sender, receiver) = super::animation::AnimationSender::channel();
-    reactor.animation_tx = Some(sender);
-    reactor.config.settings.animate = true;
-    reactor.config.settings.animation_easing = crate::common::config::AnimationEasing::Spring;
-    let mut presenter = super::animation::AnimationManager::new();
-    let mut now = Instant::now();
-    let mut run = |apps: &mut Apps, reactor: &mut Reactor, ticks: u32| {
-        for _ in 0..ticks {
-            for message in receiver.commands.try_iter() {
-                presenter.handle_message(message);
-            }
-            now += Duration::from_millis(16);
-            presenter.tick_at(now);
-            apps.simulate_until_quiet(reactor);
-        }
-    };
-
-    reactor.handle_test_layout_command(LayoutCommand::ToggleFullscreen);
-    run(&mut apps, &mut reactor, 3);
-    reactor.handle_test_layout_command(LayoutCommand::ToggleFullscreen);
-    run(&mut apps, &mut reactor, 80);
-    assert_eq!(apps.windows[&right].frame, normal_right);
-    assert_eq!(apps.windows[&left].frame, normal_left);
 }
 
 #[test]
