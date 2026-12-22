@@ -20,21 +20,13 @@ const DEFERRED_RESTORE_DELAY: Duration = Duration::from_secs(3);
 #[derive(Debug, Default)]
 pub struct EnhancedUi {
     depth: usize,
-    suppression: Suppression,
+    suppressed: bool,
     confirmed_off_until: Option<Instant>,
     restore_at: Option<Instant>,
     restore_retried: bool,
     // Survives lease bursts so a pending restore is never forgotten.
     disabled_by_us: bool,
     unsupported: bool,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-enum Suppression {
-    #[default]
-    Inactive,
-    Active,
-    Uncertain,
 }
 
 trait EnhancedUiTarget {
@@ -82,7 +74,7 @@ impl EnhancedUi {
         self.depth += 1;
         self.restore_at = None;
         self.restore_retried = false;
-        if self.depth > 1 && self.suppression == Suppression::Active {
+        if self.depth > 1 && self.suppressed {
             return;
         }
 
@@ -95,10 +87,8 @@ impl EnhancedUi {
             return;
         }
 
-        if self.suppression == Suppression::Inactive
-            && self.confirmed_off_until.is_some_and(|until| now < until)
-        {
-            self.suppression = Suppression::Active;
+        if !self.suppressed && self.confirmed_off_until.is_some_and(|until| now < until) {
+            self.suppressed = true;
             return;
         }
 
@@ -107,21 +97,21 @@ impl EnhancedUi {
                 self.confirmed_off_until = None;
                 match set_enabled(app, false) {
                     Ok(()) => {
-                        self.suppression = Suppression::Active;
+                        self.suppressed = true;
                         self.disabled_by_us = true;
                         self.confirmed_off_until = Some(now + CONFIRMED_OFF_TTL);
                     }
                     Err(AxError::Ax(AXError::AttributeUnsupported)) => self.unsupported = true,
                     Err(AxError::NotFound) => {}
                     Err(err) => {
-                        self.suppression = Suppression::Uncertain;
+                        self.suppressed = false;
                         self.disabled_by_us = true;
                         debug!(?err, "Could not confirm Enhanced UI was disabled");
                     }
                 }
             }
             Ok(false) => {
-                self.suppression = Suppression::Active;
+                self.suppressed = true;
                 self.confirmed_off_until = Some(now + CONFIRMED_OFF_TTL);
             }
             Err(AxError::Ax(AXError::AttributeUnsupported)) => {
@@ -154,7 +144,7 @@ impl EnhancedUi {
 
         self.depth -= 1;
         if self.depth == 0 {
-            self.suppression = Suppression::Inactive;
+            self.suppressed = false;
             if self.disabled_by_us {
                 self.restore_at = Some(now + DEFERRED_RESTORE_DELAY);
             }
@@ -201,31 +191,23 @@ impl EnhancedUi {
     }
 
     fn try_restore(&mut self, app: &impl EnhancedUiTarget) {
+        self.suppressed = false;
         if !self.disabled_by_us {
-            self.suppression = Suppression::Inactive;
             return;
         }
 
         self.confirmed_off_until = None;
         match set_enabled(app, true) {
             Ok(()) => {
-                self.suppression = Suppression::Inactive;
                 self.disabled_by_us = false;
                 self.unsupported = false;
             }
             Err(AxError::Ax(AXError::AttributeUnsupported)) => {
-                self.suppression = Suppression::Inactive;
                 self.disabled_by_us = false;
                 self.unsupported = true;
             }
-            Err(AxError::NotFound) => {
-                self.suppression = Suppression::Inactive;
-                self.disabled_by_us = false;
-            }
-            Err(err) => {
-                self.suppression = Suppression::Uncertain;
-                debug!(?err, "Could not confirm Enhanced UI was restored");
-            }
+            Err(AxError::NotFound) => self.disabled_by_us = false,
+            Err(err) => debug!(?err, "Could not confirm Enhanced UI was restored"),
         }
     }
 }

@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use parking_lot::Mutex;
 
-use super::{Frame, FrameBatch, Message, PresenterControl, animation_interval};
+use super::{
+    Frame, FrameBatch, Message, PresenterControl, advance_sample, animation_interval, sample_delay,
+};
 use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::managers::ScrollingDisplayBounds;
 use crate::actor::reactor::{Reactor, TransactionId};
 use crate::common::collections::HashSet;
 use crate::layout_engine::systems::scrolling::{
-    CameraSpring, PresentedViewport, ViewportPresentation,
+    CameraSpring, PresentedViewport, ScrollingLayoutSystem, ViewportPresentation,
 };
 use crate::layout_engine::{LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId};
 use crate::model::tx_store::WindowTxStore;
@@ -75,7 +77,6 @@ pub(super) struct ViewportWindow {
     pub(super) wsid: Option<WindowServerId>,
     // Viewport motion translates the prepared world frame in `to`; `frame` is
     // always the last publication.
-    pub(super) from: CGRect,
     pub(super) to: CGRect,
     pub(super) frame: CGRect,
     pub(super) move_from: CGPoint,
@@ -85,23 +86,14 @@ pub(super) struct ViewportWindow {
     pub(super) announced: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ViewportSample<'a> {
-    presentation: &'a ViewportPresentation,
-    offset: f64,
-    scale: f64,
-    bound: Option<ScrollingDisplayBounds>,
-    movement: f64,
-}
-
 impl ViewportWindow {
     fn begin(&mut self, immediate_target: Option<CGRect>) {
         // Reconcile size at the semantic boundary. Subsequent scrolling samples
         // move the accepted AX size without reading or resizing on display ticks.
-        if self.handle.constrains_scrolling() && !self.from.size.same_as(self.to.size) {
+        if self.handle.constrains_scrolling() && !self.frame.size.same_as(self.to.size) {
             let _ = self.handle.send(Request::set_window_frame(
                 self.wid,
-                immediate_target.unwrap_or_else(|| CGRect::new(self.from.origin, self.to.size)),
+                immediate_target.unwrap_or_else(|| CGRect::new(self.frame.origin, self.to.size)),
                 self.txid,
                 true,
             ));
@@ -131,20 +123,23 @@ impl ViewportWindow {
         }
     }
 
-    pub(super) fn sample(&mut self, sample: ViewportSample<'_>) -> Option<Frame> {
+    fn sample(
+        &mut self,
+        presentation: &ViewportPresentation,
+        offset: f64,
+        scale: f64,
+        bound: Option<ScrollingDisplayBounds>,
+        movement: f64,
+    ) -> Option<Frame> {
         if self.fixed && self.announced {
             return None;
         }
-        let frame =
-            sample
-                .presentation
-                .frame_at_offset(self.to, self.fixed, sample.scale, sample.offset);
-        let mut frame = sample.bound.map_or(frame, |bounds| bounds.apply(frame));
-        frame.origin.x += self.move_from.x * sample.movement;
-        frame.origin.y += self.move_from.y * sample.movement;
+        let frame = presentation.frame_at_offset(self.to, self.fixed, scale, offset);
+        let mut frame = bound.map_or(frame, |bounds| bounds.apply(frame));
+        frame.origin.x += self.move_from.x * movement;
+        frame.origin.y += self.move_from.y * movement;
         let set_size = !frame.size.same_as(self.frame.size);
-        let force = !self.announced;
-        let changed = frame != self.frame || force;
+        let changed = frame != self.frame || !self.announced;
         self.frame = frame;
         self.announced = true;
         changed.then_some((self.wid, frame, set_size, self.txid, FrameSource::Viewport))
@@ -152,6 +147,29 @@ impl ViewportWindow {
 }
 
 impl CameraAnimation {
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        refresh: Option<Duration>,
+        frames: &mut FrameBatch,
+    ) -> Option<Duration> {
+        let next = self.next_sample.unwrap_or(now);
+        if let Some(wait) = sample_delay(now, next, self.interval, refresh) {
+            return Some(wait);
+        }
+        let next = advance_sample(now, next, self.interval, refresh);
+        self.next_sample = Some(next);
+        self.sample_into(now, frames);
+        self.active.then(|| next.saturating_duration_since(now))
+    }
+
+    pub(super) fn complete(&mut self) {
+        self.publish_state(Instant::now());
+        if let Some(events) = self.events.take() {
+            events.send(super::super::Event::CameraFinished);
+        }
+    }
+
     pub(in crate::actor::reactor) fn sample(&mut self, now: Instant) {
         let mut frames = FrameBatch::default();
         self.sample_into(now, &mut frames);
@@ -193,15 +211,11 @@ impl CameraAnimation {
         if movement == 0.0 {
             self.movement = None;
         }
-        let sample = ViewportSample {
-            presentation: &self.presentation,
-            offset: self.presentation.offset(),
-            scale,
-            bound: self.bound,
-            movement,
-        };
+        let offset = self.presentation.offset();
         for window in &mut self.windows {
-            if let Some(frame) = window.sample(sample) {
+            if let Some(frame) =
+                window.sample(&self.presentation, offset, scale, self.bound, movement)
+            {
                 frames.push(&window.handle, frame);
             }
         }
@@ -251,15 +265,12 @@ impl CameraAnimation {
             old.stop();
         }
         // Retired cameras start from the retained presenter publication.
+        let offset = self.presentation.offset();
+        let bound = self.bound;
         for window in &mut self.windows {
             if self.animate && !window.fixed {
-                let frame = self.presentation.frame_at_offset(
-                    window.to,
-                    window.fixed,
-                    self.scale,
-                    self.presentation.offset(),
-                );
-                let frame = self.bound.map_or(frame, |bounds| bounds.apply(frame));
+                let frame = self.presentation.frame_at_offset(window.to, false, self.scale, offset);
+                let frame = bound.map_or(frame, |b| b.apply(frame));
                 window.move_from = CGPoint::new(
                     window.frame.origin.x - frame.origin.x,
                     window.frame.origin.y - frame.origin.y,
@@ -276,11 +287,12 @@ impl CameraAnimation {
     pub(super) fn begin(&mut self) {
         self.windows.sort_unstable_by_key(|w| w.wid.pid);
         let semantic = self.gesture.is_none() && !self.presentation.gesturing();
+        let bound = self.bound;
         for window in &mut self.windows {
             window.announced = false;
             let target = semantic.then(|| {
                 let frame = self.presentation.target_frame(window.to, window.fixed, self.scale);
-                self.bound.map_or(frame, |bounds| bounds.apply(frame))
+                bound.map_or(frame, |b| b.apply(frame))
             });
             window.txid = window
                 .wsid
@@ -325,6 +337,17 @@ impl CameraAnimation {
         for w in &self.windows {
             shared.publish(w.wid, &w.handle, w.frame, initialize);
         }
+    }
+}
+
+fn scrolling_system_mut(
+    engine: &mut crate::layout_engine::LayoutEngine,
+    workspace: VirtualWorkspaceId,
+) -> Option<&mut ScrollingLayoutSystem> {
+    let ws = engine.workspaces_mut().workspaces.get_mut(workspace)?;
+    match &mut ws.layout_system {
+        LayoutSystemKind::Scrolling(system) => Some(system),
+        _ => None,
     }
 }
 
@@ -386,13 +409,8 @@ impl Reactor {
         for (space, camera) in &self.presentations {
             let state = camera.state.lock();
             let identity = &camera.identity;
-            if let Some(ws) = self
-                .layout_manager
-                .layout_engine
-                .workspaces_mut()
-                .workspaces
-                .get_mut(identity.workspace)
-                && let LayoutSystemKind::Scrolling(system) = &mut ws.layout_system
+            if let Some(system) =
+                scrolling_system_mut(&mut self.layout_manager.layout_engine, identity.workspace)
             {
                 system.commit_presented_viewport(identity.layout, &state.viewport);
             }
@@ -528,9 +546,8 @@ impl Reactor {
                 }));
         if fullscreen_transition {
             drop(control);
-            if let Some(ws) =
-                self.layout_manager.layout_engine.workspaces_mut().workspaces.get_mut(workspace)
-                && let LayoutSystemKind::Scrolling(system) = &mut ws.layout_system
+            if let Some(system) =
+                scrolling_system_mut(&mut self.layout_manager.layout_engine, workspace)
             {
                 system.finish_viewport(layout);
             }
@@ -566,7 +583,6 @@ impl Reactor {
                     handle: app.handle.with_scrolling_bounds(bound),
                     wid,
                     wsid: window.info.sys_id,
-                    from: frame,
                     to: base_frame,
                     fixed,
                     announced: false,
@@ -605,10 +621,6 @@ impl Reactor {
             next_sample: None,
             bound,
         };
-        let previous_was_absent = previous.is_none();
-        if !previous_was_absent {
-            next.replace(previous);
-        }
         covered.extend(next.windows.iter().map(|w| w.wid));
         let ids = next.windows.iter().map(|w| w.wid).collect();
         self.presentations.insert(space, ViewportHandle {
@@ -618,11 +630,12 @@ impl Reactor {
             headless: None,
         });
         if let Some(tx) = &self.animation_tx {
+            if previous.is_some() {
+                next.replace(previous);
+            }
             let _ = tx.send(Message::Camera(Box::new(next)));
         } else {
-            if previous_was_absent {
-                next.replace(None);
-            }
+            next.replace(previous);
             next.begin();
             next.sample(now);
             self.presentations.get_mut(&space).unwrap().headless = Some(next);

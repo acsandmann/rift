@@ -301,6 +301,7 @@ pub struct AppThreadHandle {
 pub struct FrameAuthority(
     Option<(crate::actor::spaces::TopologyGuard, u64)>,
     Option<ScrollingDisplayBounds>,
+    Option<f64>,
 );
 
 impl FrameAuthority {
@@ -483,7 +484,7 @@ impl AppThreadHandle {
         guard: &crate::actor::spaces::TopologyGuard,
         revision: u64,
     ) {
-        self.frame_authority = FrameAuthority(Some((guard.clone(), revision)), None);
+        self.frame_authority = FrameAuthority(Some((guard.clone(), revision)), None, None);
     }
 
     pub(crate) fn with_scrolling_bounds(&self, bounds: Option<ScrollingDisplayBounds>) -> Self {
@@ -492,7 +493,15 @@ impl AppThreadHandle {
         handle
     }
 
+    pub(crate) fn with_free_right_edge(&self, edge: Option<f64>) -> Self {
+        let mut handle = self.clone();
+        handle.frame_authority.2 = edge;
+        handle
+    }
+
     pub(crate) fn constrains_scrolling(&self) -> bool { self.frame_authority.1.is_some() }
+
+    pub(crate) fn free_right_edge(&self) -> Option<f64> { self.frame_authority.2 }
 
     pub fn send(&self, req: Request) -> anyhow::Result<()> {
         let mut req = req;
@@ -825,6 +834,7 @@ struct AppWindowState {
 /// The AX geometry operations used to place a window.
 trait FrameTarget {
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { None }
+    fn free_right_edge(&self) -> Option<f64> { None }
     fn cgs_frame(&self) -> Option<CGRect> { None }
     fn frame(&self) -> Result<CGRect, AxError>;
     fn set_position(&self, origin: CGPoint) -> Result<(), AxError>;
@@ -852,6 +862,8 @@ struct AuthorizedFrameTarget<'a, T> {
 
 impl<T: FrameTarget> FrameTarget for AuthorizedFrameTarget<'_, T> {
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { self.authority.1 }
+
+    fn free_right_edge(&self) -> Option<f64> { self.authority.2 }
 
     fn cgs_frame(&self) -> Option<CGRect> { self.wsid.and_then(window_server::get_window_frame) }
 
@@ -899,6 +911,20 @@ impl FrameWrites {
     fn any(self) -> bool { self.position || self.size }
 }
 
+/// For horizontal rightward shrinks anchored to a free display right edge,
+/// moves before shrinking so the temporary overhang clips off-screen right
+/// instead of pulling the right edge inward during slow `AXSize` reflows (#763).
+fn is_free_right_edge_shrink(elem: &impl FrameTarget, current: CGRect, target: CGRect) -> bool {
+    elem.free_right_edge().is_some_and(|edge| {
+        target.origin.x > current.origin.x + 0.5
+            && target.size.width < current.size.width - 0.5
+            && (current.origin.y - target.origin.y).abs() <= 0.5
+            && (current.size.height - target.size.height).abs() <= 0.5
+            && current.max().x >= edge - 24.0
+            && (target.max().x - edge).abs() <= 24.0
+    })
+}
+
 /// Issues each requested setter independently, since apps may reject one and
 /// honor the other. Returns the setters that failed, or `CannotComplete` if the
 /// app did not answer. Every setter is still issued in that case: a timed-out
@@ -917,6 +943,7 @@ fn write_frame(
         || target.size.height > current.size.height + 0.5;
     let shrinks = target.size.width < current.size.width - 0.5
         || target.size.height < current.size.height - 0.5;
+    let right_edge_shrink = !grows && is_free_right_edge_shrink(elem, current, target);
     let mut unresponsive = false;
     let mut failed_with = |result: Result<(), AxError>| {
         unresponsive |= matches!(result, Err(AxError::Ax(AXError::CannotComplete)));
@@ -940,13 +967,14 @@ fn write_frame(
         );
         failed.size = failed_with(elem.set_size(shrunk));
     }
-    if writes.position && grows {
+    let move_first = grows || right_edge_shrink;
+    if writes.position && move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
     if writes.size {
         failed.size |= failed_with(elem.set_size(target.size));
     }
-    if writes.position && !grows {
+    if writes.position && !move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
     if unresponsive {
@@ -1053,8 +1081,8 @@ fn write_interactive_frame(
         // A coalesced resize flag describes skipped samples. Compare against
         // the last actor write, including for stationary terminal transactions.
         let writes = FrameWrites::between(*hint, frame, FrameMode::Full);
-        let move_first =
-            frame.size.width >= hint.size.width && frame.size.height >= hint.size.height;
+        let move_first = is_free_right_edge_shrink(elem, *hint, frame)
+            || (frame.size.width >= hint.size.width && frame.size.height >= hint.size.height);
         if writes.position && move_first {
             let _ = elem.set_position(frame.origin);
         }
@@ -1459,12 +1487,30 @@ impl State {
         let mut eui = BatchEui::new(batch.iter().any(|(_, req)| req.disables_enhanced_ui()));
 
         let mut should_terminate = false;
-        for (span, request) in batch.drain(..) {
+        let mut drained = batch.drain(..);
+        while let Some((span, request)) = drained.next() {
             if matches!(&request,
                 Request::Stack(_, authority)
                     if !authority.is_current()
             ) {
                 continue;
+            }
+            if let Request::EndWindowAnimation(wid, auth) = &request
+                && !pending_frames.is_empty()
+            {
+                let rest = drained.as_slice();
+                ordered.extend(pending_frames.extract_if(|id, f| {
+                    if id == wid {
+                        return !auth.is_older_than(&f.authority);
+                    }
+                    rest.iter()
+                        .map_while(|(_, r)| match r {
+                            Request::EndWindowAnimation(o, a) => Some((o, a)),
+                            _ => None,
+                        })
+                        .any(|(o, a)| o == id && !a.is_older_than(&f.authority))
+                }));
+                self.flush_ordered_frames(ordered, &mut eui);
             }
             let _guard = span.enter();
             if !matches!(&request, Request::InteractiveFramesPending(_)) {
@@ -1488,22 +1534,13 @@ impl State {
                 }
             }
         }
+        drop(drained);
 
         if !should_terminate && !pending_frames.is_empty() {
             // Drain both buffers each batch, retaining capacity only. The
             // window ID breaks every tie, so sorting needs no scratch buffer.
             ordered.extend(pending_frames.drain());
-            if ordered.len() > 1 {
-                ordered.sort_unstable_by_key(|(wid, frame)| {
-                    let current = self.windows.get(wid).map(|w| w.last_known_frame);
-                    (transition_batch_rank(current, frame), *wid)
-                });
-            }
-            for (wid, frame) in ordered.drain(..) {
-                if let Err(err) = self.apply_interactive_frame(wid, frame, &mut eui) {
-                    warn!(?wid, ?err, "Failed to apply animation frame");
-                }
-            }
+            self.flush_ordered_frames(ordered, &mut eui);
         }
 
         if eui == BatchEui::Held {
@@ -1511,6 +1548,24 @@ impl State {
         }
 
         should_terminate
+    }
+
+    fn flush_ordered_frames(
+        &mut self,
+        ordered: &mut Vec<(WindowId, PendingFrame)>,
+        eui: &mut BatchEui,
+    ) {
+        if ordered.len() > 1 {
+            ordered.sort_unstable_by_key(|(wid, frame)| {
+                let current = self.windows.get(wid).map(|w| w.last_known_frame);
+                (transition_batch_rank(current, frame), *wid)
+            });
+        }
+        for (wid, frame) in ordered.drain(..) {
+            if let Err(err) = self.apply_interactive_frame(wid, frame, eui) {
+                warn!(?wid, ?err, "Failed to apply animation frame");
+            }
+        }
     }
 
     fn hold_batch_eui(&mut self, eui: &mut BatchEui) {
@@ -3159,7 +3214,7 @@ mod frame_tests {
     #[test]
     fn scrolling_fullscreen_moves_before_growing_and_ordinary_interactive_writes_resize() {
         let screen = rect(0., 0., 1440., 900.);
-        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
+        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
         let from = rect(724., 8., 708., 884.);
         for to in [screen, rect(8., 8., 1424., 884.)] {
             let window = FakeWindow {
@@ -3206,10 +3261,11 @@ mod frame_tests {
     #[test]
     fn scrolling_resize_does_not_teleport_visible_window_to_screen_edge() {
         let screen = rect(0., 0., 1440., 900.);
-        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
+        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
         let dual = FrameAuthority(
             None,
             ScrollingDisplayBounds::for_screen(screen, [rect(1440., 0., 1440., 900.)]),
+            None,
         );
         for (authority, from, to, check_right) in [
             (
@@ -3263,7 +3319,8 @@ mod frame_tests {
                 size_step: 10.,
                 ..Default::default()
             };
-            let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
+            let authority =
+                FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
@@ -3501,6 +3558,40 @@ mod frame_tests {
             FrameSource::Viewport,
         );
         assert_eq!(viewport_window.calls.take(), ["size", "position", "size"]);
+
+        // Free right edge: rightward shrink (including coalesced slide settle overhang)
+        // moves first so temporary overhang clips off-screen right.
+        let free_right = FrameAuthority(None, None, Some(1512.));
+        for (start, step, calls) in [
+            (
+                rect(756., 37., 756., 945.),
+                rect(520., 37., 992., 945.),
+                &["position", "size"][..],
+            ),
+            (rect(0., 37., 1512., 945.), rect(236., 37., 1276., 945.), &[
+                "position", "size",
+            ]),
+            (rect(680., 37., 1512., 945.), rect(756., 37., 756., 945.), &[
+                "position", "size",
+            ]),
+            // Middle tile away from the right edge keeps standard ordering.
+            (rect(0., 37., 1000., 945.), rect(100., 37., 900., 945.), &[
+                "size", "position",
+            ]),
+        ] {
+            let mut h = start;
+            let w = FakeWindow {
+                frame: Cell::new(start),
+                ..Default::default()
+            };
+            let t = AuthorizedFrameTarget {
+                target: &w,
+                authority: &free_right,
+                wsid: None,
+            };
+            write_interactive_frame(&t, &mut h, step, true, FrameSource::Ordinary);
+            assert_eq!(w.calls.take(), calls, "start={start:?} step={step:?}");
+        }
     }
 
     #[test]

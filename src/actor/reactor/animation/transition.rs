@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-use super::{Frame, FrameBatch, PresenterControl, animation_interval, fallback_interval};
+use super::{
+    Frame, FrameBatch, PresenterControl, advance_sample, animation_interval, fallback_interval,
+    sample_delay,
+};
 use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
 use crate::actor::reactor::TransactionId;
 use crate::common::config::AnimationEasing;
@@ -47,70 +50,70 @@ impl SpringStep {
 
     pub(super) fn advance(
         self,
-        mut frame: CGRect,
+        frame: CGRect,
         target: CGRect,
         velocity: &mut [f64; 4],
         [tol_x, tol_y]: [f64; 2],
     ) -> CGRect {
-        for ((value, goal), v) in [
-            (&mut frame.origin.x, target.origin.x),
-            (&mut frame.origin.y, target.origin.y),
-            (&mut frame.size.width, target.size.width),
-            (&mut frame.size.height, target.size.height),
-        ]
-        .into_iter()
-        .zip(velocity.iter_mut())
-        {
-            let delta = *value - goal;
-            let offset = self.xx * delta + self.xv * *v;
-            *v = self.vx * delta + self.vv * *v;
-            *value = goal + offset;
+        let mut p = [
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ];
+        let g = [
+            target.origin.x,
+            target.origin.y,
+            target.size.width,
+            target.size.height,
+        ];
+        for i in 0..4 {
+            let d = p[i] - g[i];
+            p[i] = g[i] + self.xx * d + self.xv * velocity[i];
+            velocity[i] = self.vx * d + self.vv * velocity[i];
         }
         // Future error is exp(-s) * (d + s * (d + v/ω)), s = ωt. Once both
         // coefficients stay inside tolerance, this edge cannot leave it.
         let rests = |d: f64, v: f64, tol: f64| d.abs() < tol && (d + v / self.omega).abs() < tol;
+        let [dx, dy, dw, dh] = [p[0] - g[0], p[1] - g[1], p[2] - g[2], p[3] - g[3]];
         let [vx, vy, vw, vh] = *velocity;
-        let (dx, dy) = (
-            frame.origin.x - target.origin.x,
-            frame.origin.y - target.origin.y,
-        );
         if rests(dx, vx, tol_x)
             && rests(dy, vy, tol_y)
-            && rests(dx + (frame.size.width - target.size.width), vx + vw, tol_x)
-            && rests(dy + (frame.size.height - target.size.height), vy + vh, tol_y)
+            && rests(dx + dw, vx + vw, tol_x)
+            && rests(dy + dh, vy + vh, tol_y)
         {
             *velocity = [0.0; 4];
             return target;
         }
         // A momentum reversal can momentarily push size negative.
-        frame.size.width = frame.size.width.max(0.0);
-        frame.size.height = frame.size.height.max(0.0);
-        frame
+        CGRect::new(
+            CGPoint::new(p[0], p[1]),
+            CGSize::new(p[2].max(0.0), p[3].max(0.0)),
+        )
     }
-}
-
-pub(super) fn spring_timeout(duration: Duration) -> Duration {
-    duration.saturating_mul(4).max(Duration::from_secs(1))
 }
 
 /// Snap to whole points, rounding both edges of resizing tiles so shared dividers stay locked.
 fn align_frame(frame: CGRect, target: CGRect, resizing: [bool; 2]) -> CGRect {
-    let axis = |origin: f64, len: f64, goal: f64, resize| {
-        let min = origin.round();
-        if resize {
-            (min, ((origin + len).round() - min).max(0.0))
-        } else {
-            (min, goal)
-        }
+    let axis = |o: f64, l: f64, goal: f64, resize| {
+        let min = o.round();
+        (
+            min,
+            if resize {
+                ((o + l).round() - min).max(0.0)
+            } else {
+                goal
+            },
+        )
     };
-    let (x, width) = axis(frame.origin.x, frame.size.width, target.size.width, resizing[0]);
-    let (y, height) = axis(
+    let (x, w) = axis(frame.origin.x, frame.size.width, target.size.width, resizing[0]);
+    let (y, h) = axis(
         frame.origin.y,
         frame.size.height,
         target.size.height,
         resizing[1],
     );
-    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
 }
 
 #[derive(Debug)]
@@ -185,9 +188,9 @@ impl TransitionWindow {
         }
     }
 
-    fn settled(&self) -> bool {
-        !self.deferred && self.announced && self.from == self.to && self.velocity == [0.0; 4]
-    }
+    fn at_target(&self) -> bool { self.from == self.to && self.velocity == [0.0; 4] }
+
+    fn settled(&self) -> bool { !self.deferred && self.announced && self.at_target() }
 
     fn sample(
         &mut self,
@@ -197,19 +200,6 @@ impl TransitionWindow {
         if self.deferred || self.settled() {
             return None;
         }
-        let tol = |from: f64, to: f64, v: f64| {
-            let resizing = self.slide.is_none() && ((from - to).abs() > 0.5 || v != 0.0);
-            if resizing && allow_early_resize_settle {
-                RESIZE_SETTLE_TOLERANCE
-            } else {
-                SETTLE_TOLERANCE
-            }
-        };
-        let tolerance = [
-            tol(self.from.size.width, self.to.size.width, self.velocity[2]),
-            tol(self.from.size.height, self.to.size.height, self.velocity[3]),
-        ];
-
         let raw = match sample {
             TransitionSample::Spring { step, dt, timeout } => {
                 self.age += dt;
@@ -217,6 +207,19 @@ impl TransitionWindow {
                     self.from = self.to;
                     self.velocity = [0.0; 4];
                 } else {
+                    let tol = |from: f64, to: f64, v: f64| {
+                        let resizing =
+                            self.slide.is_none() && ((from - to).abs() > 0.5 || v != 0.0);
+                        if resizing && allow_early_resize_settle {
+                            RESIZE_SETTLE_TOLERANCE
+                        } else {
+                            SETTLE_TOLERANCE
+                        }
+                    };
+                    let tolerance = [
+                        tol(self.from.size.width, self.to.size.width, self.velocity[2]),
+                        tol(self.from.size.height, self.to.size.height, self.velocity[3]),
+                    ];
                     self.from = step.advance(self.from, self.to, &mut self.velocity, tolerance);
                 }
                 self.from
@@ -240,7 +243,7 @@ impl TransitionWindow {
                 self.to
             }
         };
-        let frame = if self.from == self.to && self.velocity == [0.0; 4] {
+        let frame = if self.at_target() {
             self.to
         } else if let Some(size) = self.slide {
             CGRect::new(CGPoint::new(raw.origin.x.round(), self.to.origin.y), size)
@@ -313,7 +316,68 @@ impl Animation {
         self.windows.iter().all(|w| w.settled() || !w.handle.can_write_frames())
     }
 
-    pub(super) fn start(mut self) -> Option<Self> {
+    pub(super) fn activate(mut self, previous: Option<Self>) -> Option<Self> {
+        let now = Instant::now();
+        let (sampled, next_sample) = if let Some(prev) = previous {
+            let same_profile = prev.easing == self.easing && prev.duration == self.duration;
+            let springs =
+                prev.easing == AnimationEasing::Spring && self.easing == AnimationEasing::Spring;
+            for mut old in prev.windows {
+                if !old.leased && !old.deferred {
+                    continue;
+                }
+                if let Some(window) = self.windows.iter_mut().find(|w| w.wid == old.wid) {
+                    if old.deferred {
+                        window.from = old.from;
+                        window.frame = old.from;
+                        window.slide = None;
+                    } else if window.deferred {
+                        old.cancel();
+                        window.from = old.frame;
+                        window.frame = old.frame;
+                    } else {
+                        window.leased = true;
+                        window.frame = old.frame;
+                        let unchanged = same_profile && window.to == old.to;
+                        window.slide = old.slide.filter(|_| unchanged);
+                        if old.slide.is_some() && window.slide.is_none() {
+                            // The app still shows the held size, not the sampled one.
+                            window.from = old.frame;
+                            if springs {
+                                let [vx, vy, ..] = old.velocity;
+                                window.velocity = [vx, vy, 0.0, 0.0];
+                            }
+                        } else if unchanged || springs {
+                            window.from = old.from;
+                            window.velocity = old.velocity;
+                        } else {
+                            window.from = old.frame;
+                        }
+                        if unchanged {
+                            window.age = old.age;
+                            window.announced = old.announced && old.txid == window.txid;
+                        }
+                    }
+                } else if self.handled_windows.contains(&old.wid) {
+                    old.cancel();
+                } else {
+                    if !old.deferred && !same_profile {
+                        old.from = old.frame;
+                        old.velocity = [0.0; 4];
+                        old.age = Duration::ZERO;
+                    }
+                    self.windows.push(old);
+                }
+            }
+            let next_sample = if prev.interval == self.interval {
+                prev.next_sample
+            } else {
+                now + fallback_interval(self.interval)
+            };
+            (prev.sampled, next_sample)
+        } else {
+            (now, now + fallback_interval(self.interval))
+        };
         if self.windows.is_empty() {
             return None;
         }
@@ -321,80 +385,36 @@ impl Animation {
         for window in &mut self.windows {
             window.begin();
         }
-        let now = Instant::now();
         self.started = now;
-        self.sampled = now;
-        self.next_sample = now + fallback_interval(self.interval);
+        self.sampled = sampled;
+        self.next_sample = next_sample;
         Some(self)
     }
 
-    pub(super) fn replace_with(self, mut next: Animation) -> Self {
-        let same_profile = self.easing == next.easing && self.duration == next.duration;
-        let springs =
-            self.easing == AnimationEasing::Spring && next.easing == AnimationEasing::Spring;
-        for mut old in self.windows {
-            if !old.leased && !old.deferred {
-                continue;
-            }
-            if let Some(window) = next.windows.iter_mut().find(|w| w.wid == old.wid) {
-                if old.deferred {
-                    window.from = old.from;
-                    window.frame = old.from;
-                    window.slide = None;
-                } else if window.deferred {
-                    old.cancel();
-                    window.from = old.frame;
-                    window.frame = old.frame;
-                } else {
-                    window.leased = true;
-                    window.frame = old.frame;
-                    let unchanged = same_profile && window.to == old.to;
-                    window.slide = window.slide.and(old.slide).filter(|_| unchanged);
-                    if old.slide.is_some() && window.slide.is_none() {
-                        // The app still shows the held size, not the sampled one.
-                        window.from = old.frame;
-                        if unchanged || springs {
-                            let [vx, vy, ..] = old.velocity;
-                            window.velocity = [vx, vy, 0.0, 0.0];
-                        }
-                    } else if unchanged || springs {
-                        window.from = old.from;
-                        window.velocity = old.velocity;
-                    } else {
-                        window.from = old.frame;
-                    }
-                    if unchanged {
-                        window.age = old.age;
-                        window.announced = old.announced && old.txid == window.txid;
-                    }
-                }
-            } else if next.handled_windows.contains(&old.wid) {
-                old.cancel();
-            } else {
-                if !old.deferred && !same_profile {
-                    old.from = old.frame;
-                    old.velocity = [0.0; 4];
-                    old.age = Duration::ZERO;
-                }
-                next.windows.push(old);
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        refresh: Option<Duration>,
+        frames: &mut FrameBatch,
+    ) -> Option<Duration> {
+        if self.is_complete() {
+            return None;
+        }
+        if let Some(wait) = sample_delay(now, self.next_sample, self.interval, refresh) {
+            let end = self.deadline();
+            if now < end {
+                return Some(wait.min(end - now));
             }
         }
-        next.windows.sort_unstable_by_key(|w| w.wid.pid);
-        for window in &mut next.windows {
-            window.begin();
+        if now > self.sampled {
+            self.next_sample = advance_sample(now, self.next_sample, self.interval, refresh);
+            self.send_frame(now, frames);
         }
-        let started = Instant::now();
-        next.started = started;
-        next.sampled = self.sampled;
-        next.next_sample = if self.interval == next.interval {
-            self.next_sample
-        } else {
-            started + fallback_interval(next.interval)
-        };
-        next
+        (!self.is_complete())
+            .then(|| self.next_sample.min(self.deadline()).saturating_duration_since(now))
     }
 
-    pub(super) fn deadline(&self) -> Instant {
+    fn deadline(&self) -> Instant {
         if self.easing == AnimationEasing::Spring {
             return self.next_sample;
         }
@@ -428,7 +448,7 @@ impl Animation {
             TransitionSample::Spring {
                 step: SpringStep::new(dt, self.duration),
                 dt,
-                timeout: spring_timeout(self.duration),
+                timeout: self.duration.saturating_mul(4).max(Duration::from_secs(1)),
             }
         } else {
             TransitionSample::Curve {

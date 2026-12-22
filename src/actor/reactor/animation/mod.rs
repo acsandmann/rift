@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use objc2_app_kit::NSWorkspace;
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use parking_lot::Mutex;
 use tracing::{debug, trace};
 pub use transition::Animation;
@@ -121,15 +121,10 @@ pub enum Message {
 
 #[derive(Debug, Default)]
 pub struct AnimationManager {
-    motions: Vec<Motion>,
+    transition: Option<Animation>,
+    cameras: Vec<CameraAnimation>,
     refresh: Option<Duration>,
     frames: FrameBatch,
-}
-
-#[derive(Debug)]
-enum Motion {
-    Transition(Animation),
-    Viewport(CameraAnimation),
 }
 
 type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
@@ -137,7 +132,7 @@ type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
 /// Reusable presenter-local batches: all motions on a display publish through
 /// one lock/wake per application, and terminal leases follow that publication.
 #[derive(Debug, Default)]
-struct FrameBatch(HashMap<(pid_t, bool), (AppThreadHandle, Vec<Frame>)>);
+struct FrameBatch(HashMap<(pid_t, bool, Option<u64>), (AppThreadHandle, Vec<Frame>)>);
 
 impl FrameBatch {
     fn push(&mut self, handle: &AppThreadHandle, frame: Frame) {
@@ -146,7 +141,11 @@ impl FrameBatch {
         }
         let (actor, pending) = self
             .0
-            .entry((frame.0.pid, handle.constrains_scrolling()))
+            .entry((
+                frame.0.pid,
+                handle.constrains_scrolling(),
+                handle.free_right_edge().map(f64::to_bits),
+            ))
             .or_insert_with(|| (handle.clone(), Vec::new()));
         if !actor.same_actor(handle) || !actor.can_write_frames() {
             *actor = handle.clone();
@@ -167,6 +166,85 @@ struct DisplayPresenter {
     manager: AnimationManager,
     link: DisplayLink,
     fallback_deadline: Instant,
+}
+
+impl DisplayPresenter {
+    fn new(display: u32, wake: Sender<()>, paused: bool) -> Self {
+        let link = if paused {
+            DisplayLink::for_display_paused(display, wake)
+        } else {
+            DisplayLink::for_display(display, wake)
+        };
+        Self {
+            manager: AnimationManager::new(),
+            link,
+            fallback_deadline: Instant::now(),
+        }
+    }
+
+    fn submit(&mut self, mut message: Message, shared: &mut PresenterControl) {
+        let cancelled = shared.sorted_cancelled();
+        self.manager.stop_windows(&cancelled);
+        self.manager.retire();
+        let is_replace = match &mut message {
+            Message::Replace(a) => {
+                a.windows.retain(|w| !shared.cancelled.contains(&w.wid));
+                true
+            }
+            Message::Camera(c) => {
+                c.windows.retain(|w| !shared.cancelled.contains(&w.wid));
+                c.active = !c.windows.is_empty();
+                false
+            }
+            _ => unreachable!(),
+        };
+        if self.manager.refresh.is_none()
+            && let Some(period) = self.link.refresh_period()
+        {
+            self.manager.refresh = Some(period);
+        }
+        let retarget = self.manager.transition.is_some();
+        self.manager.handle_message(message);
+        self.manager.publish_frames(shared, true);
+        self.manager.retire();
+        if !is_replace {
+            self.fallback_deadline = Instant::now();
+        } else if !retarget {
+            self.fallback_deadline =
+                Instant::now() + self.manager.refresh.unwrap_or(FALLBACK_INTERVAL) * 2;
+        }
+    }
+
+    fn step(&mut self, now: Instant, cancelled: &[WindowId], shared: &mut PresenterControl) {
+        self.manager.stop_windows(cancelled);
+        if self.manager.has_work() {
+            let native = self.link.latest();
+            if let Some(sample) = native
+                .map(|(_, target)| target)
+                .or_else(|| (now >= self.fallback_deadline).then_some(now))
+            {
+                let refresh = native
+                    .and_then(|(tick, _)| {
+                        Duration::try_from_secs_f64(tick.target_timestamp - tick.timestamp).ok()
+                    })
+                    .filter(|p| !p.is_zero() && *p <= Duration::from_millis(250));
+                let delay = if native.is_some() {
+                    self.manager.tick_near(sample, Some(refresh.unwrap_or(FALLBACK_INTERVAL)))
+                } else {
+                    self.manager.tick_at(sample)
+                }
+                .unwrap_or(FALLBACK_INTERVAL);
+                self.fallback_deadline = if native.is_some() {
+                    sample + refresh.map_or(delay, |p| p * 3).min(Duration::from_millis(250))
+                } else {
+                    now + delay
+                };
+            }
+            self.manager.publish_frames(shared, false);
+        }
+        self.manager.retire();
+        self.link.set_paused(!self.manager.has_work());
+    }
 }
 
 impl AnimationManager {
@@ -196,10 +274,8 @@ impl AnimationManager {
                                 false
                             });
                             for display in known {
-                                displays.entry(display).or_insert_with(|| DisplayPresenter {
-                                    manager: Self::new(),
-                                    link: DisplayLink::for_display_paused(display, wake.clone()),
-                                    fallback_deadline: Instant::now(),
+                                displays.entry(display).or_insert_with(|| {
+                                    DisplayPresenter::new(display, wake.clone(), true)
                                 });
                             }
                         }
@@ -220,49 +296,19 @@ impl AnimationManager {
                                 shared.frames.remove(wid);
                             }
                         }
-                        mut message => {
+                        message => {
                             let display = match &message {
                                 Message::Replace(a) => a.display,
                                 Message::Camera(c) => c.display,
                                 _ => unreachable!(),
                             };
-                            let entry = displays.entry(display).or_insert_with(|| DisplayPresenter {
-                                manager: Self::new(),
-                                link: DisplayLink::for_display(display, wake.clone()),
-                                fallback_deadline: Instant::now(),
-                            });
                             let mut shared = control.lock();
-                            let cancelled = shared.sorted_cancelled();
-                            entry.manager.stop_windows(&cancelled);
-                            entry.manager.retire();
-                            match &mut message {
-                                Message::Replace(a) => {
-                                    a.windows.retain(|w| !shared.cancelled.contains(&w.wid));
-                                }
-                                Message::Camera(c) => {
-                                    c.windows.retain(|w| !shared.cancelled.contains(&w.wid));
-                                    c.active = !c.windows.is_empty();
-                                }
-                                _ => unreachable!(),
-                            }
-                            if entry.manager.refresh.is_none()
-                                && let Some(period) = entry.link.refresh_period()
-                            {
-                                entry.manager.refresh = Some(period);
-                            }
-                            let is_replace = matches!(&message, Message::Replace(_));
-                            let retarget =
-                                matches!(entry.manager.motions.as_slice(), [Motion::Transition(_)]);
-                            entry.manager.handle_message(message);
-                            entry.manager.publish_frames(&mut shared, true);
-                            entry.manager.retire();
-                            entry.link.set_paused(!entry.manager.has_work());
-                            if !is_replace {
-                                entry.fallback_deadline = Instant::now();
-                            } else if !retarget {
-                                entry.fallback_deadline = Instant::now()
-                                    + entry.manager.refresh.unwrap_or(FALLBACK_INTERVAL) * 2;
-                            }
+                            displays
+                                .entry(display)
+                                .or_insert_with(|| {
+                                    DisplayPresenter::new(display, wake.clone(), false)
+                                })
+                                .submit(message, &mut shared);
                         }
                     }
                 }
@@ -272,87 +318,67 @@ impl AnimationManager {
             let now = Instant::now();
             let mut shared = control.lock();
             let cancelled = shared.sorted_cancelled();
-            for DisplayPresenter {
-                manager,
-                link,
-                fallback_deadline: deadline,
-            } in displays.values_mut()
-            {
-                manager.stop_windows(&cancelled);
-                if manager.has_work() {
-                    let native = link.latest();
-                    if let Some(sample) = native
-                        .map(|(_, target)| target)
-                        .or_else(|| (now >= *deadline).then_some(now))
-                    {
-                        let refresh = native
-                            .and_then(|(tick, _)| {
-                                Duration::try_from_secs_f64(tick.target_timestamp - tick.timestamp)
-                                    .ok()
-                            })
-                            .filter(|p| !p.is_zero() && *p <= Duration::from_millis(250));
-                        let delay = if native.is_some() {
-                            manager.tick_near(sample, Some(refresh.unwrap_or(FALLBACK_INTERVAL)))
-                        } else {
-                            manager.tick_at(sample)
-                        }
-                        .unwrap_or(FALLBACK_INTERVAL);
-                        *deadline = if native.is_some() {
-                            sample
-                                + refresh.map_or(delay, |p| p * 3).min(Duration::from_millis(250))
-                        } else {
-                            now + delay
-                        };
-                    }
-                    manager.publish_frames(&mut shared, false);
-                }
-                manager.retire();
-                link.set_paused(!manager.has_work());
+            for presenter in displays.values_mut() {
+                presenter.step(now, &cancelled, &mut shared);
             }
         }
         for d in displays.values_mut() {
-            for motion in &mut d.manager.motions {
-                match motion {
-                    Motion::Transition(a) => a.finish_all(),
-                    Motion::Viewport(c) => c.stop(),
-                }
-                motion.complete();
+            if let Some(mut a) = d.manager.transition.take() {
+                a.finish_all();
+            }
+            for mut c in d.manager.cameras.drain(..) {
+                c.stop();
+                c.complete();
             }
         }
     }
 
     fn retire(&mut self) {
-        self.motions.retain_mut(|motion| {
-            if motion.has_work() {
+        if self.transition.as_ref().is_some_and(Animation::is_complete)
+            && let Some(mut a) = self.transition.take()
+        {
+            a.end_settled();
+        }
+        self.cameras.retain_mut(|c| {
+            if c.active {
                 return true;
             }
-            motion.complete();
+            c.complete();
             false
         });
     }
 
     fn stop_all(&mut self) {
-        for motion in &mut self.motions {
-            motion.stop();
+        if let Some(a) = &mut self.transition {
+            a.stop();
+        }
+        for c in &mut self.cameras {
+            c.stop();
         }
         self.retire();
     }
 
     fn publish_frames(&self, shared: &mut PresenterControl, initialize: bool) {
-        for motion in &self.motions {
-            match motion {
-                Motion::Transition(a) => a.publish_into(shared, initialize),
-                Motion::Viewport(c) => c.publish_into(shared, initialize),
-            }
+        if let Some(a) = &self.transition {
+            a.publish_into(shared, initialize);
+        }
+        for c in &self.cameras {
+            c.publish_into(shared, initialize);
         }
     }
 
-    fn has_work(&self) -> bool { self.motions.iter().any(Motion::has_work) }
+    fn has_work(&self) -> bool {
+        self.transition.as_ref().is_some_and(|a| !a.is_complete())
+            || self.cameras.iter().any(|c| c.active)
+    }
 
     fn stop_windows(&mut self, windows: &[WindowId]) {
         if !windows.is_empty() {
-            for motion in &mut self.motions {
-                motion.stop_windows(windows);
+            if let Some(a) = &mut self.transition {
+                a.cancel_windows(windows);
+            }
+            for c in &mut self.cameras {
+                c.cancel_windows(windows);
             }
         }
     }
@@ -362,27 +388,20 @@ impl AnimationManager {
         match message {
             Message::Camera(mut camera) => {
                 let old = self
-                    .motions
+                    .cameras
                     .iter()
-                    .position(|m| {
-                        matches!(m, Motion::Viewport(c) if c.identity.space == camera.identity.space)
-                    })
-                    .map(|idx| match self.motions.swap_remove(idx) {
-                        Motion::Viewport(c) => c,
-                        _ => unreachable!(),
-                    });
+                    .position(|c| c.identity.space == camera.identity.space)
+                    .map(|idx| self.cameras.swap_remove(idx));
                 camera.replace(old);
                 let mut windows: Vec<_> = camera.windows.iter().map(|w| w.wid).collect();
                 windows.sort_unstable();
                 self.stop_windows(&windows);
                 camera.begin();
-                self.motions.push(Motion::Viewport(*camera));
+                self.cameras.push(*camera);
             }
             Message::StopCamera(space) => {
-                for motion in &mut self.motions {
-                    if let Motion::Viewport(camera) = motion
-                        && camera.identity.space == space
-                    {
+                for camera in &mut self.cameras {
+                    if camera.identity.space == space {
                         camera.stop();
                     }
                 }
@@ -393,18 +412,9 @@ impl AnimationManager {
                 self.stop_windows(&windows);
             }
             Message::Replace(animation) => {
-                let old = self.motions.iter().position(|m| matches!(m, Motion::Transition(_))).map(
-                    |idx| match self.motions.swap_remove(idx) {
-                        Motion::Transition(a) => a,
-                        _ => unreachable!(),
-                    },
-                );
-                let cold_start = old.is_none();
-                let next = match old {
-                    Some(active) => Some(active.replace_with(animation)),
-                    None => animation.start(),
-                };
-                if let Some(mut next) = next {
+                let previous = self.transition.take();
+                let cold_start = previous.is_none();
+                if let Some(mut next) = animation.activate(previous) {
                     // Publish Frame 1 immediately for `now + lead` (matching
                     // CADisplayLink::targetTimestamp) so a cold display link wakes
                     // without double-stepping.
@@ -420,7 +430,7 @@ impl AnimationManager {
                         self.frames.flush();
                         next.end_settled();
                     }
-                    self.motions.push(Motion::Transition(next));
+                    self.transition = Some(next);
                 }
             }
             _ => unreachable!("runner handles display control"),
@@ -433,17 +443,25 @@ impl AnimationManager {
         if let Some(period) = refresh {
             self.refresh = Some(period);
         }
-        let delay = self
-            .motions
-            .iter_mut()
-            .filter_map(|motion| motion.sample(now, refresh, &mut self.frames))
-            .min();
+        let mut delay =
+            self.transition.as_mut().and_then(|a| a.tick(now, refresh, &mut self.frames));
+        for camera in &mut self.cameras {
+            if let Some(wait) = camera.tick(now, refresh, &mut self.frames) {
+                delay = Some(delay.map_or(wait, |d| d.min(wait)));
+            }
+        }
         self.frames.flush();
-        for motion in &mut self.motions {
-            motion.finish_frame();
+        if let Some(a) = &mut self.transition {
+            a.end_settled();
+        }
+        for camera in &mut self.cameras {
+            if !camera.active {
+                camera.end();
+            }
         }
         if !self.has_work() {
             self.frames.0.clear();
+            return None;
         }
         delay
     }
@@ -618,9 +636,32 @@ impl AnimationManager {
             };
             any_frame_changed = true;
             let idle = write.target().is_none();
+            let free_edge = right_edge
+                .as_ref()
+                .filter(|(_, others)| {
+                    is_active
+                        && !is_floating
+                        && others.iter().all(|other| {
+                            CGRect::new(
+                                CGPoint::new(
+                                    current_frame.origin.x.max(target_frame.origin.x),
+                                    current_frame.origin.y.min(target_frame.origin.y),
+                                ),
+                                CGSize::new(
+                                    current_frame.size.width.max(target_frame.size.width),
+                                    current_frame.size.height.max(target_frame.size.height),
+                                ),
+                            )
+                            .intersection(other)
+                            .area()
+                                == 0.0
+                        })
+                })
+                .map(|(x, _)| *x);
             let handle = app_state
                 .handle
-                .with_scrolling_bounds(bounds.filter(|_| is_active && !is_floating));
+                .with_scrolling_bounds(bounds.filter(|_| is_active && !is_floating))
+                .with_free_right_edge(free_edge);
             let animated = animate_camera
                 && is_active
                 && !write.needs_full_retry()
@@ -794,86 +835,6 @@ impl AnimationManager {
     }
 }
 
-impl Motion {
-    fn stop_windows(&mut self, windows: &[WindowId]) {
-        match self {
-            Self::Transition(a) => a.cancel_windows(windows),
-            Self::Viewport(c) => c.cancel_windows(windows),
-        }
-    }
-
-    fn stop(&mut self) {
-        match self {
-            Self::Transition(a) => a.stop(),
-            Self::Viewport(c) => c.stop(),
-        }
-    }
-
-    fn has_work(&self) -> bool {
-        match self {
-            Self::Transition(a) => !a.is_complete(),
-            Self::Viewport(c) => c.active,
-        }
-    }
-
-    fn sample(
-        &mut self,
-        now: Instant,
-        refresh: Option<Duration>,
-        frames: &mut FrameBatch,
-    ) -> Option<Duration> {
-        match self {
-            Self::Viewport(c) => {
-                let next = c.next_sample.unwrap_or(now);
-                if let Some(wait) = sample_delay(now, next, c.interval, refresh) {
-                    return Some(wait);
-                }
-                let next = advance_sample(now, next, c.interval, refresh);
-                c.next_sample = Some(next);
-                c.sample_into(now, frames);
-                c.active.then(|| next.saturating_duration_since(now))
-            }
-            Self::Transition(a) => {
-                if a.is_complete() {
-                    return None;
-                }
-                if let Some(wait) = sample_delay(now, a.next_sample, a.interval, refresh) {
-                    let end = a.deadline();
-                    if now < end {
-                        return Some(wait.min(end - now));
-                    }
-                }
-                if now > a.sampled {
-                    a.next_sample = advance_sample(now, a.next_sample, a.interval, refresh);
-                    a.send_frame(now, frames);
-                }
-                (!a.is_complete())
-                    .then(|| a.next_sample.min(a.deadline()).saturating_duration_since(now))
-            }
-        }
-    }
-
-    fn finish_frame(&mut self) {
-        match self {
-            Self::Transition(a) => a.end_settled(),
-            Self::Viewport(c) if !c.active => c.end(),
-            _ => {}
-        }
-    }
-
-    fn complete(&mut self) {
-        match self {
-            Self::Transition(a) => a.end_settled(),
-            Self::Viewport(c) => {
-                c.publish_state(Instant::now());
-                if let Some(events) = c.events.take() {
-                    events.send(super::Event::CameraFinished);
-                }
-            }
-        }
-    }
-}
-
 fn reduce_motion_enabled() -> bool {
     !cfg!(test) && NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
@@ -1026,22 +987,13 @@ mod tests {
     }
 
     fn transition_state(manager: &AnimationManager) -> Option<&Animation> {
-        manager.motions.iter().find_map(|m| match m {
-            Motion::Transition(a) if !a.is_complete() && !a.is_empty() => Some(a),
-            _ => None,
-        })
+        manager.transition.as_ref().filter(|a| !a.is_complete() && !a.is_empty())
     }
     fn active_mut(manager: &mut AnimationManager) -> Option<&mut Animation> {
-        manager.motions.iter_mut().find_map(|m| match m {
-            Motion::Transition(a) => Some(a),
-            _ => None,
-        })
+        manager.transition.as_mut()
     }
     fn camera_mut(manager: &mut AnimationManager) -> Option<&mut CameraAnimation> {
-        manager.motions.iter_mut().find_map(|m| match m {
-            Motion::Viewport(c) => Some(c),
-            _ => None,
-        })
+        manager.cameras.first_mut()
     }
 
     #[test]
@@ -1327,7 +1279,6 @@ mod tests {
                             handle: handle.clone(),
                             wid,
                             wsid: None,
-                            from: frame,
                             to: world,
                             fixed,
                             announced: false,
@@ -1380,7 +1331,7 @@ mod tests {
         system.commit_presented_viewport(layout, &state.lock().viewport);
         manager.publish_frames(&mut control, false);
         manager.retire();
-        assert!(manager.motions.is_empty());
+        assert!(manager.cameras.is_empty());
 
         // The completed animation parked the first window at -1000. macOS
         // reports it 40 points farther right. A click in the selected window
@@ -1411,9 +1362,7 @@ mod tests {
 
         // Reorders commit immediately, but both windows start at their last
         // publication, including when another reorder interrupts the swap.
-        let Motion::Viewport(mut old) = manager.motions.pop().unwrap() else {
-            panic!("viewport");
-        };
+        let mut old = manager.cameras.pop().unwrap();
         for direction in [Direction::Left, Direction::Right] {
             let before: Vec<_> = old.windows.iter().map(|w| (w.wid, w.frame)).collect();
             assert!(
@@ -1459,10 +1408,10 @@ mod tests {
             );
             assert!(!window.leased);
         }
-        manager.motions.push(Motion::Viewport(old));
+        manager.cameras.push(old);
         manager.publish_frames(&mut control, false);
         manager.retire();
-        assert!(manager.motions.is_empty());
+        assert!(manager.cameras.is_empty());
         let before: Vec<_> =
             control.frames.iter().map(|(wid, (_, frame))| (*wid, *frame)).collect();
         assert!(
@@ -1598,7 +1547,6 @@ mod tests {
                 handle: handle.clone(),
                 wid,
                 wsid: Some(wsid),
-                from: rect(0.0, 0.0, 10.0, 10.0),
                 to: base_frame,
                 fixed: false,
                 announced: false,
@@ -1709,7 +1657,6 @@ mod tests {
                 handle,
                 wid,
                 wsid: None,
-                from: dragged,
                 to: base_frame,
                 fixed: false,
                 announced: false,
@@ -1735,10 +1682,7 @@ mod tests {
 
         // A completed camera must wake semantic reconciliation and leave the
         // presenter even when no new reactor command arrives.
-        let idx = manager.motions.iter().position(|m| matches!(m, Motion::Viewport(_))).unwrap();
-        let Motion::Viewport(mut camera) = manager.motions.swap_remove(idx) else {
-            panic!("viewport");
-        };
+        let mut camera = manager.cameras.swap_remove(0);
         // Removing completed cameras must not make the next focus jump instant.
         system.scroll_by_delta(layout, 1.0);
         camera.presentation = system.presentation(layout).unwrap().0;
@@ -1894,7 +1838,8 @@ mod tests {
             };
             let window = camera.windows.iter().find(|w| w.wid == wid).unwrap();
             assert_eq!(
-                window.frame, window.from,
+                window.frame,
+                reactor.windows.window(wid).unwrap().frame_monotonic,
                 "start from the destination transfer frame"
             );
             assert!(window.frame.origin.y >= screens[target].origin.y);
@@ -2526,6 +2471,7 @@ mod tests {
                 {
                     assert!(!set_size, "pure move must never emit set_size");
                     assert_eq!(frame.size, CGSize::new(500.0, 400.0));
+                    assert_eq!(frame.origin.x.fract(), 0.0, "pure move origin must round");
                 }
             }
             if let Some(active) = transition_state(&manager) {
@@ -2597,46 +2543,6 @@ mod tests {
             (actual_x - expected_x).abs() < 1e-6,
             "cold start must not double-step on first display tick: actual={actual_x}, expected={expected_x}"
         );
-    }
-
-    #[test]
-    fn spring_pure_moves_align_to_whole_points_without_resizing() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let wid = WindowId::new(1, 1);
-        let from = rect(0.0, 0.0, 500.0, 400.0);
-        let to = rect(120.0, 0.0, 500.0, 400.0);
-        let refresh = Duration::from_secs_f64(1.0 / 120.0);
-
-        let mut anim = Animation::new(0.0, 0.3, AnimationEasing::Spring);
-        anim.add_window(&handle, wid, from, to, TransactionId::default());
-
-        let mut manager = AnimationManager::new();
-        manager.refresh = Some(refresh);
-        manager.handle_message(Message::Replace(anim));
-
-        let mut now = transition_state(&manager).unwrap().sampled;
-        let mut frames_seen = 0;
-        for _ in 0..60 {
-            for observed in collect_requests(&mut rx) {
-                if let Observed::Frame { frame, set_size, .. } = observed {
-                    assert!(!set_size, "pure move must never emit set_size");
-                    assert_eq!(frame.size, from.size);
-                    assert_eq!(
-                        frame.origin.x.fract(),
-                        0.0,
-                        "pure move origin must round to whole points: {frame:?}"
-                    );
-                    frames_seen += 1;
-                }
-            }
-            if !manager.has_work() {
-                break;
-            }
-            now += refresh;
-            manager.tick_near(now, Some(refresh));
-        }
-        assert!(frames_seen > 1, "expected multiple move frames");
-        assert!(!manager.has_work());
     }
 
     #[test]
@@ -2735,7 +2641,15 @@ mod tests {
         let refresh = Duration::from_secs_f64(1.0 / 120.0);
         let mut now = transition_state(&manager).unwrap().sampled;
         let mut observed = collect_requests(&mut rx);
+        let mut ticks = 0;
         while manager.has_work() {
+            ticks += 1;
+            if ticks == 3 {
+                // Same-target retarget while non-idle (no slide set on incoming) must keep sliding.
+                let mut same = Animation::new(0.0, 0.18, AnimationEasing::Spring);
+                same.add_window(&handle, front, trimmed, trimmed, TransactionId::default());
+                manager.handle_message(Message::Replace(same));
+            }
             now += refresh;
             manager.tick_near(now, Some(refresh));
             observed.extend(collect_requests(&mut rx));
