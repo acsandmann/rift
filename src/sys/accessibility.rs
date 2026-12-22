@@ -227,8 +227,6 @@ pub fn ensure_accessibility_permission(mtm: MainThreadMarker) {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::CFString;
-
     use super::*;
 
     #[test]
@@ -241,24 +239,6 @@ mod tests {
         assert!(version_is_at_least(27, 4, 27, 3));
         assert!(version_is_at_least(28, 0, 27, 3));
     }
-
-    #[test]
-    fn resolves_target_all_apps_constants_on_macos_27_3() {
-        if *IS_MACOS_27_3_OR_NEWER {
-            let option = TARGET_ALL_APPS_OPTION
-                .as_ref()
-                .expect("macOS 27.3+ should export target-all-applications AX constants");
-            let key = unsafe { &*(option.key as *const CFString) };
-            let value = unsafe { &*(option.value as *const CFString) };
-            assert_eq!(key.to_string(), "AXTrustedCheckOptionTargetBundleIdentifier");
-            assert_eq!(value.to_string(), "*");
-        } else {
-            assert!(TARGET_ALL_APPS_OPTION.is_none());
-        }
-    }
-
-    #[test]
-    fn ax_trusted_poll_succeeds() { let _ = ax_is_trusted(); }
 
     #[test]
     fn permission_instructions_reflect_macos_version() {

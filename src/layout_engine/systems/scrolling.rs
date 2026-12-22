@@ -713,6 +713,7 @@ struct Camera {
     transient_restore: Option<ViewBookmark>,
     fullscreen_restore: Option<ViewBookmark>,
     restored_view: Option<ViewBookmark>,
+    fullscreen_transition: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -1520,11 +1521,16 @@ impl ScrollingLayoutSystem {
     }
 
     pub(crate) fn finish_viewport(&mut self, layout: LayoutId) {
-        if let Some(state) = self.layouts.get_mut(layout)
-            && state.geometry.is_some()
-        {
-            state.camera.viewport.finish();
+        if let Some(state) = self.layouts.get_mut(layout) {
+            state.camera.fullscreen_transition = false;
+            if state.geometry.is_some() {
+                state.camera.viewport.finish();
+            }
         }
+    }
+
+    pub(crate) fn has_fullscreen_transition(&self, layout: LayoutId) -> bool {
+        self.layouts.get(layout).is_some_and(|state| state.camera.fullscreen_transition)
     }
 
     pub(crate) fn presentation(
@@ -1556,6 +1562,7 @@ impl ScrollingLayoutSystem {
 
     pub(crate) fn commit_presented_viewport(&mut self, layout: LayoutId, p: &PresentedViewport) {
         if let Some(state) = self.layouts.get_mut(layout) {
+            state.camera.fullscreen_transition = false;
             state.camera.viewport = if p.gesturing {
                 Viewport::Gesture(p.offset)
             } else if p.offset != p.target {
@@ -1607,6 +1614,7 @@ impl ScrollingLayoutSystem {
         }
         let state = &mut self.layouts[layout];
         state.camera.transient_restore = None;
+        state.camera.fullscreen_transition = false;
         if matches!(state.camera.viewport, Viewport::Gesture(_)) {
             return false;
         }
@@ -1884,6 +1892,7 @@ impl ScrollingLayoutSystem {
                 state.camera.viewport.set_target(column.world_x);
             }
         }
+        state.camera.fullscreen_transition = true;
         vec![wid]
     }
 }
@@ -2173,6 +2182,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
                 if state.arrangement.fullscreen.remove(&window).is_none() {
                     return EditResult::Unchanged;
                 }
+                state.camera.fullscreen_transition = true;
                 let active = state.arrangement.active_column;
                 if state.camera.fullscreen_restore.is_some()
                     && state.restore_fullscreen_view()

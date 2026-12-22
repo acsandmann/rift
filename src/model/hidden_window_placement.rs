@@ -47,15 +47,6 @@ impl ScrollingDisplayBounds {
         Some(bounds)
     }
 
-    /// Growing at the old origin hides the extra width beyond a free edge
-    /// until the window moves left, keeping the visible right column in place.
-    pub(crate) fn can_grow_left(self, current: CGRect, target: CGRect) -> bool {
-        !self.right
-            && target.origin.x < current.origin.x
-            && target.max().x >= current.max().x
-            && current.origin.x + target.size.width > self.screen.max().x
-    }
-
     pub(crate) fn pre_resize_origin(
         self,
         current: CGRect,

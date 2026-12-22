@@ -466,20 +466,32 @@ impl Reactor {
                 }
             }
         }
+        let mut occluded = Vec::new();
         for update in inline.iter_mut().flatten().chain(&mut rest) {
             if update.frames.is_empty() {
                 continue;
             }
-            let changed = AnimationManager::apply_layout(
+            let changed = AnimationManager::apply_layout_with_occluded(
                 self,
                 update.space,
                 &update.frames[update.placed..],
                 update.presentation,
                 skip_wid,
                 update.bounds,
+                &mut occluded,
             );
             any_frame_changed |= changed;
             update.change.layout_changed |= changed && update.presentation != Presentation::Force;
+        }
+        // Raising a window hidden behind the focused one would flash it in front.
+        if !occluded.is_empty()
+            && let Some(focus) = &mut changes.focus
+            && let Some((focused, _)) = focus.focus_window
+        {
+            for batch in &mut focus.raise_windows {
+                batch.retain(|wid| !occluded.contains(&(focused, *wid)));
+            }
+            focus.raise_windows.retain(|batch| !batch.is_empty());
         }
 
         let active_space = publish_stacks.then(|| self.workspace_command_space()).flatten();

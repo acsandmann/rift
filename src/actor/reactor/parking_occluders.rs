@@ -90,6 +90,10 @@ impl ParkingOccluders {
         self.physical.get(&screen.id).copied().unwrap_or(screen.frame)
     }
 
+    pub(super) fn known_physical_bounds(&self, id: ScreenId) -> Option<CGRect> {
+        self.physical.get(&id).copied()
+    }
+
     pub(super) fn is_parked(
         &self,
         screen: &ScreenInfo,
