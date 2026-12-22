@@ -1078,7 +1078,7 @@ pub enum WorkspaceDisplayStyle {
     Text,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default, ConfigEnum)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Hash, Clone, Copy, Default, ConfigEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum TextIndicatorStyle {
     #[default]

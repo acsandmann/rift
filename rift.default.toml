@@ -248,8 +248,7 @@ active_label = "index"
 # options are "layout" (layout previews), "label" (i3-style), or "text" (current workspace only)
 # "text" follows the active menu bar and ignores mode, show_empty, and current_display_only
 display_style = "layout"
-# show the current workspace label or symbol in Text style as "plain" or "badge"
-# long names that cannot fit a badge use the plain title
+# show the current workspace in Text style as "plain" or "badge"
 # text_indicator_style = "plain"
 # add brackets (e.g. "[2]") around fullscreen workspace indicators
 show_fullscreen_indicator = false

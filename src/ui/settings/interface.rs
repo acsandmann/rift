@@ -19,7 +19,7 @@ use super::interface_preview::StackPreview;
 use super::*;
 use crate::common::config::*;
 use crate::sys::hotkey::Hotkey;
-use crate::ui::menu_bar::{MenuBarPreview, TextIndicatorImages};
+use crate::ui::menu_bar::{MenuBarPreview, text_indicator_image};
 
 fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
     let ui = f.ui;
@@ -33,20 +33,18 @@ fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
     preview.add(label.clone());
     let show = {
         let (selected, binding, style) = (selected.clone(), binding.clone(), style.clone());
-        let images = Rc::new(RefCell::new(TextIndicatorImages::default()));
-        move |name: &str, symbol: Option<&str>| {
+        move |name: &str, value: &str| {
             selected.replace(name.to_owned());
-            let mut images = images.borrow_mut();
-            let image = images.image(name, symbol, style.get());
+            let image = text_indicator_image(name, Some(value), style.get());
             let view = icon.ns_image_view();
-            view.setImage(image);
-            let has_image = image.is_some();
-            let accessibility_label = has_image.then(|| NSString::from_str(name));
-            view.setAccessibilityLabel(accessibility_label.as_deref());
-            view.setAccessibilityElement(has_image);
-            icon.set_hidden(!has_image);
-            label.set_hidden(has_image && !binding.get());
-            match (has_image, binding.get()) {
+            view.setImage(image.as_deref());
+            view.setAccessibilityLabel(
+                image.is_some().then(|| NSString::from_str(name)).as_deref(),
+            );
+            view.setAccessibilityElement(image.is_some());
+            icon.set_hidden(image.is_none());
+            label.set_hidden(image.is_some() && !binding.get());
+            match (image.is_some(), binding.get()) {
                 (true, _) => label.set_text("resize"),
                 (false, true) => label.set_text(&format!("{name} · resize")),
                 (false, false) => label.set_text(name),
@@ -83,7 +81,7 @@ fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
                 let picker = Rc::new(SymbolPicker::new(&ui).reset_title("Use Name").on_change(
                     move |value| {
                         let key = target.clone();
-                        preview(&key, value.as_deref());
+                        preview(&key, value.as_deref().unwrap_or_default());
                         Model::submit(
                             &model,
                             Box::new(move |s| {
@@ -119,7 +117,10 @@ fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
         style.set(settings.text_indicator_style);
         let active = names.iter().find(|n| **n == *selected.borrow()).or_else(|| names.first());
         if let Some(name) = active {
-            show(name, settings.workspace_symbols.get(name).map(String::as_str));
+            show(
+                name,
+                settings.workspace_symbols.get(name).map_or("", String::as_str),
+            );
         }
     });
     host

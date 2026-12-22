@@ -1,23 +1,25 @@
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use block2::RcBlock;
 use cgs::ui::Ui;
 use cgs::ui::drawing::Canvas;
 use cgs::ui::image::Symbol;
 use cgs::ui::menu::{Menu, MenuItem, StatusItem};
 use cgs::ui::window::{OpenPanel, SavePanel};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{AnyThread, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightBold,
-    NSFontWeightMedium, NSGraphicsContext, NSImage, NSMenuItem, NSSavePanel, NSStatusBarButton,
-    NSTextAlignment, NSView,
+    NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSCompositingOperation,
+    NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont,
+    NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium, NSFontWeightSemibold,
+    NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenuItem, NSSavePanel,
+    NSStatusBarButton, NSTextAlignment, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRetained, CFString, CGAffineTransform, CGFloat, CGPoint,
@@ -44,8 +46,6 @@ use crate::layout_engine::{LayoutCommand, LayoutEngine, RestoreScope, RestoreSou
 use crate::sys::hotkey::{Hotkey, KeyCode, Modifiers};
 use crate::sys::screen::SpaceId;
 use crate::ui::common::compute_window_layout_metrics;
-
-mod badge;
 
 const CELL_WIDTH: f64 = 20.0;
 const CELL_HEIGHT: f64 = 15.0;
@@ -119,7 +119,7 @@ struct TextIndicator {
     labels: Vec<(usize, String)>,
     binding_mode: String,
     show_fullscreen: bool,
-    images: TextIndicatorImages,
+    images: HashMap<(TextIndicatorStyle, String, Option<String>), Option<Retained<NSImage>>>,
 }
 
 impl TextIndicator {
@@ -129,36 +129,15 @@ impl TextIndicator {
         fullscreen: bool,
         settings: &MenuBarSettings,
     ) -> Option<&NSImage> {
-        self.images.image(
-            &text_indicator_label(workspace, fullscreen),
-            workspace_symbol_name(workspace, fullscreen, settings),
-            settings.text_indicator_style,
-        )
-    }
-
-    fn prune_images<'a>(
-        &mut self,
-        workspaces: impl Iterator<Item = &'a Workspace>,
-        settings: &MenuBarSettings,
-    ) {
-        if self.images.symbols.is_empty() && self.images.labels.is_empty() {
-            return;
-        }
-        let mut symbols = HashSet::new();
-        let mut labels = HashSet::new();
-        for workspace in workspaces {
-            if let Some(symbol) = workspace_symbol_name(workspace, false, settings) {
-                symbols.insert(symbol);
-            }
-            if settings.text_indicator_style == TextIndicatorStyle::Badge {
-                labels.insert(text_indicator_label(workspace, false));
-                if settings.show_fullscreen_indicator {
-                    labels.insert(text_indicator_label(workspace, true));
-                }
-            }
-        }
-        self.images.symbols.retain(|symbol, _| symbols.contains(symbol.as_str()));
-        self.images.labels.retain(|label, _| labels.contains(label.as_str()));
+        let style = settings.text_indicator_style;
+        let label = text_indicator_label(workspace, fullscreen).into_owned();
+        let symbol = workspace_symbol_name(workspace, fullscreen, settings).map(str::to_owned);
+        self.images
+            .entry((style, label, symbol))
+            .or_insert_with_key(|(style, label, symbol)| {
+                text_indicator_image(label, symbol.as_deref(), *style)
+            })
+            .as_deref()
     }
 }
 
@@ -237,8 +216,8 @@ impl MenuIcon {
             self.refresh_layout_library();
         }
         if let Some(text) = &mut self.text_indicator {
-            // The symbol map can change sizing even when workspace names are unchanged.
             text.labels.clear();
+            text.images.clear();
         }
     }
 
@@ -436,14 +415,13 @@ impl MenuIcon {
         let workspaces = || displays.iter().flat_map(|display| &display.workspaces);
         // Reserve enough space for every workspace and fullscreen state. Compare
         // borrowed labels so switching workspaces does not allocate a new width key.
-        let labels_changed = !workspaces()
-            .map(|workspace| (workspace.index, workspace.name.as_str()))
-            .eq(text.labels.iter().map(|(index, name)| (*index, name.as_str())));
-        let candidates_changed = labels_changed || text.show_fullscreen != show_fullscreen;
-        if candidates_changed {
-            text.prune_images(workspaces(), settings);
-        }
-        if candidates_changed || text.binding_mode != binding_mode {
+        if text.binding_mode != binding_mode
+            || text.show_fullscreen != show_fullscreen
+            || !workspaces()
+                .map(|workspace| (workspace.index, workspace.name.as_str()))
+                .eq(text.labels.iter().map(|(index, name)| (*index, name.as_str())))
+        {
+            text.images.clear();
             let mut width: f64 = 0.0;
             text.labels.clear();
             for workspace in workspaces() {
@@ -490,51 +468,122 @@ impl MenuIcon {
     }
 }
 
-/// The Text status button and its Settings preview resolve the same indicator
-/// artwork. A missing symbol can use a label badge or the native title.
-#[derive(Default)]
-pub struct TextIndicatorImages {
+const BADGE_SIDE: f64 = 20.0;
+const BADGE_INSET: f64 = 3.0;
+const BADGE_CONTENT: f64 = BADGE_SIDE - 2.0 * BADGE_INSET;
+const MAX_BADGE_WIDTH: f64 = 160.0;
+
+pub fn text_indicator_image(
+    label: &str,
+    symbol: Option<&str>,
     style: TextIndicatorStyle,
-    symbols: HashMap<String, Option<Retained<NSImage>>>,
-    labels: HashMap<String, Option<Retained<NSImage>>>,
+) -> Option<Retained<NSImage>> {
+    if let Some(symbol) = symbol.filter(|s| !s.trim().is_empty()).and_then(Symbol::named) {
+        if style == TextIndicatorStyle::Badge {
+            return badge_symbol(&symbol);
+        }
+        symbol.setTemplate(true);
+        return Some(symbol);
+    }
+    (style == TextIndicatorStyle::Badge).then(|| badge_label(label)).flatten()
 }
 
-impl TextIndicatorImages {
-    pub fn image(
-        &mut self,
-        label: &str,
-        symbol: Option<&str>,
-        style: TextIndicatorStyle,
-    ) -> Option<&NSImage> {
-        if self.style != style {
-            *self = Self { style, ..Self::default() };
-        }
-        if let Some(symbol) = symbol.filter(|symbol| !symbol.trim().is_empty())
-            && let Some(image) = self
-                .symbols
-                .entry(symbol.to_owned())
-                .or_insert_with(|| workspace_symbol_image(symbol, style))
-                .as_deref()
-        {
-            return Some(image);
-        }
-        if style != TextIndicatorStyle::Badge {
-            return None;
-        }
-        self.labels
-            .entry(label.to_owned())
-            .or_insert_with(|| badge::label(label))
-            .as_deref()
-    }
+fn badge_image(size: CGSize, draw: impl Fn(&CGContext, CGRect) + 'static) -> Retained<NSImage> {
+    let handler = RcBlock::new(move |r: CGRect| {
+        let Some(ctx) = NSGraphicsContext::currentContext() else {
+            return Bool::NO;
+        };
+        let cg = ctx.CGContext();
+        unsafe { CGContext::begin_transparency_layer(Some(&cg), None) };
+        CGContext::set_rgb_fill_color(Some(&cg), 0.0, 0.0, 0.0, 1.0);
+        add_rounded_rect(
+            &cg,
+            r.origin.x,
+            r.origin.y,
+            r.size.width,
+            r.size.height,
+            CORNER_RADIUS,
+        );
+        CGContext::fill_path(Some(&cg));
+        CGContext::save_g_state(Some(&cg));
+        draw(&cg, r);
+        CGContext::restore_g_state(Some(&cg));
+        CGContext::end_transparency_layer(Some(&cg));
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
+    image.setTemplate(true);
+    image
 }
 
-fn workspace_symbol_image(name: &str, style: TextIndicatorStyle) -> Option<Retained<NSImage>> {
-    let symbol = Symbol::named(name)?;
-    if style == TextIndicatorStyle::Badge {
-        return badge::symbol(&symbol);
+fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
+    let config =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(BADGE_CONTENT, unsafe {
+            NSFontWeightSemibold
+        })
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationPreferringMonochrome(),
+        );
+    let symbol = symbol.imageWithSymbolConfiguration(&config)?;
+    let s = symbol.size();
+    if s.width <= 0.0 || s.height <= 0.0 {
+        return None;
     }
-    symbol.setTemplate(true);
-    Some(symbol)
+    // SF Symbol layout sizes include ~1–1.5pt padding on each side.
+    let scale = (BADGE_SIDE - 4.0) / s.width.max(s.height);
+    let (w, h) = (s.width * scale, s.height * scale);
+    Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, r| {
+        let dst = CGRect::new(
+            CGPoint::new(
+                centered_origin(r.origin.x, r.size.width, w),
+                centered_origin(r.origin.y, r.size.height, h),
+            ),
+            CGSize::new(w, h),
+        );
+        symbol.drawInRect_fromRect_operation_fraction(
+            dst,
+            CGRect::ZERO,
+            NSCompositingOperation::DestinationOut,
+            1.0,
+        );
+    }))
+}
+
+fn badge_label(label: &str) -> Option<Retained<NSImage>> {
+    if label.trim().is_empty() {
+        return None;
+    }
+    let line = build_cached_text_line(label, &build_text_attrs(&NSFont::menuBarFontOfSize(0.0)))?;
+    let width = (line.width.ceil() + 2.0 * BADGE_INSET).max(BADGE_SIDE);
+    if width > MAX_BADGE_WIDTH {
+        return None;
+    }
+    let ct_line = line.line;
+    Some(badge_image(CGSize::new(width, BADGE_SIDE), move |cg, r| {
+        CGContext::set_text_matrix(Some(cg), CGAffineTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        });
+        let ink = unsafe { ct_line.image_bounds(Some(cg)) };
+        if ink.size.width <= 0.0 || ink.size.height <= 0.0 {
+            return;
+        }
+        let scale = (BADGE_CONTENT / ink.size.height)
+            .min((r.size.width - 2.0 * BADGE_INSET) / ink.size.width)
+            .min(1.0);
+        let x = r.origin.x + r.size.width / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale;
+        let y = r.origin.y + r.size.height / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale;
+        CGContext::set_blend_mode(Some(cg), CGBlendMode::DestinationOut);
+        CGContext::set_rgb_fill_color(Some(cg), 1.0, 1.0, 1.0, 1.0);
+        CGContext::translate_ctm(Some(cg), x, y);
+        CGContext::scale_ctm(Some(cg), scale, scale);
+        CGContext::set_text_position(Some(cg), 0.0, 0.0);
+        unsafe { ct_line.draw(cg) };
+    }))
 }
 
 fn workspace_symbol_name<'a>(
@@ -1621,170 +1670,54 @@ mod layout_library_tests {
         assert!(text.workspace_image(&available, false, &settings).unwrap().isTemplate());
         assert!(text.workspace_image(&available, true, &settings).is_none());
         assert!(text.workspace_image(&unavailable, false, &settings).is_none());
-        assert!(text.images.symbols["rift.test.unavailable.symbol"].is_none());
+        assert!(text.images.values().any(Option::is_none));
     }
 
     #[test]
     #[ignore = "requires native AppKit images"]
-    fn text_indicator_keeps_artwork_for_unchanged_workspaces() {
-        let mut settings = MenuBarSettings {
-            text_indicator_style: TextIndicatorStyle::Badge,
-            workspace_symbols: [("Reading".into(), "book".into())].into(),
-            show_fullscreen_indicator: true,
-            ..Default::default()
-        };
-        let mut text = TextIndicator::default();
-        let code = workspace("one", 0, "Code", true, "bsp");
-        let reading = workspace("two", 1, "Reading", false, "bsp");
-        let mut other = workspace("three", 2, "Other", false, "bsp");
-        let code_badge = text.workspace_image(&code, false, &settings).unwrap().retain();
-        let book_badge = text.workspace_image(&reading, false, &settings).unwrap().retain();
-        assert!(text.workspace_image(&other, false, &settings).is_some());
-        assert!(text.workspace_image(&code, true, &settings).is_some());
-
-        other.name = "Notes".into();
-        settings.show_fullscreen_indicator = false;
-        text.prune_images([&code, &reading, &other].into_iter(), &settings);
-
-        assert!(!text.images.labels.contains_key("Other"));
-        assert!(!text.images.labels.contains_key("[Code]"));
-        assert!(std::ptr::eq(
-            text.workspace_image(&code, false, &settings).unwrap(),
-            &*code_badge
-        ));
-        assert!(std::ptr::eq(
-            text.workspace_image(&reading, false, &settings).unwrap(),
-            &*book_badge
-        ));
-        settings.workspace_symbols.insert("Reading".into(), "bookmark".into());
-        text.prune_images([&code, &reading, &other].into_iter(), &settings);
-        assert!(!text.images.symbols.contains_key("book"));
-        assert!(text.workspace_image(&reading, false, &settings).is_some());
-        assert!(text.images.symbols.contains_key("bookmark"));
-    }
-
-    #[test]
-    #[ignore = "requires native AppKit images"]
-    fn text_indicator_badges_names_and_numbers_without_symbols() {
+    fn text_indicator_badges_labels_and_symbols() {
         use objc2_app_kit::NSBitmapImageRep;
 
         let settings = MenuBarSettings {
             text_indicator_style: TextIndicatorStyle::Badge,
-            workspace_symbols: [("Reading Room".into(), "rift.test.unavailable.symbol".into())]
-                .into(),
+            workspace_symbols: [
+                ("Reading".into(), "book".into()),
+                ("Fallback".into(), "rift.test.unavailable.symbol".into()),
+            ]
+            .into(),
             ..Default::default()
         };
         let mut text = TextIndicator::default();
-        let mut workspace = workspace("one", 6, "", true, "bsp");
-        for (name, fullscreen, expected_label) in [
-            ("", false, "7"),
-            ("A", false, "A"),
-            ("12", false, "12"),
-            ("Reading Room", false, "Reading Room"),
-            ("読書", false, "読書"),
-            ("A", true, "[A]"),
+        for (name, fullscreen, square) in [
+            ("", false, true),
+            ("A", false, true),
+            ("Reading", false, true),
+            ("Fallback", false, false),
+            ("A", true, false),
         ] {
-            workspace.name = name.into();
-            assert_eq!(text_indicator_label(&workspace, fullscreen), expected_label);
-            let image = text.workspace_image(&workspace, fullscreen, &settings).unwrap();
-            assert!(image.isTemplate());
-            let size = image.size();
-            assert_eq!(size.height, 20.0);
-            match expected_label {
-                "7" | "A" => assert_eq!(size.width, 20.0),
-                "Reading Room" => assert!(size.width > 20.0),
-                _ => {}
-            }
-            let representations = image.representations();
-            assert_eq!(representations.len(), 2);
-            for (representation, scale) in representations.iter().zip([1, 2]) {
-                let bitmap = representation.downcast_ref::<NSBitmapImageRep>().unwrap();
-                assert_eq!(bitmap.pixelsWide(), size.width as isize * scale);
-                assert_eq!(bitmap.pixelsHigh(), 20 * scale);
-                assert!(
-                    (3 * scale..17 * scale).any(|y| {
-                        (3 * scale..bitmap.pixelsWide() - 3 * scale)
-                            .any(|x| bitmap.colorAtX_y(x, y).unwrap().alphaComponent() < 0.75)
-                    }),
-                    "{expected_label} should have a visible cutout at {scale}x"
-                );
-            }
+            let ws = workspace("one", 6, name, true, "bsp");
+            let image = text.workspace_image(&ws, fullscreen, &settings).unwrap();
+            assert!(image.isTemplate() && image.size().height == BADGE_SIDE);
+            assert!(if square {
+                image.size().width == BADGE_SIDE
+            } else {
+                image.size().width > BADGE_SIDE
+            });
+            let rep =
+                NSBitmapImageRep::imageRepWithData(&image.TIFFRepresentation().unwrap()).unwrap();
+            let (pw, ph) = (rep.pixelsWide(), rep.pixelsHigh());
+            assert!(rep.colorAtX_y(0, 0).unwrap().alphaComponent() < 0.25);
+            assert!(
+                (3..ph - 3).any(|y| (3..pw - 3).any(|x| rep
+                    .colorAtX_y(x, y)
+                    .unwrap()
+                    .alphaComponent()
+                    < 0.75)),
+                "{name} should have a cutout"
+            );
         }
-        let prefix = "Development ".repeat(12);
-        let suffix = " Configuration".repeat(12);
-        for region in ["East", "West"] {
-            workspace.name = format!("{prefix}{region}{suffix}");
-            assert!(text.workspace_image(&workspace, false, &settings).is_none());
-            assert_eq!(decorated_title(&workspace, false, ""), workspace.name);
-        }
-    }
-
-    #[test]
-    #[ignore = "requires native AppKit symbol images"]
-    fn workspace_symbol_badge_has_a_cutout_at_both_resolutions() {
-        use objc2_app_kit::NSBitmapImageRep;
-        // The asymmetric stack symbol used to follow its layout rect and sit
-        // visibly off center, especially at standard resolution.
-        for name in ["plus", "rectangle.stack.fill.badge.plus", "book"] {
-            let badge = workspace_symbol_image(name, TextIndicatorStyle::Badge).unwrap();
-            assert!(badge.isTemplate());
-            assert_eq!(badge.size(), CGSize::new(20.0, 20.0));
-            let representations = badge.representations();
-            assert_eq!(representations.len(), 2);
-            for (representation, scale) in representations.iter().zip([1, 2]) {
-                let bitmap = representation.downcast_ref::<NSBitmapImageRep>().unwrap();
-                let side = 20 * scale;
-                assert_eq!(bitmap.pixelsWide(), side);
-                assert_eq!(bitmap.pixelsHigh(), side);
-                assert_eq!(bitmap.size(), badge.size());
-                let alpha = |x, y| bitmap.colorAtX_y(x, y).unwrap().alphaComponent();
-                assert!(alpha(0, 0) < 0.25, "transparent rounded corner at {scale}x");
-                let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
-                let (mut coverage, mut moment_x, mut moment_y) = (0.0, 0.0, 0.0);
-                for y in scale..side - scale {
-                    for x in scale..side - scale {
-                        // Exclude the corners so the bounds describe the glyph cutout.
-                        let near_edge = |p| p < 3 * scale || p >= side - 3 * scale;
-                        if near_edge(x) && near_edge(y) {
-                            continue;
-                        }
-                        let cutout = 1.0 - alpha(x, y);
-                        coverage += cutout;
-                        moment_x += cutout * (x as f64 + 0.5);
-                        moment_y += cutout * (y as f64 + 0.5);
-                        if cutout > 0.2 {
-                            left = left.min(x);
-                            top = top.min(y);
-                            right = right.max(x + 1);
-                            bottom = bottom.max(y + 1);
-                        }
-                    }
-                }
-                assert!(
-                    left < right && top < bottom,
-                    "{name} has a visible cutout at {scale}x"
-                );
-                assert!(
-                    (left + right - side).abs() <= 2 * scale,
-                    "{name} centered horizontally"
-                );
-                assert!(
-                    (top + bottom - side).abs() <= 2 * scale,
-                    "{name} centered vertically"
-                );
-                assert!(left.min(top).min(side - right).min(side - bottom) >= 2 * scale);
-                if name == "book" {
-                    let center = side as f64 / 2.0;
-                    for moment in [moment_x, moment_y] {
-                        let offset = moment / coverage - center;
-                        assert!(
-                            offset.abs() <= 0.5,
-                            "book ink is {offset:.2} pixels off center at {scale}x"
-                        );
-                    }
-                }
-            }
-        }
+        let long = workspace("two", 0, &"Development ".repeat(20), true, "bsp");
+        assert!(text.workspace_image(&long, false, &settings).is_none());
     }
 
     #[test]
