@@ -25,7 +25,10 @@ use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRetained, CFString, CGAffineTransform, CGFloat, CGPoint,
     CGRect, CGSize,
 };
-use objc2_core_graphics::{CGBlendMode, CGContext};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBlendMode,
+    CGColorSpace, CGContext, CGImageAlphaInfo,
+};
 use objc2_core_text::{CTLine, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedStringKey, NSDictionary, NSMutableDictionary, NSNumber,
@@ -516,6 +519,59 @@ fn badge_image(size: CGSize, draw: impl Fn(&CGContext, CGRect) + 'static) -> Ret
     image
 }
 
+fn symbol_ink_bounds(symbol: &NSImage) -> Option<CGRect> {
+    let s = symbol.size();
+    let (w, h) = ((s.width * 2.0).ceil() as usize, (s.height * 2.0).ceil() as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let cs = CGColorSpace::new_device_rgb()?;
+    let cg = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            0,
+            Some(&cs),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }?;
+    CGContext::clear_rect(
+        Some(&cg),
+        CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
+    );
+    CGContext::scale_ctm(Some(&cg), 2.0, 2.0);
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(
+        &NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, false),
+    ));
+    symbol.drawInRect_fromRect_operation_fraction(
+        CGRect::new(CGPoint::ZERO, s),
+        CGRect::ZERO,
+        NSCompositingOperation::SourceOver,
+        1.0,
+    );
+    NSGraphicsContext::restoreGraphicsState_class();
+    let stride = CGBitmapContextGetBytesPerRow(Some(&cg));
+    let data = std::ptr::NonNull::new(CGBitmapContextGetData(Some(&cg)).cast::<u8>())?;
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr(), stride * h) };
+    let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
+    for (y, row) in bytes.chunks_exact(stride).enumerate() {
+        for (x, px) in row[..w * 4].chunks_exact(4).enumerate() {
+            if px[3] > u8::MAX / 5 {
+                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+            }
+        }
+    }
+    (l < r && t < b).then(|| {
+        CGRect::new(
+            CGPoint::new(l as f64 / 2.0, (h - b) as f64 / 2.0),
+            CGSize::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
+        )
+    })
+}
+
 fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
     let config =
         NSImageSymbolConfiguration::configurationWithPointSize_weight(BADGE_CONTENT, unsafe {
@@ -525,21 +581,13 @@ fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
             &NSImageSymbolConfiguration::configurationPreferringMonochrome(),
         );
     let symbol = symbol.imageWithSymbolConfiguration(&config)?;
-    let s = symbol.size();
-    if s.width <= 0.0 || s.height <= 0.0 {
-        return None;
-    }
-    // SF Symbol layout sizes include ~1–1.5pt padding on each side.
-    let scale = (BADGE_SIDE - 4.0) / s.width.max(s.height);
+    let (s, ink) = (symbol.size(), symbol_ink_bounds(&symbol)?);
+    let scale = (BADGE_CONTENT / ink.size.width.max(ink.size.height)).min(1.0);
     let (w, h) = (s.width * scale, s.height * scale);
+    let dx = BADGE_SIDE / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale;
+    let dy = BADGE_SIDE / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale;
     Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, r| {
-        let dst = CGRect::new(
-            CGPoint::new(
-                centered_origin(r.origin.x, r.size.width, w),
-                centered_origin(r.origin.y, r.size.height, h),
-            ),
-            CGSize::new(w, h),
-        );
+        let dst = CGRect::new(CGPoint::new(r.origin.x + dx, r.origin.y + dy), CGSize::new(w, h));
         symbol.drawInRect_fromRect_operation_fraction(
             dst,
             CGRect::ZERO,
