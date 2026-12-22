@@ -10,10 +10,8 @@ use objc2_core_foundation::CGRect;
 use parking_lot::Mutex;
 use tracing::{debug, trace};
 pub use transition::Animation;
-use transition::{ActiveAnimation, TransitionSample, TransitionWindow};
 pub use viewport::CameraAnimation;
 pub(super) use viewport::{ViewportHandle, scrolling_bounds};
-use viewport::{ViewportSample, ViewportWindow};
 
 use super::managers::ScrollingDisplayBounds;
 use super::{Presentation, TransactionId};
@@ -30,6 +28,7 @@ pub struct AnimationSender {
     tx: Sender<Message>,
     control: Arc<Mutex<PresenterControl>>,
 }
+
 impl AnimationSender {
     pub fn channel() -> (Self, AnimationReceiver) {
         let (tx, commands) = crossbeam_channel::unbounded();
@@ -45,19 +44,19 @@ impl AnimationSender {
 
     pub fn send(&self, message: Message) -> Result<(), crossbeam_channel::SendError<Message>> {
         match &message {
-            Message::Replace(animation) => {
+            Message::Replace(a) => {
                 trace!(
-                    display = animation.display,
-                    count = animation.windows.len(),
+                    display = a.display,
+                    count = a.windows.len(),
                     "Submitting frame animation"
-                );
+                )
             }
-            Message::Camera(camera) => {
+            Message::Camera(c) => {
                 trace!(
-                    display = camera.display,
-                    count = camera.windows.len(),
+                    display = c.display,
+                    count = c.windows.len(),
                     "Submitting camera frames"
-                );
+                )
             }
             _ => {}
         }
@@ -85,9 +84,24 @@ struct PresenterControl {
     frames: HashMap<WindowId, (AppThreadHandle, CGRect)>,
     cancelled: HashSet<WindowId>,
 }
+
 impl PresenterControl {
     fn frame(&self, wid: WindowId, fallback: CGRect) -> CGRect {
         self.frames.get(&wid).map_or(fallback, |(_, frame)| *frame)
+    }
+
+    fn publish(&mut self, wid: WindowId, handle: &AppThreadHandle, frame: CGRect, init: bool) {
+        let (slot, current) = self.frames.entry(wid).or_insert_with(|| (handle.clone(), frame));
+        *current = frame;
+        if init {
+            *slot = handle.clone();
+        }
+    }
+
+    fn sorted_cancelled(&self) -> Vec<WindowId> {
+        let mut ids: Vec<_> = self.cancelled.iter().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 }
 
@@ -112,45 +126,32 @@ pub struct AnimationManager {
     frames: FrameBatch,
 }
 
-/// Display scheduling, cancellation and retirement are shared by both motion
-/// policies. A display may present a scrolling viewport alongside unrelated
-/// tiling transitions while keeping their internal state completely separate.
 #[derive(Debug)]
 enum Motion {
-    Transition(ActiveAnimation),
+    Transition(Animation),
     Viewport(CameraAnimation),
 }
 
 type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
 
-type BatchKey = (pid_t, bool);
-
-fn batch_key(pid: pid_t, handle: &AppThreadHandle) -> BatchKey {
-    (pid, handle.constrains_scrolling())
-}
-
 /// Reusable presenter-local batches: all motions on a display publish through
 /// one lock/wake per application, and terminal leases follow that publication.
 #[derive(Debug, Default)]
-struct FrameBatch(HashMap<BatchKey, (AppThreadHandle, Vec<Frame>)>);
+struct FrameBatch(HashMap<(pid_t, bool), (AppThreadHandle, Vec<Frame>)>);
+
 impl FrameBatch {
-    fn extend(
-        &mut self,
-        handle: &AppThreadHandle,
-        pid: pid_t,
-        frames: impl Iterator<Item = Frame>,
-    ) {
+    fn push(&mut self, handle: &AppThreadHandle, frame: Frame) {
         if !handle.can_write_frames() {
             return;
         }
         let (actor, pending) = self
             .0
-            .entry(batch_key(pid, handle))
+            .entry((frame.0.pid, handle.constrains_scrolling()))
             .or_insert_with(|| (handle.clone(), Vec::new()));
         if !actor.same_actor(handle) || !actor.can_write_frames() {
             *actor = handle.clone();
         }
-        pending.extend(frames);
+        pending.push(frame);
     }
 
     fn flush(&mut self) {
@@ -159,44 +160,6 @@ impl FrameBatch {
                 handle.send_interactive_frames(frames.drain(..));
             }
         }
-    }
-}
-
-fn stage_viewport_windows(
-    windows: &mut [ViewportWindow],
-    sample: ViewportSample<'_>,
-    frames: &mut FrameBatch,
-) {
-    for group in windows
-        .chunk_by_mut(|a, b| batch_key(a.wid.pid, &a.handle) == batch_key(b.wid.pid, &b.handle))
-    {
-        let handle = group[0].handle.clone();
-        frames.extend(
-            &handle,
-            group[0].wid.pid,
-            group.iter_mut().filter_map(|window| window.sample(sample)),
-        );
-    }
-}
-
-fn stage_transition_windows(
-    windows: &mut [TransitionWindow],
-    sample: TransitionSample,
-    frames: &mut FrameBatch,
-) {
-    // Windows that move together share dividers, so only an isolated one may snap early.
-    let allow_early_resize_settle = windows.iter().filter(|w| !w.deferred).count() == 1;
-    for group in windows
-        .chunk_by_mut(|a, b| batch_key(a.wid.pid, &a.handle) == batch_key(b.wid.pid, &b.handle))
-    {
-        let handle = group[0].handle.clone();
-        frames.extend(
-            &handle,
-            group[0].wid.pid,
-            group
-                .iter_mut()
-                .filter_map(|window| window.sample(sample, allow_early_resize_settle)),
-        );
     }
 }
 
@@ -216,25 +179,22 @@ impl AnimationManager {
         let (wake, ticks) = crossbeam_channel::bounded(1);
         let mut displays: HashMap<u32, DisplayPresenter> = HashMap::default();
         loop {
-            let deadline = displays
+            let timeout = displays
                 .values()
                 .filter(|d| d.manager.has_work())
                 .map(|d| d.fallback_deadline)
-                .min();
-            let timeout =
-                deadline.map_or(Duration::MAX, |t| t.saturating_duration_since(Instant::now()));
+                .min()
+                .map_or(Duration::MAX, |t| t.saturating_duration_since(Instant::now()));
             crossbeam_channel::select! {
                 recv(rx) -> message => {
                     let Ok(message) = message else { break };
                     match message {
                         Message::Displays(known) => {
-                            displays.retain(|display, presenter| {
+                            displays.retain(|display, d| {
                                 if known.contains(display) { return true; }
-                                presenter.manager.stop_all();
+                                d.manager.stop_all();
                                 false
                             });
-                            // Pre-warm paused DisplayLinks so native refresh periods are
-                            // populated and links are already scheduled before Frame 1.
                             for display in known {
                                 displays.entry(display).or_insert_with(|| DisplayPresenter {
                                     manager: Self::new(),
@@ -245,35 +205,36 @@ impl AnimationManager {
                         }
                         Message::StopCamera(space) => {
                             for d in displays.values_mut() {
-                                for motion in &mut d.manager.motions {
-                                    if let Motion::Viewport(camera) = motion && camera.identity.space == space { camera.stop(); }
-                                }
-                                d.manager.retire();
+                                d.manager.handle_message(Message::StopCamera(space));
                             }
                         }
                         Message::Stop(mut windows) => {
                             windows.sort_unstable();
-                            for d in displays.values_mut() { d.manager.stop_windows(&windows); d.manager.retire(); }
+                            for d in displays.values_mut() {
+                                d.manager.stop_windows(&windows);
+                                d.manager.retire();
+                            }
                             let mut shared = control.lock();
-                            for wid in &windows { shared.cancelled.remove(wid); shared.frames.remove(wid); }
+                            for wid in &windows {
+                                shared.cancelled.remove(wid);
+                                shared.frames.remove(wid);
+                            }
                         }
                         mut message => {
                             let display = match &message {
                                 Message::Replace(a) => a.display,
                                 Message::Camera(c) => c.display,
-                                Message::Stop(..) | Message::StopCamera(..) | Message::Displays(..) => unreachable!(),
+                                _ => unreachable!(),
                             };
                             let entry = displays.entry(display).or_insert_with(|| DisplayPresenter {
-                                manager: Self::new(), link: DisplayLink::for_display(display, wake.clone()),
+                                manager: Self::new(),
+                                link: DisplayLink::for_display(display, wake.clone()),
                                 fallback_deadline: Instant::now(),
                             });
                             let mut shared = control.lock();
-                            let mut cancelled: Vec<_> = shared.cancelled.iter().copied().collect();
-                            cancelled.sort_unstable();
+                            let cancelled = shared.sorted_cancelled();
                             entry.manager.stop_windows(&cancelled);
                             entry.manager.retire();
-                            // A command queued before cancellation cannot resurrect its
-                            // windows or replay an obsolete instant-layout target.
                             match &mut message {
                                 Message::Replace(a) => {
                                     a.windows.retain(|w| !shared.cancelled.contains(&w.wid));
@@ -290,20 +251,17 @@ impl AnimationManager {
                                 entry.manager.refresh = Some(period);
                             }
                             let is_replace = matches!(&message, Message::Replace(_));
-                            let retarget = matches!(entry.manager.motions.as_slice(), [Motion::Transition(_)]);
+                            let retarget =
+                                matches!(entry.manager.motions.as_slice(), [Motion::Transition(_)]);
                             entry.manager.handle_message(message);
                             entry.manager.publish_frames(&mut shared, true);
                             entry.manager.retire();
                             entry.link.set_paused(!entry.manager.has_work());
-                            // Leave scrolling (`Message::Camera`) on its immediate
-                            // `Instant::now()` deadline; give tiling transitions a brief
-                            // grace window so native CADisplayLink delivers Frame 2
-                            // without racing a fallback tick on the same iteration.
                             if !is_replace {
                                 entry.fallback_deadline = Instant::now();
                             } else if !retarget {
-                                // Repeated commands must not postpone an existing timer.
-                                entry.fallback_deadline = Instant::now() + entry.manager.refresh.unwrap_or(FALLBACK_INTERVAL) * 2;
+                                entry.fallback_deadline = Instant::now()
+                                    + entry.manager.refresh.unwrap_or(FALLBACK_INTERVAL) * 2;
                             }
                         }
                     }
@@ -313,11 +271,7 @@ impl AnimationManager {
             }
             let now = Instant::now();
             let mut shared = control.lock();
-            let cancelled: Vec<_> = {
-                let mut w: Vec<_> = shared.cancelled.iter().copied().collect();
-                w.sort_unstable();
-                w
-            };
+            let cancelled = shared.sorted_cancelled();
             for DisplayPresenter {
                 manager,
                 link,
@@ -325,49 +279,41 @@ impl AnimationManager {
             } in displays.values_mut()
             {
                 manager.stop_windows(&cancelled);
-                if !manager.has_work() {
-                    manager.retire();
-                    link.set_paused(true);
-                    continue;
-                }
-                let native = link.latest();
-                let sample =
-                    native.map(|(_, target)| target).or_else(|| (now >= *deadline).then_some(now));
-                if let Some(sample) = sample {
-                    let refresh = native
-                        .and_then(|(tick, _)| {
-                            Duration::try_from_secs_f64(tick.target_timestamp - tick.timestamp).ok()
-                        })
-                        .filter(|period| {
-                            !period.is_zero() && *period <= Duration::from_millis(250)
-                        });
-                    let delay = if native.is_some() {
-                        manager.tick_near(sample, Some(refresh.unwrap_or(FALLBACK_INTERVAL)))
-                    } else {
-                        manager.tick_at(sample)
+                if manager.has_work() {
+                    let native = link.latest();
+                    if let Some(sample) = native
+                        .map(|(_, target)| target)
+                        .or_else(|| (now >= *deadline).then_some(now))
+                    {
+                        let refresh = native
+                            .and_then(|(tick, _)| {
+                                Duration::try_from_secs_f64(tick.target_timestamp - tick.timestamp)
+                                    .ok()
+                            })
+                            .filter(|p| !p.is_zero() && *p <= Duration::from_millis(250));
+                        let delay = if native.is_some() {
+                            manager.tick_near(sample, Some(refresh.unwrap_or(FALLBACK_INTERVAL)))
+                        } else {
+                            manager.tick_at(sample)
+                        }
+                        .unwrap_or(FALLBACK_INTERVAL);
+                        *deadline = if native.is_some() {
+                            sample
+                                + refresh.map_or(delay, |p| p * 3).min(Duration::from_millis(250))
+                        } else {
+                            now + delay
+                        };
                     }
-                    .unwrap_or(FALLBACK_INTERVAL);
-                    // Resume fallback after three missing native refreshes.
-                    *deadline = if native.is_some() {
-                        sample
-                            + refresh
-                                .map_or(delay, |period| period * 3)
-                                .min(Duration::from_millis(250))
-                    } else {
-                        now + delay
-                    };
+                    manager.publish_frames(&mut shared, false);
                 }
-                manager.publish_frames(&mut shared, false);
                 manager.retire();
-            }
-            for d in displays.values() {
-                d.link.set_paused(!d.manager.has_work());
+                link.set_paused(!manager.has_work());
             }
         }
         for d in displays.values_mut() {
             for motion in &mut d.manager.motions {
                 match motion {
-                    Motion::Transition(a) => a.animation.finish_all(),
+                    Motion::Transition(a) => a.finish_all(),
                     Motion::Viewport(c) => c.stop(),
                 }
                 motion.complete();
@@ -395,7 +341,7 @@ impl AnimationManager {
     fn publish_frames(&self, shared: &mut PresenterControl, initialize: bool) {
         for motion in &self.motions {
             match motion {
-                Motion::Transition(a) => a.animation.publish_into(shared, initialize),
+                Motion::Transition(a) => a.publish_into(shared, initialize),
                 Motion::Viewport(c) => c.publish_into(shared, initialize),
             }
         }
@@ -418,14 +364,14 @@ impl AnimationManager {
                 let old = self
                     .motions
                     .iter()
-                    .position(
-                        |m| matches!(m, Motion::Viewport(c) if c.identity.space == camera.identity.space),
-                    )
-                    .map(|idx| self.motions.swap_remove(idx));
-                camera.replace(old.map(|m| {
-                    let Motion::Viewport(c) = m else { unreachable!() };
-                    c
-                }));
+                    .position(|m| {
+                        matches!(m, Motion::Viewport(c) if c.identity.space == camera.identity.space)
+                    })
+                    .map(|idx| match self.motions.swap_remove(idx) {
+                        Motion::Viewport(c) => c,
+                        _ => unreachable!(),
+                    });
+                camera.replace(old);
                 let mut windows: Vec<_> = camera.windows.iter().map(|w| w.wid).collect();
                 windows.sort_unstable();
                 self.stop_windows(&windows);
@@ -447,35 +393,32 @@ impl AnimationManager {
                 self.stop_windows(&windows);
             }
             Message::Replace(animation) => {
-                let old = self
-                    .motions
-                    .iter()
-                    .position(|m| matches!(m, Motion::Transition(_)))
-                    .map(|idx| self.motions.swap_remove(idx));
+                let old = self.motions.iter().position(|m| matches!(m, Motion::Transition(_))).map(
+                    |idx| match self.motions.swap_remove(idx) {
+                        Motion::Transition(a) => a,
+                        _ => unreachable!(),
+                    },
+                );
                 let cold_start = old.is_none();
                 let next = match old {
-                    Some(Motion::Transition(active)) => Some(active.replace_with(animation)),
-                    None => ActiveAnimation::start(animation),
-                    _ => unreachable!(),
+                    Some(active) => Some(active.replace_with(animation)),
+                    None => animation.start(),
                 };
                 if let Some(mut next) = next {
-                    // A cold display link can take a refresh to wake up. Publish
-                    // the first transition step immediately for `now + lead` (matching
-                    // `CADisplayLink::targetTimestamp`) so the first native tick
-                    // continues smoothly without double-stepping.
-                    if cold_start || next.animation.duration.is_zero() {
-                        let now = next.started;
+                    // Publish Frame 1 immediately for `now + lead` (matching
+                    // CADisplayLink::targetTimestamp) so a cold display link wakes
+                    // without double-stepping.
+                    if cold_start || next.duration.is_zero() {
                         let lead = self
                             .refresh
                             .unwrap_or(FALLBACK_INTERVAL)
-                            .min(fallback_interval(next.animation.interval))
-                            .min(next.animation.duration);
-                        let first_target = now + lead;
-                        next.next_sample =
-                            first_target + fallback_interval(next.animation.interval);
+                            .min(fallback_interval(next.interval))
+                            .min(next.duration);
+                        let first_target = next.started + lead;
+                        next.next_sample = first_target + fallback_interval(next.interval);
                         next.send_frame(first_target, &mut self.frames);
                         self.frames.flush();
-                        next.animation.end_settled();
+                        next.end_settled();
                     }
                     self.motions.push(Motion::Transition(next));
                 }
@@ -579,16 +522,20 @@ impl AnimationManager {
         let camera = presentation.is_some();
         let presented = presentation.unwrap_or_default();
         if !animate_camera {
-            let windows = layout
-                .iter()
-                .map(|(wid, _)| *wid)
-                .filter(|wid| Some(*wid) != skip_wid && !presented.contains(wid))
-                .collect();
-            reactor.cancel_window_presentations(windows);
+            reactor.cancel_window_presentations(
+                layout
+                    .iter()
+                    .map(|(wid, _)| *wid)
+                    .filter(|wid| Some(*wid) != skip_wid && !presented.contains(wid))
+                    .collect(),
+            );
         }
         let Some(active_ws) =
             reactor.layout_manager.layout_engine.workspaces().active_workspace(space)
         else {
+            return false;
+        };
+        let Some(screen) = reactor.space_state.screen_by_space(space) else {
             return false;
         };
         let mut anim = Animation::new(
@@ -596,9 +543,6 @@ impl AnimationManager {
             reactor.config.settings.animation_duration,
             reactor.config.settings.animation_easing,
         );
-        let Some(screen) = reactor.space_state.screen_by_space(space) else {
-            return false;
-        };
         anim.display = screen.id.as_u32();
         let right_edge = free_right_edge(reactor, screen);
         let stack_offset = reactor.config.settings.layout.stack.stack_offset.max(0.0);
@@ -623,36 +567,27 @@ impl AnimationManager {
                     .sys_id
                     .and_then(|id| reactor.window_tx_store.get(&id))
                     .unwrap_or_default();
-                let hides_writes = reactor.main_window() == Some(wid)
+                let hides = reactor.main_window() == Some(wid)
                     && write.target().is_none()
                     && !write.needs_full_retry()
                     && !from.size.same_as(to.size);
-                Some((wid, from, to, hides_writes))
+                Some((wid, from, to, hides))
             });
 
         let mut any_frame_changed = camera;
         let mut hid_sibling = false;
 
         for &(wid, target_frame) in layout {
-            if presented.contains(&wid) {
+            if presented.contains(&wid) || skip_wid == Some(wid) {
                 anim.mark_handled(wid);
                 continue;
             }
-            if skip_wid == Some(wid) {
-                anim.mark_handled(wid);
-                trace!(
-                    ?wid,
-                    "Skipping animated layout update for window currently being dragged"
-                );
-                continue;
-            }
-
             let target_frame = target_frame.round();
             let Some(window) = reactor.windows.window(wid) else {
                 continue;
             };
             let current_frame = window.frame_monotonic;
-            let window_server_id = window.info.sys_id;
+            let wsid = window.info.sys_id;
             let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
             let is_floating = reactor.layout_manager.layout_engine.is_window_floating(wid);
 
@@ -664,8 +599,6 @@ impl AnimationManager {
             let covered = cover.is_some_and(|(_, _, c_to, _)| {
                 occluded_by_cover(c_to, current_frame, target_frame, stack_offset)
             });
-            // Record this before skipping deduplicated writes: a rapid reversal must
-            // not raise the sibling either.
             if let Some((cw, c_from, c_to, _)) = cover
                 && (revealed
                     || covered
@@ -675,9 +608,7 @@ impl AnimationManager {
                 occluded.push((cw, wid));
             }
 
-            let write = window_server_id
-                .and_then(|id| reactor.window_tx_store.get(&id))
-                .unwrap_or_default();
+            let write = wsid.and_then(|id| reactor.window_tx_store.get(&id)).unwrap_or_default();
             if write.covers(target_frame, current_frame) {
                 continue;
             }
@@ -687,24 +618,19 @@ impl AnimationManager {
             };
             any_frame_changed = true;
             let idle = write.target().is_none();
-
             let handle = app_state
                 .handle
                 .with_scrolling_bounds(bounds.filter(|_| is_active && !is_floating));
-            let resize_already_at_target =
-                write.is_interactive_resize() && current_frame.same_as(target_frame);
             let animated = animate_camera
                 && is_active
                 && !write.needs_full_retry()
-                && !resize_already_at_target;
-            // One hidden sibling of the same app resizes once behind the cover:
-            // before the cover shrinks, or after it has grown.
-            let hidden = cover.is_some_and(|(cw, _, _, hides_writes)| {
+                && !(write.is_interactive_resize() && current_frame.same_as(target_frame));
+            let hidden = cover.is_some_and(|(cw, _, _, hides)| {
                 (revealed || covered)
                     && animated
                     && idle
                     && !hid_sibling
-                    && hides_writes
+                    && hides
                     && cw.pid == wid.pid
                     && !current_frame.size.same_as(target_frame.size)
             });
@@ -714,17 +640,11 @@ impl AnimationManager {
                 reactor.cancel_window_presentations(vec![wid]);
             }
 
-            let txid = window_server_id
+            let txid = wsid
                 .map(|wsid| reactor.window_tx_store.begin(wsid, Some(target_frame)))
                 .unwrap_or_default();
             if direct {
                 anim.mark_handled(wid);
-                trace!(
-                    ?wid,
-                    ?current_frame,
-                    ?target_frame,
-                    "Reconciling window directly"
-                );
                 if let Err(e) =
                     handle.send(Request::set_window_frame(wid, target_frame, txid, true))
                 {
@@ -732,7 +652,6 @@ impl AnimationManager {
                     continue;
                 }
             } else {
-                trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
                 anim.add_window(&handle, wid, current_frame, target_frame, txid);
                 let window = anim.windows.last_mut().unwrap();
                 if hidden {
@@ -774,7 +693,7 @@ impl AnimationManager {
         bounds: Option<ScrollingDisplayBounds>,
         presentation: Presentation,
     ) -> bool {
-        let force_frames = presentation == Presentation::Force;
+        let force = presentation == Presentation::Force;
         let position_when_same_size = matches!(
             presentation,
             Presentation::WorkspaceSwitch | Presentation::Resize
@@ -797,47 +716,35 @@ impl AnimationManager {
 
         for &(wid, target_frame) in layout {
             if skip_wid == Some(wid) {
-                trace!(?wid, "Skipping layout update for window currently being dragged");
                 continue;
             }
-
             let constrained = bounds.is_some()
                 && reactor.windows.workspace_for_window(wid) == active
                 && !reactor.layout_manager.layout_engine.is_window_floating(wid);
-            let window_store = &mut reactor.windows;
-            let Some(window) = window_store.window_mut(wid) else {
-                debug!(?wid, "Skipping layout - window no longer exists");
+            let Some(window) = reactor.windows.window_mut(wid) else {
                 continue;
             };
-            let target_frame = target_frame.round();
-            let current_frame = window.frame_monotonic;
+            let target = target_frame.round();
+            let current = window.frame_monotonic;
             let write = window
                 .info
                 .sys_id
                 .and_then(|id| reactor.window_tx_store.get(&id))
                 .unwrap_or_default();
-            if !force_frames && write.covers(target_frame, current_frame) {
-                trace!(?wid, ?target_frame, "Skipping redundant instant layout request");
+            if !force && write.covers(target, current) {
                 continue;
             }
             any_frame_changed = true;
-            trace!(
-                ?wid,
-                ?current_frame,
-                ?target_frame,
-                "Instant workspace positioning"
-            );
-
             let (frames, positions) = per_app.entry((wid.pid, constrained)).or_default();
-            if position_when_same_size && write.covers_size(target_frame.size, current_frame.size) {
-                window.frame_monotonic = CGRect::new(target_frame.origin, current_frame.size);
-                positions.push((wid, target_frame));
+            if position_when_same_size && write.covers_size(target.size, current.size) {
+                window.frame_monotonic = CGRect::new(target.origin, current.size);
+                positions.push((wid, target));
             } else {
-                let grows = target_frame.size.width > current_frame.size.width + 0.5
-                    || target_frame.size.height > current_frame.size.height + 0.5;
+                let grows = target.size.width > current.size.width + 0.5
+                    || target.size.height > current.size.height + 0.5;
                 any_grow |= grows;
-                window.frame_monotonic = target_frame;
-                frames.push((wid, target_frame, grows));
+                window.frame_monotonic = target;
+                frames.push((wid, target, grows));
             }
         }
 
@@ -849,7 +756,6 @@ impl AnimationManager {
         };
         for ((pid, constrained), (mut frames, positions)) in per_app {
             let Some(app_state) = reactor.apps.get(&pid) else {
-                debug!(?pid, "Skipping layout update for app - app no longer exists");
                 continue;
             };
             let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| constrained));
@@ -857,33 +763,26 @@ impl AnimationManager {
             if presentation == Presentation::Resize {
                 frames.sort_by_key(|&(_, _, grows)| !grows);
             }
-            if !frames.is_empty() {
-                let list: Vec<_> = frames.into_iter().map(|(wid, frame, _)| (wid, frame)).collect();
+            let full: Vec<_> = frames.into_iter().map(|(w, f, _)| (w, f)).collect();
+            for (slot, mode, list) in [
+                (full_slot, FrameMode::Full, full),
+                (pos_slot, FrameMode::Position, positions),
+            ] {
+                if list.is_empty() {
+                    continue;
+                }
                 for &(wid, frame) in &list {
                     if let Some(wsid) = reactor.windows.window(wid).and_then(|w| w.info.sys_id) {
-                        reactor.window_tx_store.insert(wsid, txid, frame);
+                        if mode == FrameMode::Full {
+                            reactor.window_tx_store.insert(wsid, txid, frame);
+                        } else {
+                            reactor.window_tx_store.insert_position(wsid, txid, frame);
+                        }
                     }
                 }
-                batches[full_slot].push((
+                batches[slot].push((
                     handle.clone(),
-                    Request::SetWindowFrames(list, txid, FrameMode::Full, true, Default::default()),
-                ));
-            }
-            if !positions.is_empty() {
-                for &(wid, frame) in &positions {
-                    if let Some(wsid) = reactor.windows.window(wid).and_then(|w| w.info.sys_id) {
-                        reactor.window_tx_store.insert_position(wsid, txid, frame);
-                    }
-                }
-                batches[pos_slot].push((
-                    handle,
-                    Request::SetWindowFrames(
-                        positions,
-                        txid,
-                        FrameMode::Position,
-                        true,
-                        Default::default(),
-                    ),
+                    Request::SetWindowFrames(list, txid, mode, true, Default::default()),
                 ));
             }
         }
@@ -898,14 +797,14 @@ impl AnimationManager {
 impl Motion {
     fn stop_windows(&mut self, windows: &[WindowId]) {
         match self {
-            Self::Transition(a) => a.animation.cancel_windows(windows),
+            Self::Transition(a) => a.cancel_windows(windows),
             Self::Viewport(c) => c.cancel_windows(windows),
         }
     }
 
     fn stop(&mut self) {
         match self {
-            Self::Transition(a) => a.animation.stop(),
+            Self::Transition(a) => a.stop(),
             Self::Viewport(c) => c.stop(),
         }
     }
@@ -938,16 +837,14 @@ impl Motion {
                 if a.is_complete() {
                     return None;
                 }
-                if let Some(wait) = sample_delay(now, a.next_sample, a.animation.interval, refresh)
-                {
+                if let Some(wait) = sample_delay(now, a.next_sample, a.interval, refresh) {
                     let end = a.deadline();
                     if now < end {
                         return Some(wait.min(end - now));
                     }
                 }
                 if now > a.sampled {
-                    a.next_sample =
-                        advance_sample(now, a.next_sample, a.animation.interval, refresh);
+                    a.next_sample = advance_sample(now, a.next_sample, a.interval, refresh);
                     a.send_frame(now, frames);
                 }
                 (!a.is_complete())
@@ -958,7 +855,7 @@ impl Motion {
 
     fn finish_frame(&mut self) {
         match self {
-            Self::Transition(a) => a.animation.end_settled(),
+            Self::Transition(a) => a.end_settled(),
             Self::Viewport(c) if !c.active => c.end(),
             _ => {}
         }
@@ -966,7 +863,7 @@ impl Motion {
 
     fn complete(&mut self) {
         match self {
-            Self::Transition(a) => a.animation.end_settled(),
+            Self::Transition(a) => a.end_settled(),
             Self::Viewport(c) => {
                 c.publish_state(Instant::now());
                 if let Some(events) = c.events.take() {
@@ -1109,7 +1006,7 @@ mod tests {
     use objc2_core_foundation::{CGPoint, CGSize};
 
     use super::transition::{SpringStep, get_frame};
-    use super::viewport::{CameraIdentity, PresentedCamera};
+    use super::viewport::{CameraIdentity, PresentedCamera, ViewportWindow};
     use super::*;
     use crate::common::config::AnimationEasing;
     use crate::layout_engine::{LayoutSystem, VirtualWorkspaceId};
@@ -1128,13 +1025,13 @@ mod tests {
         animation
     }
 
-    fn transition_state(manager: &AnimationManager) -> Option<&ActiveAnimation> {
+    fn transition_state(manager: &AnimationManager) -> Option<&Animation> {
         manager.motions.iter().find_map(|m| match m {
-            Motion::Transition(a) if !a.is_complete() && !a.animation.is_empty() => Some(a),
+            Motion::Transition(a) if !a.is_complete() && !a.is_empty() => Some(a),
             _ => None,
         })
     }
-    fn active_mut(manager: &mut AnimationManager) -> Option<&mut ActiveAnimation> {
+    fn active_mut(manager: &mut AnimationManager) -> Option<&mut Animation> {
         manager.motions.iter_mut().find_map(|m| match m {
             Motion::Transition(a) => Some(a),
             _ => None,
@@ -1159,9 +1056,8 @@ mod tests {
         let wid = WindowId::new(1, 1);
         let frame = rect(1., 2., 300., 400.);
         let mut batch = FrameBatch::default();
-        let sample =
-            || std::iter::once((wid, frame, true, Default::default(), FrameSource::Viewport));
-        batch.extend(&old, wid.pid, sample());
+        let sample = (wid, frame, true, Default::default(), FrameSource::Viewport);
+        batch.push(&old, sample);
         batch.flush();
         collect_requests(&mut requests);
         sender.send(crate::actor::spaces::Event::SystemWillSleep);
@@ -1170,9 +1066,9 @@ mod tests {
         assert!(std::future::Future::poll(running.as_mut(), &mut context).is_pending());
         handle.set_topology_authority(&guard, guard.invalidated_revision());
         assert!(old.same_actor(&handle));
-        batch.extend(&handle, wid.pid, sample());
+        batch.push(&handle, sample);
         // A late old motion must not replace or contaminate the new batch.
-        batch.extend(&old, wid.pid, sample());
+        batch.push(&old, sample);
         batch.flush();
         let frames = collect_requests(&mut requests);
         assert!(
@@ -1255,7 +1151,7 @@ mod tests {
         for ms in [40, 70, 100] {
             manager.tick_at(start + Duration::from_millis(ms));
         }
-        let frame = transition_state(&manager).unwrap().animation.windows[0].frame;
+        let frame = transition_state(&manager).unwrap().windows[0].frame;
         assert_eq!(frame.origin.x, from.origin.x + 25.0);
     }
 
@@ -1320,9 +1216,9 @@ mod tests {
             let active = active_mut(&mut manager).unwrap();
             // Test rate gating independently of the immediate lead sample.
             active.sampled = start;
-            active.animation.windows[0].age = Duration::ZERO;
-            active.animation.windows[0].frame = active.animation.windows[0].from;
-            active.next_sample = start + fallback_interval(active.animation.interval);
+            active.windows[0].age = Duration::ZERO;
+            active.windows[0].frame = active.windows[0].from;
+            active.next_sample = start + fallback_interval(active.interval);
             collect_requests(&mut rx);
             let mut count = 0;
             for tick in 1..=120 {
@@ -1370,10 +1266,7 @@ mod tests {
             last,
             rect(2000.0, 0.0, 10.0, 10.0),
         )));
-        assert_eq!(
-            transition_state(&manager).unwrap().animation.windows[0].from,
-            last
-        );
+        assert_eq!(transition_state(&manager).unwrap().windows[0].from, last);
         manager.tick_at(transition_state(&manager).unwrap().next_sample - Duration::from_millis(1));
         assert!(
             collect_requests(&mut rx).is_empty(),
@@ -2166,13 +2059,13 @@ mod tests {
         let tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(30);
         manager.tick_at(tick);
         let active = transition_state(&manager).unwrap();
-        let continuing_frame = active.animation.windows[0].frame;
+        let continuing_frame = active.windows[0].frame;
         assert_animation_pos(&collect_requests(&mut rx)[0], wid, continuing_frame.origin);
 
         manager.handle_message(Message::Replace(second));
         assert!(collect_requests(&mut rx).is_empty());
 
-        let resumed_start = transition_state(&manager).unwrap().animation.windows[0].from;
+        let resumed_start = transition_state(&manager).unwrap().windows[0].from;
         assert_eq!(resumed_start, continuing_frame);
 
         // The presenter publishes immediately after a replacement, before the
@@ -2189,7 +2082,7 @@ mod tests {
     }
 
     fn animation_contains(manager: &AnimationManager, wid: WindowId) -> bool {
-        transition_state(manager).is_some_and(|a| a.animation.windows.iter().any(|w| w.wid == wid))
+        transition_state(manager).is_some_and(|a| a.windows.iter().any(|w| w.wid == wid))
     }
 
     #[test]
@@ -2245,7 +2138,6 @@ mod tests {
 
         let carried = transition_state(&manager)
             .unwrap()
-            .animation
             .windows
             .iter()
             .find(|w| w.wid == wid2)
@@ -2463,7 +2355,7 @@ mod tests {
                 manager.tick_near(t, Some(refresh));
                 collect_requests(&mut rx);
             }
-            let mid_continuous = transition_state(&manager).unwrap().animation.windows[0].from;
+            let mid_continuous = transition_state(&manager).unwrap().windows[0].from;
             trajectories.push(mid_continuous.size.width);
 
             // At t = duration/3 (u = 3.0), critically damped spring is ~80% across.
@@ -2480,7 +2372,7 @@ mod tests {
                 t += refresh;
                 manager.tick_near(t, Some(refresh));
                 if let Some(active) = transition_state(&manager) {
-                    max_width = max_width.max(active.animation.windows[0].from.size.width);
+                    max_width = max_width.max(active.windows[0].from.size.width);
                 } else {
                     break;
                 }
@@ -2530,7 +2422,7 @@ mod tests {
         manager.tick_near(t1, Some(refresh));
         collect_requests(&mut rx);
 
-        let before_reverse = &transition_state(&manager).unwrap().animation.windows[0];
+        let before_reverse = &transition_state(&manager).unwrap().windows[0];
         let x_before = before_reverse.from.origin.x;
         let vx_before = before_reverse.velocity[0];
         assert!(
@@ -2551,14 +2443,13 @@ mod tests {
         // Retargeting an active spring must not emit an artificial extra lead frame.
         assert!(collect_requests(&mut rx).is_empty());
 
-        let after_retarget = &transition_state(&manager).unwrap().animation.windows[0];
+        let after_retarget = &transition_state(&manager).unwrap().windows[0];
         assert_eq!(after_retarget.from.origin.x, x_before);
         assert_eq!(after_retarget.velocity[0], vx_before);
 
         // One 8.3ms tick later, positive momentum briefly carries it slightly past x_before before turning back.
         manager.tick_near(t1 + refresh, Some(refresh));
-        let x_after_one_tick =
-            transition_state(&manager).unwrap().animation.windows[0].from.origin.x;
+        let x_after_one_tick = transition_state(&manager).unwrap().windows[0].from.origin.x;
         assert!(
             x_after_one_tick > x_before,
             "momentum should curve smoothly rather than abruptly reversing"
@@ -2568,10 +2459,7 @@ mod tests {
         let stalled = t1 + Duration::from_millis(600);
         manager.tick_near(stalled, Some(refresh));
         let active = transition_state(&manager).unwrap();
-        assert_eq!(
-            active.animation.windows[0].age,
-            refresh + Duration::from_nanos(33_333_333)
-        );
+        assert_eq!(active.windows[0].age, refresh + Duration::from_nanos(33_333_333));
         for i in 1..=50 {
             manager.tick_near(stalled + refresh * i, Some(refresh));
         }
@@ -2641,10 +2529,8 @@ mod tests {
                 }
             }
             if let Some(active) = transition_state(&manager) {
-                let left_frame =
-                    active.animation.windows.iter().find(|w| w.wid == left).map(|w| w.frame);
-                let right_frame =
-                    active.animation.windows.iter().find(|w| w.wid == right).map(|w| w.frame);
+                let left_frame = active.windows.iter().find(|w| w.wid == left).map(|w| w.frame);
+                let right_frame = active.windows.iter().find(|w| w.wid == right).map(|w| w.frame);
                 if let (Some(l), Some(r)) = (left_frame, right_frame) {
                     assert_eq!(
                         l.origin.x + l.size.width,
@@ -2700,7 +2586,7 @@ mod tests {
         // a single closed-form evaluation at `refresh + 1 ms`.
         let second_target = started + refresh + Duration::from_millis(1);
         manager.tick_near(second_target, Some(refresh));
-        let actual_x = transition_state(&manager).unwrap().animation.windows[0].from.origin.x;
+        let actual_x = transition_state(&manager).unwrap().windows[0].from.origin.x;
 
         let mut expected_vel = [0.0; 4];
         let expected_x = SpringStep::new(refresh + Duration::from_millis(1), duration)
@@ -2977,16 +2863,15 @@ mod tests {
         manager.tick_near(started + refresh - Duration::from_millis(2), Some(refresh));
         assert!(collect_requests(&mut rx).is_empty());
 
-        let mut prev_right_x =
-            transition_state(&manager).unwrap().animation.windows[1].frame.origin.x;
+        let mut prev_right_x = transition_state(&manager).unwrap().windows[1].frame.origin.x;
         let mut prev_step = f64::INFINITY;
         for step_idx in 2..=37 {
             let t = started + refresh.mul_f64(step_idx as f64);
             manager.tick_near(t, Some(refresh));
             collect_requests(&mut rx);
             if let Some(active) = transition_state(&manager) {
-                let l = active.animation.windows.iter().find(|w| w.wid == left).unwrap().frame;
-                let r = active.animation.windows.iter().find(|w| w.wid == right).unwrap().frame;
+                let l = active.windows.iter().find(|w| w.wid == left).unwrap().frame;
+                let r = active.windows.iter().find(|w| w.wid == right).unwrap().frame;
                 assert_eq!(
                     l.origin.x + l.size.width,
                     r.origin.x,

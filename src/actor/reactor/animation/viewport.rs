@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use parking_lot::Mutex;
 
-use super::{
-    Frame, FrameBatch, Message, PresenterControl, animation_interval, stage_viewport_windows,
-};
+use super::{Frame, FrameBatch, Message, PresenterControl, animation_interval};
 use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::managers::ScrollingDisplayBounds;
@@ -195,17 +193,18 @@ impl CameraAnimation {
         if movement == 0.0 {
             self.movement = None;
         }
-        stage_viewport_windows(
-            &mut self.windows,
-            ViewportSample {
-                presentation: &self.presentation,
-                offset: self.presentation.offset(),
-                scale,
-                bound: self.bound,
-                movement,
-            },
-            frames,
-        );
+        let sample = ViewportSample {
+            presentation: &self.presentation,
+            offset: self.presentation.offset(),
+            scale,
+            bound: self.bound,
+            movement,
+        };
+        for window in &mut self.windows {
+            if let Some(frame) = window.sample(sample) {
+                frames.push(&window.handle, frame);
+            }
+        }
         self.active = ongoing || self.movement.is_some();
         self.publish_state(now);
     }
@@ -324,12 +323,7 @@ impl CameraAnimation {
 
     pub(super) fn publish_into(&self, shared: &mut PresenterControl, initialize: bool) {
         for w in &self.windows {
-            let (handle, frame) =
-                shared.frames.entry(w.wid).or_insert_with(|| (w.handle.clone(), w.frame));
-            *frame = w.frame;
-            if initialize {
-                *handle = w.handle.clone();
-            }
+            shared.publish(w.wid, &w.handle, w.frame, initialize);
         }
     }
 }
@@ -344,6 +338,17 @@ impl Reactor {
         }
         self.cancel_window_frame_writes(windows);
         self.commit_presentations();
+    }
+
+    fn sync_cancelled_frames(&mut self, frames: Vec<(WindowId, CGRect)>) {
+        for (wid, frame) in frames {
+            if let Some(window) = self.windows.window_mut(wid) {
+                window.frame_monotonic = frame;
+                if let Some(wsid) = window.info.sys_id {
+                    self.window_tx_store.clear_target(&wsid);
+                }
+            }
+        }
     }
 
     pub(in crate::actor::reactor) fn cancel_window_frame_writes(
@@ -368,14 +373,7 @@ impl Reactor {
         if let Some(tx) = &self.animation_tx {
             frames.extend(tx.cancel(windows));
         }
-        for (wid, frame) in frames {
-            if let Some(window) = self.windows.window_mut(wid) {
-                window.frame_monotonic = frame;
-                if let Some(wsid) = window.info.sys_id {
-                    self.window_tx_store.clear_target(&wsid);
-                }
-            }
-        }
+        self.sync_cancelled_frames(frames);
     }
 
     pub(in crate::actor::reactor) fn commit_presentations(&mut self) {
@@ -450,14 +448,7 @@ impl Reactor {
             } else {
                 Vec::new()
             };
-            for (wid, frame) in frames {
-                if let Some(window) = self.windows.window_mut(wid) {
-                    window.frame_monotonic = frame;
-                    if let Some(wsid) = window.info.sys_id {
-                        self.window_tx_store.clear_target(&wsid);
-                    }
-                }
-            }
+            self.sync_cancelled_frames(frames);
             if let Some(tx) = &self.animation_tx {
                 let _ = tx.send(Message::StopCamera(space));
             }
@@ -519,19 +510,20 @@ impl Reactor {
         let now = Instant::now();
         let control = self.animation_tx.as_ref().map(|tx| tx.control.lock());
         let semantic = gesture.is_none() && !presentation.gesturing();
+        let live_frame =
+            |wid, fallback| control.as_ref().map_or(fallback, |c| c.frame(wid, fallback));
+        let target_frame = |base, fixed| {
+            let target = presentation.target_frame(base, fixed, scale);
+            bound.map_or(target, |bounds| bounds.apply(target))
+        };
         let fullscreen_transition = animate
             && semantic
             && (has_fullscreen_transition
-                || frames.iter().any(|&(wid, base_frame, fixed)| {
+                || frames.iter().any(|&(wid, base, fixed)| {
                     fixed
                         && Some(wid) != skip
-                        && self.windows.window(wid).is_some_and(|window| {
-                            let current = control.as_ref().map_or(window.frame_monotonic, |c| {
-                                c.frame(wid, window.frame_monotonic)
-                            });
-                            let target = presentation.target_frame(base_frame, fixed, scale);
-                            let target = bound.map_or(target, |bounds| bounds.apply(target));
-                            !current.same_as(target)
+                        && self.windows.window(wid).is_some_and(|w| {
+                            !live_frame(wid, w.frame_monotonic).same_as(target_frame(base, fixed))
                         })
                 }));
         if fullscreen_transition {
@@ -561,19 +553,15 @@ impl Reactor {
                     if write.needs_full_retry() {
                         return None;
                     }
-                    let target = presentation.target_frame(base_frame, fixed, scale);
-                    let target = bound.map_or(target, |bounds| bounds.apply(target));
-                    if control.as_ref().is_none_or(|control| !control.frames.contains_key(&wid))
-                        && write.refused(target, window.frame_monotonic)
+                    if control.as_ref().is_none_or(|c| !c.frames.contains_key(&wid))
+                        && write.refused(target_frame(base_frame, fixed), window.frame_monotonic)
                     {
                         covered.insert(wid);
                         return None;
                     }
                 }
                 let app = self.apps.get(&wid.pid)?;
-                let frame = control.as_ref().map_or(window.frame_monotonic, |control| {
-                    control.frame(wid, window.frame_monotonic)
-                });
+                let frame = live_frame(wid, window.frame_monotonic);
                 Some(ViewportWindow {
                     handle: app.handle.with_scrolling_bounds(bound),
                     wid,
