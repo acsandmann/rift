@@ -331,7 +331,6 @@ impl MenuIcon {
             if let Some(button) = self.status_item.ns_status_item().button(self.mtm) {
                 set_status_button_content(&button, "", None);
                 button.setAccessibilityLabel(None);
-                button.setToolTip(None);
             }
             self.view.setHidden(false);
         }
@@ -462,7 +461,6 @@ impl MenuIcon {
                 };
                 NSString::from_str(&label)
             });
-            button.setToolTip(description.as_deref());
             let label = description.unwrap_or_else(|| button.title());
             button.setAccessibilityLabel(Some(&label));
             text.displayed_workspace =
