@@ -1399,6 +1399,16 @@ impl Reactor {
         }
         changes.refresh_notifications |= transient_count != self.transient_focus.windows.len();
         let focused_window = self.main_window();
+        // A floating window or a window on another display can take focus
+        // without changing either stack's selection.
+        if focused_window != previously_focused_window && self.config.settings.ui.stack_line.enabled
+        {
+            for window in [previously_focused_window, focused_window].into_iter().flatten() {
+                if let Some(space) = self.best_space_for_window_id(window) {
+                    changes.space(space).tabs_changed = true;
+                }
+            }
+        }
         changes.refresh_ffm |=
             claim_suppressed_ffm != self.windows.suppresses_focus_follows_mouse(focused_window);
         let ready_space = if error.is_none() && may_make_ready && self.startup_ready.is_some() {

@@ -14,6 +14,9 @@ use crate::common::config::{HorizontalPlacement, StackLineSettings, VerticalPlac
 use crate::layout_engine::LayoutCommand;
 use crate::model::tree::NodeId;
 use crate::sys::screen::{CoordinateConverter, SpaceId};
+use crate::sys::skylight::SLSWindowTags;
+use crate::sys::window_server::{window_level, window_sub_level};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupInfo {
     pub node_id: NodeId,
@@ -21,6 +24,7 @@ pub struct GroupInfo {
     pub frame: CGRect,
     /// Horizontal stacks take a bar above or below; vertical stacks one beside them.
     pub horizontal: bool,
+    pub focused: bool,
     pub selected_index: usize,
     pub tabs: Vec<TabInfo>,
 }
@@ -54,7 +58,7 @@ struct NativeGroup {
     shown: Rc<RefCell<Vec<WindowId>>>,
     generation: u64,
     fullscreen: bool,
-    ordered_anchor: Cell<Option<crate::sys::window_server::WindowServerId>>,
+    ordered_anchor: Cell<Option<(crate::sys::window_server::WindowServerId, bool)>>,
     placed_frame: Cell<Option<CGRect>>,
 }
 
@@ -355,10 +359,25 @@ impl StackLine {
         if group.placed_frame.replace(Some(frame)) != Some(frame) {
             group.bar.set_frame(frame);
         }
-        if reorder || group.ordered_anchor.get() != anchor || !group.bar.is_visible() {
-            group.bar.show_above(anchor.unwrap().as_u32() as isize);
-            group.ordered_anchor.set(anchor);
+        let anchor = anchor.unwrap();
+        let focused = group.info.focused;
+        let id = anchor.as_u32();
+        if group.ordered_anchor.get() != Some((anchor, focused)) || !group.bar.is_visible() {
+            let panel = group.bar.ns_panel();
+            panel.setLevel(window_level(id).unwrap_or(0));
+            let window = cgs::compositor::CgsWindow::from_existing(panel.windowNumber() as u32);
+            // AppKit rewrites these tags when the level changes.
+            let _ = window.set_tags(SLSWindowTags::IGNORE_FOR_EXPOSE.bits());
+            let _ = window.clear_tags(SLSWindowTags::DOCUMENT.bits());
+            // Firefox raises itself on each keystroke. Pin only the focused strip.
+            let base = window_sub_level(id);
+            let sublevel = base.saturating_add(i32::from(focused));
+            let pinned = window.set_sublevel(sublevel).is_ok() && sublevel > base;
+            group.ordered_anchor.set(Some((anchor, pinned)));
+        } else if !reorder || focused {
+            return;
         }
+        group.bar.show_above(id as isize);
     }
 
     fn handle_tab_action(
@@ -586,6 +605,7 @@ mod tests {
             space_id: SpaceId::new(1),
             frame: CGRect::default(),
             horizontal: true,
+            focused: false,
             selected_index,
             tabs: (1..)
                 .zip(ids)

@@ -228,6 +228,9 @@ impl Reactor {
                 space_id: space,
                 frame: g.frame,
                 horizontal: g.container_kind != crate::layout_engine::LayoutKind::VerticalStack,
+                focused: self
+                    .main_window()
+                    .is_some_and(|id| g.window_ids.get(g.selected_index) == Some(&id)),
                 selected_index: g.selected_index,
                 tabs: g
                     .window_ids
