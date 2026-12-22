@@ -1073,9 +1073,18 @@ pub enum WorkspaceDisplayStyle {
     #[default]
     Layout,
     Label,
-    /// Plain text naming only the current workspace on the active display.
+    /// Show only the current workspace on the active display.
     /// Unnamed workspaces use their index.
     Text,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Hash, Clone, Copy, Default, ConfigEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum TextIndicatorStyle {
+    #[default]
+    Plain,
+    #[setting(label = "Rounded badge")]
+    Badge,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
@@ -1109,6 +1118,10 @@ pub struct MenuBarSettings {
     /// Show workspace layouts, labels, or just the current workspace as text.
     #[setting(label = "Display style", choices, enabled_by = "enabled")]
     pub display_style: WorkspaceDisplayStyle,
+    #[serde(default)]
+    /// Show the current workspace label or symbol plain or inside a rounded badge in Text style.
+    #[setting(label = "Text indicator appearance", choices)]
+    pub text_indicator_style: TextIndicatorStyle,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     /// In text style, replace the current workspace name with an SF Symbol.
     /// Keys are exact workspace names. Missing or unavailable symbols use text.
@@ -1145,6 +1158,7 @@ impl Default for MenuBarSettings {
             mode: MenuBarDisplayMode::default(),
             active_label: ActiveWorkspaceLabel::default(),
             display_style: WorkspaceDisplayStyle::default(),
+            text_indicator_style: TextIndicatorStyle::default(),
             workspace_symbols: BTreeMap::new(),
             show_fullscreen_indicator: false,
             layout_folder: default_layout_folder(),

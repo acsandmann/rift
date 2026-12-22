@@ -5,18 +5,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use block2::RcBlock;
 use cgs::ui::Ui;
 use cgs::ui::drawing::Canvas;
+use cgs::ui::image::Symbol;
 use cgs::ui::menu::{Menu, MenuItem, StatusItem};
 use cgs::ui::window::{OpenPanel, SavePanel};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{AnyThread, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightBold,
-    NSFontWeightMedium, NSGraphicsContext, NSImage, NSMenuItem, NSSavePanel, NSStatusBarButton,
-    NSTextAlignment, NSView,
+    NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSCompositingOperation,
+    NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont,
+    NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium, NSFontWeightSemibold,
+    NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenuItem, NSSavePanel,
+    NSStatusBarButton, NSTextAlignment, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRetained, CFString, CGAffineTransform, CGFloat, CGPoint,
@@ -36,8 +39,8 @@ use crate::actor::reactor::{
 };
 use crate::actor::wm_controller::{WmCmd, WmCommand};
 use crate::common::config::{
-    ActiveWorkspaceLabel, LayoutMode, MenuBarDisplayMode, MenuBarSettings, WorkspaceDisplayStyle,
-    WorkspaceSelector, restore_file,
+    ActiveWorkspaceLabel, LayoutMode, MenuBarDisplayMode, MenuBarSettings, TextIndicatorStyle,
+    WorkspaceDisplayStyle, WorkspaceSelector, restore_file,
 };
 use crate::layout_engine::{LayoutCommand, LayoutEngine, RestoreScope, RestoreSource};
 use crate::sys::hotkey::{Hotkey, KeyCode, Modifiers};
@@ -116,7 +119,7 @@ struct TextIndicator {
     labels: Vec<(usize, String)>,
     binding_mode: String,
     show_fullscreen: bool,
-    images: HashMap<String, Option<Retained<NSImage>>>,
+    images: HashMap<(TextIndicatorStyle, String, Option<String>), Option<Retained<NSImage>>>,
 }
 
 impl TextIndicator {
@@ -126,13 +129,13 @@ impl TextIndicator {
         fullscreen: bool,
         settings: &MenuBarSettings,
     ) -> Option<&NSImage> {
-        let symbol = workspace_symbol_name(workspace, fullscreen, settings)?;
+        let style = settings.text_indicator_style;
+        let label = text_indicator_label(workspace, fullscreen).into_owned();
+        let symbol = workspace_symbol_name(workspace, fullscreen, settings).map(str::to_owned);
         self.images
-            .entry(symbol.to_owned())
-            .or_insert_with(|| {
-                let image = cgs::ui::image::Symbol::named(symbol)?;
-                image.setTemplate(true);
-                Some(image)
+            .entry((style, label, symbol))
+            .or_insert_with_key(|(style, label, symbol)| {
+                text_indicator_image(label, symbol.as_deref(), *style)
             })
             .as_deref()
     }
@@ -418,6 +421,7 @@ impl MenuIcon {
                 .map(|workspace| (workspace.index, workspace.name.as_str()))
                 .eq(text.labels.iter().map(|(index, name)| (*index, name.as_str())))
         {
+            text.images.clear();
             let mut width: f64 = 0.0;
             text.labels.clear();
             for workspace in workspaces() {
@@ -447,7 +451,7 @@ impl MenuIcon {
             let image = text.workspace_image(active_workspace, fullscreen, settings);
             set_status_workspace(&button, active_workspace, fullscreen, binding_mode, image);
             let description = image.map(|_| {
-                let name = &active_workspace.name;
+                let name = text_indicator_label(active_workspace, fullscreen);
                 let label = if binding_mode.is_empty() {
                     format!("Rift, {name}")
                 } else {
@@ -462,6 +466,124 @@ impl MenuIcon {
                 Some((active_workspace.index, active_workspace.name.clone(), fullscreen));
         }
     }
+}
+
+const BADGE_SIDE: f64 = 20.0;
+const BADGE_INSET: f64 = 3.0;
+const BADGE_CONTENT: f64 = BADGE_SIDE - 2.0 * BADGE_INSET;
+const MAX_BADGE_WIDTH: f64 = 160.0;
+
+pub fn text_indicator_image(
+    label: &str,
+    symbol: Option<&str>,
+    style: TextIndicatorStyle,
+) -> Option<Retained<NSImage>> {
+    if let Some(symbol) = symbol.filter(|s| !s.trim().is_empty()).and_then(Symbol::named) {
+        if style == TextIndicatorStyle::Badge {
+            return badge_symbol(&symbol);
+        }
+        symbol.setTemplate(true);
+        return Some(symbol);
+    }
+    (style == TextIndicatorStyle::Badge).then(|| badge_label(label)).flatten()
+}
+
+fn badge_image(size: CGSize, draw: impl Fn(&CGContext, CGRect) + 'static) -> Retained<NSImage> {
+    let handler = RcBlock::new(move |r: CGRect| {
+        let Some(ctx) = NSGraphicsContext::currentContext() else {
+            return Bool::NO;
+        };
+        let cg = ctx.CGContext();
+        unsafe { CGContext::begin_transparency_layer(Some(&cg), None) };
+        CGContext::set_rgb_fill_color(Some(&cg), 0.0, 0.0, 0.0, 1.0);
+        add_rounded_rect(
+            &cg,
+            r.origin.x,
+            r.origin.y,
+            r.size.width,
+            r.size.height,
+            CORNER_RADIUS,
+        );
+        CGContext::fill_path(Some(&cg));
+        CGContext::save_g_state(Some(&cg));
+        draw(&cg, r);
+        CGContext::restore_g_state(Some(&cg));
+        CGContext::end_transparency_layer(Some(&cg));
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
+    image.setTemplate(true);
+    image
+}
+
+fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
+    let config =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(BADGE_CONTENT, unsafe {
+            NSFontWeightSemibold
+        })
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationPreferringMonochrome(),
+        );
+    let symbol = symbol.imageWithSymbolConfiguration(&config)?;
+    let s = symbol.size();
+    if s.width <= 0.0 || s.height <= 0.0 {
+        return None;
+    }
+    // SF Symbol layout sizes include ~1–1.5pt padding on each side.
+    let scale = (BADGE_SIDE - 4.0) / s.width.max(s.height);
+    let (w, h) = (s.width * scale, s.height * scale);
+    Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, r| {
+        let dst = CGRect::new(
+            CGPoint::new(
+                centered_origin(r.origin.x, r.size.width, w),
+                centered_origin(r.origin.y, r.size.height, h),
+            ),
+            CGSize::new(w, h),
+        );
+        symbol.drawInRect_fromRect_operation_fraction(
+            dst,
+            CGRect::ZERO,
+            NSCompositingOperation::DestinationOut,
+            1.0,
+        );
+    }))
+}
+
+fn badge_label(label: &str) -> Option<Retained<NSImage>> {
+    if label.trim().is_empty() {
+        return None;
+    }
+    let line = build_cached_text_line(label, &build_text_attrs(&NSFont::menuBarFontOfSize(0.0)))?;
+    let width = (line.width.ceil() + 2.0 * BADGE_INSET).max(BADGE_SIDE);
+    if width > MAX_BADGE_WIDTH {
+        return None;
+    }
+    let ct_line = line.line;
+    Some(badge_image(CGSize::new(width, BADGE_SIDE), move |cg, r| {
+        CGContext::set_text_matrix(Some(cg), CGAffineTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        });
+        let ink = unsafe { ct_line.image_bounds(Some(cg)) };
+        if ink.size.width <= 0.0 || ink.size.height <= 0.0 {
+            return;
+        }
+        let scale = (BADGE_CONTENT / ink.size.height)
+            .min((r.size.width - 2.0 * BADGE_INSET) / ink.size.width)
+            .min(1.0);
+        let x = r.origin.x + r.size.width / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale;
+        let y = r.origin.y + r.size.height / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale;
+        CGContext::set_blend_mode(Some(cg), CGBlendMode::DestinationOut);
+        CGContext::set_rgb_fill_color(Some(cg), 1.0, 1.0, 1.0, 1.0);
+        CGContext::translate_ctm(Some(cg), x, y);
+        CGContext::scale_ctm(Some(cg), scale, scale);
+        CGContext::set_text_position(Some(cg), 0.0, 0.0);
+        unsafe { ct_line.draw(cg) };
+    }))
 }
 
 fn workspace_symbol_name<'a>(
@@ -530,12 +652,20 @@ fn decorated_title<'a>(
     fullscreen: bool,
     binding_mode: &str,
 ) -> Cow<'a, str> {
+    let label = text_indicator_label(workspace, fullscreen);
+    if binding_mode.is_empty() {
+        label
+    } else {
+        format!("{label} · {binding_mode}").into()
+    }
+}
+
+fn text_indicator_label(workspace: &Workspace, fullscreen: bool) -> Cow<'_, str> {
     let label = workspace_label(workspace, ActiveWorkspaceLabel::Name);
-    match (fullscreen, binding_mode.is_empty()) {
-        (true, false) => format!("[{label}] · {binding_mode}").into(),
-        (true, true) => format!("[{label}]").into(),
-        (false, false) => format!("{label} · {binding_mode}").into(),
-        (false, true) => label,
+    if fullscreen {
+        format!("[{label}]").into()
+    } else {
+        label
     }
 }
 
@@ -1540,7 +1670,54 @@ mod layout_library_tests {
         assert!(text.workspace_image(&available, false, &settings).unwrap().isTemplate());
         assert!(text.workspace_image(&available, true, &settings).is_none());
         assert!(text.workspace_image(&unavailable, false, &settings).is_none());
-        assert!(text.images["rift.test.unavailable.symbol"].is_none());
+        assert!(text.images.values().any(Option::is_none));
+    }
+
+    #[test]
+    #[ignore = "requires native AppKit images"]
+    fn text_indicator_badges_labels_and_symbols() {
+        use objc2_app_kit::NSBitmapImageRep;
+
+        let settings = MenuBarSettings {
+            text_indicator_style: TextIndicatorStyle::Badge,
+            workspace_symbols: [
+                ("Reading".into(), "book".into()),
+                ("Fallback".into(), "rift.test.unavailable.symbol".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut text = TextIndicator::default();
+        for (name, fullscreen, square) in [
+            ("", false, true),
+            ("A", false, true),
+            ("Reading", false, true),
+            ("Fallback", false, false),
+            ("A", true, false),
+        ] {
+            let ws = workspace("one", 6, name, true, "bsp");
+            let image = text.workspace_image(&ws, fullscreen, &settings).unwrap();
+            assert!(image.isTemplate() && image.size().height == BADGE_SIDE);
+            assert!(if square {
+                image.size().width == BADGE_SIDE
+            } else {
+                image.size().width > BADGE_SIDE
+            });
+            let rep =
+                NSBitmapImageRep::imageRepWithData(&image.TIFFRepresentation().unwrap()).unwrap();
+            let (pw, ph) = (rep.pixelsWide(), rep.pixelsHigh());
+            assert!(rep.colorAtX_y(0, 0).unwrap().alphaComponent() < 0.25);
+            assert!(
+                (3..ph - 3).any(|y| (3..pw - 3).any(|x| rep
+                    .colorAtX_y(x, y)
+                    .unwrap()
+                    .alphaComponent()
+                    < 0.75)),
+                "{name} should have a cutout"
+            );
+        }
+        let long = workspace("two", 0, &"Development ".repeat(20), true, "bsp");
+        assert!(text.workspace_image(&long, false, &settings).is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use cgs::ui::app::Application;
 use cgs::ui::controls::{Button, NumberSlider, PathField, SymbolPicker};
 use cgs::ui::drawing::VisualEffect;
-use cgs::ui::image::{ImageView, Symbol};
+use cgs::ui::image::ImageView;
 use cgs::ui::input::KeyRecorder;
 use cgs::ui::layout::{HStack, Spacer, VStack};
 use cgs::ui::settings::{Section, SettingsPage, ValidationMessage};
@@ -13,28 +13,35 @@ use cgs::ui::view::{NativeControl, NativeView, WeakView};
 use cgs::ui::{Insets, Ui};
 use objc2_app_kit::*;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use objc2_foundation::NSString;
 
 use super::interface_preview::StackPreview;
 use super::*;
 use crate::common::config::*;
 use crate::sys::hotkey::Hotkey;
-use crate::ui::menu_bar::MenuBarPreview;
+use crate::ui::menu_bar::{MenuBarPreview, text_indicator_image};
 
 fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
     let ui = f.ui;
     let host = Rc::new(PageHost::content_sized(&ui));
     let selected = Rc::new(RefCell::new(String::new()));
     let binding = Rc::new(Cell::new(false));
+    let style = Rc::new(Cell::new(TextIndicatorStyle::default()));
     let icon = Rc::new(ImageView::new(&ui, &NSImage::new()));
     let label = Rc::new(Label::new(&ui, "").font(&NSFont::menuBarFontOfSize(0.0)).truncating());
     preview.add(icon.clone());
     preview.add(label.clone());
     let show = {
-        let (selected, binding) = (selected.clone(), binding.clone());
+        let (selected, binding, style) = (selected.clone(), binding.clone(), style.clone());
         move |name: &str, value: &str| {
             selected.replace(name.to_owned());
-            let image = Symbol::named(value);
-            icon.ns_image_view().setImage(image.as_deref());
+            let image = text_indicator_image(name, Some(value), style.get());
+            let view = icon.ns_image_view();
+            view.setImage(image.as_deref());
+            view.setAccessibilityLabel(
+                image.is_some().then(|| NSString::from_str(name)).as_deref(),
+            );
+            view.setAccessibilityElement(image.is_some());
             icon.set_hidden(image.is_none());
             label.set_hidden(image.is_some() && !binding.get());
             match (image.is_some(), binding.get()) {
@@ -107,6 +114,7 @@ fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
             picker.set_value(settings.workspace_symbols.get(name).map(String::as_str));
         }
         binding.set(settings.show_binding_mode);
+        style.set(settings.text_indicator_style);
         let active = names.iter().find(|n| **n == *selected.borrow()).or_else(|| names.first());
         if let Some(name) = active {
             show(
@@ -315,7 +323,19 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         |s| &s.settings.ui.menu_bar,
         |s| &mut s.settings.ui.menu_bar,
     );
-    let appearance = Section::new(&ui, "Appearance").row(style).row(fullscreen);
+    let text_indicator_style = f.field(
+        "text_indicator_style",
+        |s| &s.settings.ui.menu_bar,
+        |s| &mut s.settings.ui.menu_bar,
+    );
+    f.enabled(&text_indicator_style, |s| {
+        let settings = &s.settings.ui.menu_bar;
+        settings.enabled && settings.display_style == WorkspaceDisplayStyle::Text
+    });
+    let appearance = Section::new(&ui, "Appearance")
+        .row(style)
+        .row(fullscreen)
+        .row(text_indicator_style);
     let message = Rc::new(ValidationMessage::new(&ui));
     let error = Rc::downgrade(&message);
     let weak_model = f.model.clone();
