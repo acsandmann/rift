@@ -502,9 +502,9 @@ impl Reactor {
             return None;
         };
         let (mut presentation, frames) = system.presentation(layout)?;
+        let has_fullscreen_transition = system.has_fullscreen_transition(layout);
         // Project the geometry before taking the presenter lock.
         let frames: Vec<_> = frames.collect();
-        let previous = self.presentations.remove(&space).and_then(|p| p.headless);
         let gesture = gesture.or_else(|| {
             self.viewport_gesture
                 .as_ref()
@@ -518,12 +518,39 @@ impl Reactor {
         });
         let now = Instant::now();
         let control = self.animation_tx.as_ref().map(|tx| tx.control.lock());
-        let mut covered = HashSet::default();
         let semantic = gesture.is_none() && !presentation.gesturing();
+        let fullscreen_transition = animate
+            && semantic
+            && (has_fullscreen_transition
+                || frames.iter().any(|&(wid, base_frame, fixed)| {
+                    fixed
+                        && Some(wid) != skip
+                        && self.windows.window(wid).is_some_and(|window| {
+                            let current = control.as_ref().map_or(window.frame_monotonic, |c| {
+                                c.frame(wid, window.frame_monotonic)
+                            });
+                            let target = presentation.target_frame(base_frame, fixed, scale);
+                            let target = bound.map_or(target, |bounds| bounds.apply(target));
+                            !current.same_as(target)
+                        })
+                }));
+        if fullscreen_transition {
+            drop(control);
+            if let Some(ws) =
+                self.layout_manager.layout_engine.workspaces_mut().workspaces.get_mut(workspace)
+                && let LayoutSystemKind::Scrolling(system) = &mut ws.layout_system
+            {
+                system.finish_viewport(layout);
+            }
+            self.stop_camera(space);
+            return None;
+        }
+        let previous = self.presentations.remove(&space).and_then(|p| p.headless);
+        let mut covered = HashSet::default();
         let windows = frames
             .into_iter()
             .filter_map(|(wid, base_frame, fixed)| {
-                if Some(wid) == skip {
+                if Some(wid) == skip || (animate && semantic && fixed) {
                     return None;
                 }
                 let window = self.windows.window(wid)?;
@@ -551,7 +578,7 @@ impl Reactor {
                     handle: app.handle.with_scrolling_bounds(bound),
                     wid,
                     wsid: window.info.sys_id,
-                    from: window.frame_monotonic,
+                    from: frame,
                     to: base_frame,
                     fixed,
                     announced: false,

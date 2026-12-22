@@ -440,6 +440,16 @@ impl AnimationManager {
                 camera.begin();
                 self.motions.push(Motion::Viewport(*camera));
             }
+            Message::StopCamera(space) => {
+                for motion in &mut self.motions {
+                    if let Motion::Viewport(camera) = motion
+                        && camera.identity.space == space
+                    {
+                        camera.stop();
+                    }
+                }
+                self.retire();
+            }
             Message::Stop(mut windows) => {
                 windows.sort_unstable();
                 self.stop_windows(&windows);

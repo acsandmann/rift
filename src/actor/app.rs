@@ -956,18 +956,13 @@ fn write_frame(
         );
         failed.size = failed_with(elem.set_size(shrunk));
     }
-    // Avoid showing the old narrow column at the fullscreen origin while
-    // waiting for AXSize (#772). Unsafe origins were handled above.
-    let grow_left =
-        !shrinks && elem.scrolling_bounds().is_some_and(|b| b.can_grow_left(current, target));
-    let move_first = grows && !grow_left;
-    if writes.position && move_first {
+    if writes.position && grows {
         failed.position = failed_with(elem.set_position(target.origin));
     }
     if writes.size {
         failed.size |= failed_with(elem.set_size(target.size));
     }
-    if writes.position && !move_first {
+    if writes.position && !grows {
         failed.position = failed_with(elem.set_position(target.origin));
     }
     if unresponsive {
@@ -1063,8 +1058,12 @@ fn write_interactive_frame(
     source: FrameSource,
 ) {
     if let Some(bounds) = elem.scrolling_bounds() {
-        frame = bounds.apply(CGRect::new(frame.origin, hint.size));
-        set_size = false;
+        frame = if source == FrameSource::Viewport {
+            set_size = false;
+            bounds.apply(CGRect::new(frame.origin, hint.size))
+        } else {
+            bounds.apply(frame)
+        };
     }
     if source == FrameSource::Ordinary {
         // A coalesced resize flag describes skipped samples. Compare against
@@ -3214,7 +3213,7 @@ mod frame_tests {
     }
 
     #[test]
-    fn scrolling_fullscreen_grows_before_moving_a_right_column_left() {
+    fn scrolling_fullscreen_moves_before_growing_and_ordinary_interactive_writes_resize() {
         let screen = rect(0., 0., 1440., 900.);
         let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []));
         let from = rect(724., 8., 708., 884.);
@@ -3232,8 +3231,32 @@ mod frame_tests {
                 reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
                 to
             );
-            assert_eq!(*window.calls.borrow(), ["size", "position", "frame"]);
+            assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
         }
+
+        // Ordinary transitions on a scrolling workspace animate both position and size,
+        // while viewport pans keep the accepted size fixed.
+        let step = rect(400., 4., 1036., 892.);
+        let mut hint = from;
+        let window = FakeWindow {
+            frame: Cell::new(from),
+            ..Default::default()
+        };
+        let target = AuthorizedFrameTarget {
+            target: &window,
+            authority: &authority,
+            wsid: None,
+        };
+        write_interactive_frame(&target, &mut hint, step, true, FrameSource::Ordinary);
+        assert_eq!(window.calls.take(), ["position", "size"]);
+        assert_eq!(window.frame.get(), step);
+        assert_eq!(hint, step);
+
+        let mut viewport_hint = from;
+        window.frame.set(from);
+        write_interactive_frame(&target, &mut viewport_hint, step, true, FrameSource::Viewport);
+        assert_eq!(window.calls.take(), ["position"]);
+        assert_eq!(window.frame.get(), rect(400., 4., 708., 884.));
     }
 
     #[test]
