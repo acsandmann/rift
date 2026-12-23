@@ -42,8 +42,8 @@ use crate::actor::reactor::{
 };
 use crate::actor::wm_controller::{WmCmd, WmCommand};
 use crate::common::config::{
-    ActiveWorkspaceLabel, LayoutMode, MenuBarDisplayMode, MenuBarSettings, TextIndicatorStyle,
-    WorkspaceDisplayStyle, WorkspaceSelector, restore_file,
+    ActiveWorkspaceLabel, BindingModeStyle, LayoutMode, MenuBarDisplayMode, MenuBarSettings,
+    TextIndicatorStyle, WorkspaceDisplayStyle, WorkspaceSelector, restore_file,
 };
 use crate::layout_engine::{LayoutCommand, LayoutEngine, RestoreScope, RestoreSource};
 use crate::sys::hotkey::{Hotkey, KeyCode, Modifiers};
@@ -130,9 +130,9 @@ impl TextIndicator {
         &mut self,
         workspace: &Workspace,
         fullscreen: bool,
+        style: TextIndicatorStyle,
         settings: &MenuBarSettings,
     ) -> Option<&NSImage> {
-        let style = settings.text_indicator_style;
         let label = text_indicator_label(workspace, fullscreen).into_owned();
         let symbol = workspace_symbol_name(workspace, fullscreen, settings).map(str::to_owned);
         self.images
@@ -414,29 +414,38 @@ impl MenuIcon {
             TextIndicator::default()
         });
         let show_fullscreen = settings.show_fullscreen_indicator;
+        let (style, mode_title) = settings.text_indicator(binding_mode);
+        let highlight = settings.show_binding_mode
+            && settings.binding_mode_style == BindingModeStyle::Highlight;
+        let binding_changed = text.binding_mode != binding_mode;
         let workspaces = || displays.iter().flat_map(|display| &display.workspaces);
-        // Reserve enough space for every workspace and fullscreen state. Compare
+        // Reserve enough space for every workspace, fullscreen state, and highlight. Compare
         // borrowed labels so switching workspaces does not allocate a new width key.
-        if text.binding_mode != binding_mode
+        if (!highlight && binding_changed)
             || text.show_fullscreen != show_fullscreen
             || !workspaces()
                 .map(|workspace| (workspace.index, workspace.name.as_str()))
                 .eq(text.labels.iter().map(|(index, name)| (*index, name.as_str())))
         {
+            let styles: &[TextIndicatorStyle] = if highlight {
+                &[TextIndicatorStyle::Plain, TextIndicatorStyle::Badge]
+            } else {
+                &[style]
+            };
             text.images.clear();
             let mut width: f64 = 0.0;
             text.labels.clear();
             for workspace in workspaces() {
                 for fullscreen in [false, true].into_iter().take(1 + usize::from(show_fullscreen)) {
-                    let image = text.workspace_image(workspace, fullscreen, settings);
-                    set_status_workspace(&button, workspace, fullscreen, binding_mode, image);
-                    // fittingSize would wrap the title to the current item length.
-                    width = width.max(button.intrinsicContentSize().width.ceil());
+                    for &style in styles {
+                        let image = text.workspace_image(workspace, fullscreen, style, settings);
+                        set_status_workspace(&button, workspace, fullscreen, mode_title, image);
+                        // fittingSize would wrap the title to the current item length.
+                        width = width.max(button.intrinsicContentSize().width.ceil());
+                    }
                 }
                 text.labels.push((workspace.index, workspace.name.clone()));
             }
-            text.binding_mode.clear();
-            text.binding_mode.push_str(binding_mode);
             text.show_fullscreen = show_fullscreen;
             if self.prev_width != width {
                 item.setLength(width);
@@ -450,10 +459,12 @@ impl MenuIcon {
             .displayed_workspace
             .as_ref()
             .map(|(index, name, fullscreen)| (*index, name.as_str(), *fullscreen));
-        if displayed != Some((active_workspace.index, &active_workspace.name, fullscreen)) {
-            let image = text.workspace_image(active_workspace, fullscreen, settings);
-            set_status_workspace(&button, active_workspace, fullscreen, binding_mode, image);
-            let description = image.map(|_| {
+        if binding_changed
+            || displayed != Some((active_workspace.index, &active_workspace.name, fullscreen))
+        {
+            let image = text.workspace_image(active_workspace, fullscreen, style, settings);
+            set_status_workspace(&button, active_workspace, fullscreen, mode_title, image);
+            let description = (image.is_some() || mode_title != binding_mode).then(|| {
                 let name = text_indicator_label(active_workspace, fullscreen);
                 let label = if binding_mode.is_empty() {
                     format!("Rift, {name}")
@@ -464,6 +475,8 @@ impl MenuIcon {
             });
             let label = description.unwrap_or_else(|| button.title());
             button.setAccessibilityLabel(Some(&label));
+            text.binding_mode.clear();
+            text.binding_mode.push_str(binding_mode);
             text.displayed_workspace =
                 Some((active_workspace.index, active_workspace.name.clone(), fullscreen));
         }
@@ -1744,9 +1757,10 @@ mod layout_library_tests {
         let mut text = TextIndicator::default();
         let available = workspace("one", 0, "Reading Room", true, "bsp");
         let unavailable = workspace("two", 1, "Unavailable", true, "bsp");
-        assert!(text.workspace_image(&available, false, &settings).unwrap().isTemplate());
-        assert!(text.workspace_image(&available, true, &settings).is_none());
-        assert!(text.workspace_image(&unavailable, false, &settings).is_none());
+        let style = TextIndicatorStyle::Plain;
+        assert!(text.workspace_image(&available, false, style, &settings).unwrap().isTemplate());
+        assert!(text.workspace_image(&available, true, style, &settings).is_none());
+        assert!(text.workspace_image(&unavailable, false, style, &settings).is_none());
         assert!(text.images.values().any(Option::is_none));
     }
 
@@ -1755,8 +1769,8 @@ mod layout_library_tests {
     fn text_indicator_badges_labels_and_symbols() {
         use objc2_app_kit::NSBitmapImageRep;
 
+        let style = TextIndicatorStyle::Badge;
         let settings = MenuBarSettings {
-            text_indicator_style: TextIndicatorStyle::Badge,
             workspace_symbols: [
                 ("Reading".into(), "book".into()),
                 ("Fallback".into(), "rift.test.unavailable.symbol".into()),
@@ -1773,7 +1787,7 @@ mod layout_library_tests {
             ("A", true, false),
         ] {
             let ws = workspace("one", 6, name, true, "bsp");
-            let image = text.workspace_image(&ws, fullscreen, &settings).unwrap();
+            let image = text.workspace_image(&ws, fullscreen, style, &settings).unwrap();
             assert!(image.isTemplate() && image.size().height == BADGE_SIDE);
             assert!(if square {
                 image.size().width == BADGE_SIDE
@@ -1794,7 +1808,7 @@ mod layout_library_tests {
             );
         }
         let long = workspace("two", 0, &"Development ".repeat(20), true, "bsp");
-        assert!(text.workspace_image(&long, false, &settings).is_none());
+        assert!(text.workspace_image(&long, false, style, &settings).is_none());
     }
 
     #[test]

@@ -450,6 +450,7 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
     assert!(!settings.show_fullscreen_indicator);
     assert!(settings.workspace_symbols.is_empty());
     assert_eq!(settings.text_indicator_style, TextIndicatorStyle::Plain);
+    assert_eq!(settings.binding_mode_style, BindingModeStyle::Text);
 
     document
         .update(|source| {
@@ -459,8 +460,25 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
         .unwrap();
     let (_, config) = ConfigDocument::load(&document.to_string()).unwrap();
     assert!(!document.to_string().contains("text_indicator_style"));
+    assert!(!document.to_string().contains("binding_mode_style"));
     assert!(!config.settings.ui.menu_bar.show_binding_mode);
     assert!(config.settings.ui.menu_bar.show_fullscreen_indicator);
+}
+
+#[test]
+fn highlighted_binding_mode_swaps_the_indicator_style() {
+    use TextIndicatorStyle::{Badge, Plain};
+
+    let mut s: MenuBarSettings = toml::from_str("").unwrap();
+    assert_eq!(s.text_indicator("resize"), (Plain, "resize"));
+
+    s = toml::from_str("binding_mode_style = \"highlight\"").unwrap();
+    assert_eq!(s.text_indicator(""), (Plain, ""));
+    assert_eq!(s.text_indicator("resize"), (Badge, ""));
+    s.text_indicator_style = Badge;
+    assert_eq!(s.text_indicator("resize"), (Plain, ""));
+    s.show_binding_mode = false;
+    assert_eq!(s.text_indicator("resize"), (Badge, ""));
 }
 
 #[test]

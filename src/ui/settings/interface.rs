@@ -113,8 +113,9 @@ fn workspace_symbols(f: &mut FormBuilder, preview: &HStack) -> Rc<PageHost> {
             picker.set_enabled(enabled);
             picker.set_value(settings.workspace_symbols.get(name).map(String::as_str));
         }
-        binding.set(settings.show_binding_mode);
-        style.set(settings.text_indicator_style);
+        let (indicator_style, mode_title) = settings.text_indicator("resize");
+        binding.set(!mode_title.is_empty());
+        style.set(indicator_style);
         let active = names.iter().find(|n| **n == *selected.borrow()).or_else(|| names.first());
         if let Some(name) = active {
             show(
@@ -332,10 +333,20 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         let settings = &s.settings.ui.menu_bar;
         settings.enabled && settings.display_style == WorkspaceDisplayStyle::Text
     });
+    let binding_mode_style = f.field(
+        "binding_mode_style",
+        |s| &s.settings.ui.menu_bar,
+        |s| &mut s.settings.ui.menu_bar,
+    );
+    f.enabled(&binding_mode_style, |s| {
+        let m = &s.settings.ui.menu_bar;
+        m.enabled && m.show_binding_mode && m.display_style == WorkspaceDisplayStyle::Text
+    });
     let appearance = Section::new(&ui, "Appearance")
         .row(style)
         .row(fullscreen)
-        .row(text_indicator_style);
+        .row(text_indicator_style)
+        .row(binding_mode_style);
     let message = Rc::new(ValidationMessage::new(&ui));
     let error = Rc::downgrade(&message);
     let weak_model = f.model.clone();

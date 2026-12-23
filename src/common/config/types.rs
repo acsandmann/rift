@@ -1087,6 +1087,15 @@ pub enum TextIndicatorStyle {
     Badge,
 }
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default, ConfigEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingModeStyle {
+    #[default]
+    Text,
+    #[setting(label = "Highlight workspace")]
+    Highlight,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MenuBarSettings {
@@ -1122,6 +1131,10 @@ pub struct MenuBarSettings {
     /// Show the current workspace label or symbol plain or inside a rounded badge in Text style.
     #[setting(label = "Text indicator appearance", choices)]
     pub text_indicator_style: TextIndicatorStyle,
+    #[serde(default)]
+    /// In Text style, show the binding mode name or swap the plain and badge appearance.
+    #[setting(label = "Binding mode appearance", choices)]
+    pub binding_mode_style: BindingModeStyle,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     /// In text style, replace the current workspace name with an SF Symbol.
     /// Keys are exact workspace names. Missing or unavailable symbols use text.
@@ -1138,6 +1151,20 @@ pub struct MenuBarSettings {
 }
 
 impl MenuBarSettings {
+    /// Resolves the workspace style and the mode name to show beside it.
+    pub fn text_indicator<'a>(&self, binding_mode: &'a str) -> (TextIndicatorStyle, &'a str) {
+        if !self.show_binding_mode || binding_mode.is_empty() {
+            return (self.text_indicator_style, "");
+        }
+        match self.binding_mode_style {
+            BindingModeStyle::Text => (self.text_indicator_style, binding_mode),
+            BindingModeStyle::Highlight => match self.text_indicator_style {
+                TextIndicatorStyle::Plain => (TextIndicatorStyle::Badge, ""),
+                TextIndicatorStyle::Badge => (TextIndicatorStyle::Plain, ""),
+            },
+        }
+    }
+
     pub fn resolved_layout_folder(&self) -> PathBuf {
         let Ok(relative) = self.layout_folder.strip_prefix("~") else {
             return self.layout_folder.clone();
@@ -1159,6 +1186,7 @@ impl Default for MenuBarSettings {
             active_label: ActiveWorkspaceLabel::default(),
             display_style: WorkspaceDisplayStyle::default(),
             text_indicator_style: TextIndicatorStyle::default(),
+            binding_mode_style: BindingModeStyle::default(),
             workspace_symbols: BTreeMap::new(),
             show_fullscreen_indicator: false,
             layout_folder: default_layout_folder(),
