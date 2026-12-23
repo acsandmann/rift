@@ -430,7 +430,8 @@ impl MenuIcon {
                 for fullscreen in [false, true].into_iter().take(1 + usize::from(show_fullscreen)) {
                     let image = text.workspace_image(workspace, fullscreen, settings);
                     set_status_workspace(&button, workspace, fullscreen, binding_mode, image);
-                    width = width.max(button.fittingSize().width.ceil());
+                    // fittingSize would wrap the title to the current item length.
+                    width = width.max(button.intrinsicContentSize().width.ceil());
                 }
                 text.labels.push((workspace.index, workspace.name.clone()));
             }
@@ -473,6 +474,7 @@ const BADGE_SIDE: f64 = 20.0;
 const BADGE_INSET: f64 = 3.0;
 const BADGE_CONTENT: f64 = BADGE_SIDE - 2.0 * BADGE_INSET;
 const MAX_BADGE_WIDTH: f64 = 160.0;
+const PLAIN_SYMBOL_CONTENT: CGSize = CGSize::new(15.0, 13.0);
 
 pub fn text_indicator_image(
     label: &str,
@@ -480,11 +482,10 @@ pub fn text_indicator_image(
     style: TextIndicatorStyle,
 ) -> Option<Retained<NSImage>> {
     if let Some(symbol) = symbol.filter(|s| !s.trim().is_empty()).and_then(Symbol::named) {
-        if style == TextIndicatorStyle::Badge {
-            return badge_symbol(&symbol);
-        }
-        symbol.setTemplate(true);
-        return Some(symbol);
+        return match style {
+            TextIndicatorStyle::Plain => plain_symbol(symbol),
+            TextIndicatorStyle::Badge => badge_symbol(&symbol),
+        };
     }
     (style == TextIndicatorStyle::Badge).then(|| badge_label(label)).flatten()
 }
@@ -570,6 +571,41 @@ fn symbol_ink_bounds(symbol: &NSImage) -> Option<CGRect> {
     })
 }
 
+fn centered_symbol_rect(symbol: &NSImage, content: CGSize) -> Option<CGRect> {
+    let (s, ink) = (symbol.size(), symbol_ink_bounds(symbol)?);
+    let scale = (content.width / ink.size.width).min(content.height / ink.size.height).min(1.0);
+
+    Some(CGRect::new(
+        CGPoint::new(
+            BADGE_SIDE / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale,
+            BADGE_SIDE / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale,
+        ),
+        CGSize::new(s.width * scale, s.height * scale),
+    ))
+}
+
+// AppKit positions raw symbols by their alignment rects, which are often off-center.
+fn plain_symbol(symbol: Retained<NSImage>) -> Option<Retained<NSImage>> {
+    let rect = centered_symbol_rect(&symbol, PLAIN_SYMBOL_CONTENT)?;
+    let handler = RcBlock::new(move |_: CGRect| {
+        symbol.drawInRect_fromRect_operation_fraction(
+            rect,
+            CGRect::ZERO,
+            NSCompositingOperation::SourceOver,
+            1.0,
+        );
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(
+        CGSize::new(BADGE_SIDE, BADGE_SIDE),
+        false,
+        &handler,
+    );
+    image.setTemplate(true);
+
+    Some(image)
+}
+
 fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
     let config =
         NSImageSymbolConfiguration::configurationWithPointSize_weight(BADGE_CONTENT, unsafe {
@@ -579,15 +615,10 @@ fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
             &NSImageSymbolConfiguration::configurationPreferringMonochrome(),
         );
     let symbol = symbol.imageWithSymbolConfiguration(&config)?;
-    let (s, ink) = (symbol.size(), symbol_ink_bounds(&symbol)?);
-    let scale = (BADGE_CONTENT / ink.size.width.max(ink.size.height)).min(1.0);
-    let (w, h) = (s.width * scale, s.height * scale);
-    let dx = BADGE_SIDE / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale;
-    let dy = BADGE_SIDE / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale;
-    Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, r| {
-        let dst = CGRect::new(CGPoint::new(r.origin.x + dx, r.origin.y + dy), CGSize::new(w, h));
+    let rect = centered_symbol_rect(&symbol, CGSize::new(BADGE_CONTENT, BADGE_CONTENT))?;
+    Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, _| {
         symbol.drawInRect_fromRect_operation_fraction(
-            dst,
+            rect,
             CGRect::ZERO,
             NSCompositingOperation::DestinationOut,
             1.0,
