@@ -20,7 +20,7 @@ use objc2_core_graphics::{
 };
 use tracing::{debug, error, trace, warn};
 
-use super::reactor::{self, Event};
+use super::reactor::{self, Event, InputTarget};
 use crate::actor;
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::{self, WmCommand, WmEvent};
@@ -922,15 +922,22 @@ impl Input {
                 }
                 let forward =
                     self.handle_keyboard_event(event_type, event, &mut self.state.borrow_mut());
-                if forward
-                    && event_type == CGEventType::KeyDown
-                    && CGEvent::flags(Some(event)).contains(CGEventFlags::MaskCommand)
-                    && matches!(
-                        key_code_from_event(event),
-                        Some(KeyCode::Tab | KeyCode::Space | KeyCode::Backquote)
-                    )
-                {
-                    self.events_tx.send(Event::FocusInput);
+                if forward && event_type == CGEventType::KeyDown {
+                    let command = CGEvent::flags(Some(event)).contains(CGEventFlags::MaskCommand);
+                    let key = key_code_from_event(event);
+                    if command
+                        && matches!(key, Some(KeyCode::Tab | KeyCode::Space | KeyCode::Backquote))
+                    {
+                        self.events_tx.send(Event::FocusInput);
+                    }
+                    let target = if command && key == Some(KeyCode::Tab) {
+                        Some(InputTarget::AppSwitcher)
+                    } else {
+                        window_server::key_focus_pid().map(InputTarget::Process)
+                    };
+                    if let Some(target) = target {
+                        self.events_tx.send(Event::InputDelivered(target));
+                    }
                 }
                 forward
             }
@@ -1057,6 +1064,11 @@ impl Input {
                     && !event::is_rift_synthetic_event(event)
                 {
                     self.events_tx.send(Event::FocusInput);
+                    if let Some(pid) =
+                        window_server::window_owner_at_point(CGEvent::location(Some(event)))
+                    {
+                        self.events_tx.send(Event::InputDelivered(InputTarget::Process(pid)));
+                    }
                 }
                 true
             }
