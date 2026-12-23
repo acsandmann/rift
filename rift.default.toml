@@ -250,6 +250,8 @@ active_label = "index"
 display_style = "layout"
 # show the current workspace in Text style as "plain" or "badge"
 # text_indicator_style = "plain"
+# show an active binding mode in Text style as "text" or "highlight" (swap plain/badge)
+# binding_mode_style = "text"
 # add brackets (e.g. "[2]") around fullscreen workspace indicators
 show_fullscreen_indicator = false
 # .ron files in this folder appear under Layout Files in the menu bar
