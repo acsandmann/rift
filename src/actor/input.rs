@@ -2716,7 +2716,10 @@ mod tests {
         assert!(!keys.take(id(4, 100)), "a sighting matches once");
 
         keys.forwarded(id(4, 0));
-        assert!(!keys.take(id(4, 0)), "events without a timestamp are never skipped");
+        assert!(
+            !keys.take(id(4, 0)),
+            "events without a timestamp are never skipped"
+        );
 
         for timestamp in 1..=HidKeys::CAPACITY as u64 + 1 {
             keys.forwarded(id(4, timestamp));
