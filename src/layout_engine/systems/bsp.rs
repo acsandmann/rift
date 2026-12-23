@@ -703,6 +703,21 @@ impl BspLayoutSystem {
         }
     }
 
+    pub(in crate::layout_engine) fn select_leaf_member(
+        &mut self,
+        layout: LayoutId,
+        window: WindowId,
+    ) -> Option<bool> {
+        if self.inactive.contains(&window) {
+            return None;
+        }
+        let node = self.node_for_window_in_layout(layout, window)?;
+        let changed = self.participating_window(node) != Some(window);
+        self.leaf_members_mut(node).focus(window);
+        self.select(node);
+        Some(changed)
+    }
+
     pub(in crate::layout_engine) fn insert_with_constraints(
         &mut self,
         layout: LayoutId,
@@ -1520,19 +1535,9 @@ impl LayoutSystem for BspLayoutSystem {
 
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
         match focus {
-            Focus::Select(window) => FocusResult::selection({
-                let wid = window;
-
-                if self.inactive.contains(&wid) {
-                    return FocusResult::selection(false);
-                }
-                let Some(node) = self.node_for_window_in_layout(layout, wid) else {
-                    return FocusResult::selection(false);
-                };
-                self.leaf_members_mut(node).focus(wid);
-                self.select(node);
-                true
-            }),
+            Focus::Select(window) => {
+                FocusResult::selection(self.select_leaf_member(layout, window).is_some())
+            }
             Focus::Ascend => FocusResult::selection({
                 if let Some(sel) = self.selection_of_layout(layout) {
                     let parent_opt = self.parent(sel);

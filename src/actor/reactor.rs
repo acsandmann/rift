@@ -5708,10 +5708,9 @@ impl Reactor {
             if changes.display_warp.is_some()
                 || (self.config.settings.mouse_follows_focus
                     && (self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
-                        || self.assigned_space_for_window_id(window).is_some_and(|space| {
-                            self.layout_manager.layout_engine.active_layout_mode_at(space)
-                                == crate::common::config::LayoutMode::Scrolling
-                        })))
+                        || self
+                            .assigned_space_for_window_id(window)
+                            .is_some_and(|space| changes.for_space(space).presentation.is_some())))
             {
                 changes.focus_warp = Some(window);
                 None

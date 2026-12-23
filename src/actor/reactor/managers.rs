@@ -579,15 +579,13 @@ impl Reactor {
             }
             if let Some(window) = changes.focus_warp
                 && changes.display_warp.is_none()
-                && self.layout_manager.layout_engine.active_layout_mode_at(space)
-                    == LayoutMode::Scrolling
+                && let Some((target, warp)) =
+                    changes.focus.as_mut().and_then(|plan| plan.focus_window.as_mut())
+                && *target == window
                 && let Some((_, frame)) = layout.iter().find(|(wid, _)| *wid == window)
             {
                 changes.focus_warp = None;
-                if self.screen_for_point(frame.mid()).is_some()
-                    && let Some((_, warp)) =
-                        changes.focus.as_mut().and_then(|plan| plan.focus_window.as_mut())
-                {
+                if self.screen_for_point(frame.mid()).is_some() {
                     *warp = Some(frame.mid());
                 }
             }

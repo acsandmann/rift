@@ -16491,3 +16491,99 @@ fn application_launched_requests_inventory_for_pre_observed_native_window() {
             .any(|req| matches!(req, Request::RefreshWindowInventory(_)))
     );
 }
+
+#[test]
+fn bsp_focusing_parked_joined_window_restores_tile_and_warps_mouse() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let right_tile = CGRect::new(CGPoint::new(500., 0.), CGSize::new(500., 800.));
+
+    reactor.config.settings.animate = false;
+    reactor.config.settings.mouse_follows_focus = true;
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+    set_layout_mode(&mut reactor, LayoutMode::Bsp);
+    apps.simulate_until_quiet(&mut reactor);
+
+    let mut windows = [
+        WindowId::new(1, 1),
+        WindowId::new(1, 2),
+        WindowId::new(1, 3),
+    ];
+    windows.sort_by(|a, b| {
+        let (fa, fb) = (apps.windows[a].frame, apps.windows[b].frame);
+        fa.origin
+            .x
+            .total_cmp(&fb.origin.x)
+            .then_with(|| fa.origin.y.total_cmp(&fb.origin.y))
+    });
+    let [left, top, bottom] = windows;
+
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, bottom));
+    reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Up));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&bottom].frame, right_tile);
+
+    // Switch away and back so the inactive stack member stays parked offscreen.
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&bottom].frame, right_tile);
+    assert!(apps.windows[&top].frame.intersection(&screen).size.width <= 1.);
+
+    // Focusing between already-active BSP leaves should not trigger a layout pass.
+    let before = reactor.layout_calculations.len();
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, left));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, bottom));
+    assert_eq!(reactor.layout_calculations.len(), before);
+
+    // Direct window focus must promote and unpark the hidden joined member.
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: top.into(),
+        window_server_id: None,
+    })));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(top));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.selected_window(space),
+        Some(top)
+    );
+    assert_eq!(apps.windows[&top].frame, right_tile);
+
+    // Switch away and back so `bottom` is parked, then cycle to it and verify mouse warp.
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(apps.windows[&bottom].frame.intersection(&screen).size.width <= 1.);
+
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.channels.input_tx = Some(input_tx);
+    for _ in 0..3 {
+        if reactor.layout_manager.layout_engine.focused_window() == Some(bottom) {
+            break;
+        }
+        reactor.handle_event(Event::Command(Command::Reactor(
+            ReactorCommand::CycleWorkspaceWindows { backwards: false },
+        )));
+        apps.simulate_until_quiet(&mut reactor);
+    }
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(bottom)
+    );
+    assert_eq!(
+        reactor.layout_manager.layout_engine.selected_window(space),
+        Some(bottom)
+    );
+    assert_eq!(apps.windows[&bottom].frame, right_tile);
+
+    let mut warps = Vec::new();
+    while let Ok((_, request)) = input_rx.try_recv() {
+        if let crate::actor::input::Request::Warp(point, _) = request {
+            warps.push(point);
+        }
+    }
+    assert_eq!(warps.last(), Some(&right_tile.mid()));
+}

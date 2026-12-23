@@ -2328,7 +2328,8 @@ impl LayoutEngine {
                     self.floating.set_last_focus(Some(wid));
                 } else if let Some((ws_id, layout)) = self.workspaces.active_layout_for_space(space)
                 {
-                    if !self.workspaces[ws_id].layout_system.contains_window(layout, wid) {
+                    let system = &mut self.workspaces[ws_id].layout_system;
+                    if !system.contains_window(layout, wid) {
                         warn!(
                             "WindowFocused ignored: wid={:?} not in active layout for space {:?}",
                             wid, space
@@ -2336,25 +2337,28 @@ impl LayoutEngine {
                         return EventResponse::default();
                     }
                     let preserve_selection = self.focused_window == Some(wid)
-                        && self.workspaces[ws_id]
-                            .layout_system
-                            .selection_contains_window(layout, wid);
+                        && system.selection_contains_window(layout, wid);
                     self.focused_window = Some(wid);
-                    let selection_changed =
-                        self.workspaces[ws_id].layout_system.selected_window(layout) != Some(wid);
-                    if !preserve_selection {
-                        let _ = self.workspaces[ws_id]
-                            .layout_system
-                            .focus(layout, Focus::Select(wid))
-                            .handled;
-                    }
+                    let changed = match system {
+                        LayoutSystemKind::Bsp(bsp) => {
+                            !preserve_selection
+                                && bsp.select_leaf_member(layout, wid).unwrap_or(false)
+                        }
+                        _ => {
+                            let selection_changed = system.selected_window(layout) != Some(wid);
+                            if !preserve_selection {
+                                let _ = system.focus(layout, Focus::Select(wid)).handled;
+                            }
+                            selection_changed
+                                && matches!(
+                                    system,
+                                    LayoutSystemKind::Scrolling(_) | LayoutSystemKind::Floating(_)
+                                )
+                        }
+                    };
                     self.workspaces.set_last_focused_window(space, ws_id, Some(wid));
                     return EventResponse {
-                        changed: selection_changed
-                            && matches!(
-                                self.active_layout_mode_at(space),
-                                LayoutMode::Scrolling | LayoutMode::Floating
-                            ),
+                        changed,
                         ..EventResponse::default()
                     };
                 } else {
