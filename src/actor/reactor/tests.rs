@@ -1105,7 +1105,7 @@ fn gesture_routes_exclude_disabled_displays_and_clear_when_all_are_disabled() {
             .last()
             .expect("activation changes must update gesture routing, including an empty set");
         assert_eq!(
-            modes.into_iter().map(|(space, _)| space).collect::<Vec<_>>(),
+            modes.into_iter().map(|(space, _, _)| space).collect::<Vec<_>>(),
             expected
         );
     }
@@ -3414,6 +3414,48 @@ fn scrolling_boundary_discards_the_original_focus_decision_after_switching() {
     assert_eq!(request.focus_window.map(|(window, _)| window), Some(incoming));
     assert_eq!(request.focus_quiet, Quiet::Yes);
     assert!(raises.try_recv().is_err());
+}
+
+#[test]
+fn vertical_scrolling_boundary_propagates_along_vertical_axis() {
+    use crate::common::config::ScrollingOrientation;
+    for (invert, direction, expected_workspace) in [
+        (false, Direction::Down, 1),
+        (false, Direction::Up, 2),
+        (true, Direction::Down, 2),
+        (true, Direction::Up, 1),
+    ] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(3);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+        let space = SpaceId::new(1);
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+        reactor.config.settings.layout.scrolling.orientation = ScrollingOrientation::Vertical;
+        reactor.config.settings.layout.scrolling.gestures.propagate_to_workspace_swipe = true;
+        reactor.config.settings.layout.scrolling.gestures.invert_vertical = invert;
+        reactor.config.settings.gestures.skip_empty = false;
+        reactor.config.settings.gestures.haptics_enabled = false;
+        reactor
+            .layout_manager
+            .layout_engine
+            .set_layout_settings(&reactor.config.settings.layout);
+
+        reactor.commit_test(|reactor, changes| {
+            reactor.reconcile_layout_response(
+                changes,
+                layout::EventResponse {
+                    boundary_hit: Some(direction),
+                    ..Default::default()
+                },
+                None,
+            );
+        });
+
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(expected_workspace),
+            "invert={invert}, direction={direction:?}"
+        );
+    }
 }
 
 #[test]

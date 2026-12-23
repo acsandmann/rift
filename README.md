@@ -26,7 +26,7 @@
 ## features
 - multiple layout styles
   - tiling (i3/sway-like)
-  - scrolling columns (niri-style)
+  - scrolling columns (niri-style, auto horizontal/vertical by display shape)
   - binary space partitioning (bspwm-like)
   - stack (accordion)
   - master-stack (dwm-like)

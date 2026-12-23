@@ -69,7 +69,7 @@ fn fresh(
     for (space, display) in spaces {
         let size = CGSize::new(1200.0, 800.0);
         let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(*space, size));
-        engine.update_space_display(*space, Some(*display));
+        engine.update_space_display(*space, Some(*display), Some(CGRect::new(CGPoint::ZERO, size)));
     }
     (engine, store)
 }
@@ -398,10 +398,11 @@ fn single_display_restore_keeps_the_surviving_desktops_catalog() {
         let mut engine = LayoutEngine::new(&settings, &LayoutSettings::default());
         engine.workspaces.ensure_visible_spaces(&[current], 1, |_| None);
         engine.workspaces.ensure_space_initialized(old);
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1200.0, 800.0));
         if exposed {
-            engine.update_space_display(old, Some("display"));
+            engine.update_space_display(old, Some("display"), Some(frame));
         }
-        engine.update_space_display(current, Some("display"));
+        engine.update_space_display(current, Some("display"), Some(frame));
         let expected = engine.workspaces.workspace_ids(current);
         let saved = engine.serialize_to_string(&WindowStore::default());
         let (mut engine, mut store) = boot(&settings, &saved);

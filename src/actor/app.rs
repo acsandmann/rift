@@ -3261,10 +3261,22 @@ mod frame_tests {
     #[test]
     fn scrolling_resize_does_not_teleport_visible_window_to_screen_edge() {
         let screen = rect(0., 0., 1440., 900.);
-        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+        let single = FrameAuthority(
+            None,
+            ScrollingDisplayBounds::for_screen(
+                screen,
+                [],
+                crate::common::config::ScrollingOrientation::Horizontal,
+            ),
+            None,
+        );
         let dual = FrameAuthority(
             None,
-            ScrollingDisplayBounds::for_screen(screen, [rect(1440., 0., 1440., 900.)]),
+            ScrollingDisplayBounds::for_screen(
+                screen,
+                [rect(1440., 0., 1440., 900.)],
+                crate::common::config::ScrollingOrientation::Horizontal,
+            ),
             None,
         );
         for (authority, from, to, check_right) in [
@@ -3319,8 +3331,15 @@ mod frame_tests {
                 size_step: 10.,
                 ..Default::default()
             };
-            let authority =
-                FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+            let authority = FrameAuthority(
+                None,
+                ScrollingDisplayBounds::for_screen(
+                    screen,
+                    [],
+                    crate::common::config::ScrollingOrientation::Horizontal,
+                ),
+                None,
+            );
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,

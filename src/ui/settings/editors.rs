@@ -2322,6 +2322,40 @@ fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
             move |s| clear_gaps(s, &id, outer),
         ));
     }
+    let orientation_get = uuid.clone();
+    let orientation_set = uuid.clone();
+    let orientation = f.inherited_popup(
+        "Scrolling orientation",
+        vec![
+            ("Auto", ScrollingOrientation::Auto),
+            ("Horizontal", ScrollingOrientation::Horizontal),
+            ("Vertical", ScrollingOrientation::Vertical),
+        ],
+        move |s| {
+            s.settings
+                .layout
+                .scrolling
+                .per_display
+                .get(&orientation_get)
+                .and_then(|o| o.orientation)
+        },
+        |s| s.settings.layout.scrolling.orientation,
+        move |s, value| {
+            let scrolling = &mut s.settings.layout.scrolling;
+            let inherited = scrolling.orientation;
+            let override_ = scrolling.per_display.entry(orientation_set.clone()).or_default();
+            override_.orientation = value.filter(|v| *v != inherited);
+            if override_.orientation.is_none()
+                && override_.column_width_ratio.is_none()
+                && override_.min_column_width_ratio.is_none()
+                && override_.max_column_width_ratio.is_none()
+            {
+                scrolling.per_display.remove(&orientation_set);
+            }
+        },
+    )
+    .tooltip("Auto follows this display's shape: portrait uses vertical, landscape or square horizontal.");
+    section = section.row(orientation);
     const WIDTHS: [&str; 3] = ["Default", "Minimum", "Maximum"];
     fn width_mut(o: &mut ScrollingWidthOverride, field: usize) -> &mut Option<f64> {
         match field {
@@ -2365,7 +2399,9 @@ fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
                         let inherited = inherited_width(scrolling, field);
                         let o = scrolling.per_display.entry(set_id.clone()).or_default();
                         *width_mut(o, field) = value.filter(|v| (*v - inherited).abs() > 1e-9);
-                        if (0..3).all(|field| width_mut(o, field).is_none()) {
+                        if o.orientation.is_none()
+                            && (0..3).all(|field| width_mut(o, field).is_none())
+                        {
                             scrolling.per_display.remove(&set_id);
                         }
                     },
@@ -2387,7 +2423,19 @@ fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
         message,
         move |s| s.settings.layout.scrolling.per_display.contains_key(&id),
         move |s| {
-            s.settings.layout.scrolling.per_display.remove(&clear_id);
+            let scrolling = &mut s.settings.layout.scrolling;
+            let empty = match scrolling.per_display.get_mut(&clear_id) {
+                Some(override_) => {
+                    override_.column_width_ratio = None;
+                    override_.min_column_width_ratio = None;
+                    override_.max_column_width_ratio = None;
+                    override_.orientation.is_none()
+                }
+                None => false,
+            };
+            if empty {
+                scrolling.per_display.remove(&clear_id);
+            }
         },
     ));
     let preview = super::pages::gap_preview(ui, &mut f, Some(uuid.clone()), super::pages::PREVIEW);

@@ -16,7 +16,7 @@ use objc2_app_kit::NSAccessibility;
 
 use super::*;
 use crate::common::config::{
-    LayoutMode, MasterStackSide, ScrollingAlignment, StackDefaultOrientation,
+    LayoutMode, MasterStackSide, ScrollingAlignment, ScrollingOrientation, StackDefaultOrientation,
 };
 use crate::layout_engine::Orientation;
 
@@ -431,12 +431,20 @@ impl Inspector {
                 page.synchronize(&model);
             }
         }
+        let display_frame = {
+            let displays = model.env.displays.borrow();
+            displays
+                .iter()
+                .find(|display| display.space.is_some())
+                .or_else(|| displays.first())
+                .map(|display| display.frame)
+        };
         let source = model.source.borrow();
         self.update_selection(&source);
         for (tile, &(_, mode)) in self.tiles.iter().zip(pages::layouts()) {
             let preview = tile.preview();
             preview.set_windows(
-                &sample(&source, mode, preview.canvas_size()),
+                &sample(&source, mode, preview.canvas_size(), display_frame),
                 PreviewAnimation::Immediate,
             );
         }
@@ -568,7 +576,12 @@ fn display_summary(source: &ConfigSource, env: Option<&Env>) -> String {
 
 /// Four deterministic sample windows, in canvas points. No window-system queries,
 /// parsing, heap allocation, or configuration mutations are needed for this illustration.
-fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWindow; 4] {
+fn sample(
+    source: &ConfigSource,
+    mode: LayoutMode,
+    size: CGSize,
+    display_frame: Option<CGRect>,
+) -> [PreviewWindow; 4] {
     // Keep all four native identities across selections; unused sample windows have zero area.
     let mut windows = std::array::from_fn(|id| PreviewWindow::new(id as u64, CGRect::ZERO));
     let mut count = 0;
@@ -687,17 +700,38 @@ fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWind
         }
         LayoutMode::Scrolling => {
             let settings = &layout.scrolling;
-            let column = (w * settings.column_width_ratio).max(8.0);
-            let anchor = match settings.alignment {
-                ScrollingAlignment::Left => 0.0,
-                ScrollingAlignment::Center => (w - column) / 2.0,
-                ScrollingAlignment::Right => w - column,
-            };
-            for i in -1..=1 {
-                let x = anchor + i as f64 * (column + gap);
-                let left = x.max(0.0);
-                let right = (x + column).min(w);
-                add(left, 0.0, (right - left).max(0.0), h);
+            match settings.orientation.resolve(display_frame) {
+                ScrollingOrientation::Auto => {
+                    unreachable!("auto orientation resolves to a concrete axis")
+                }
+                ScrollingOrientation::Horizontal => {
+                    let column = (w * settings.column_width_ratio).max(8.0);
+                    let anchor = match settings.alignment {
+                        ScrollingAlignment::Left => 0.0,
+                        ScrollingAlignment::Center => (w - column) / 2.0,
+                        ScrollingAlignment::Right => w - column,
+                    };
+                    for i in -1..=1 {
+                        let x = anchor + i as f64 * (column + gap);
+                        let left = x.max(0.0);
+                        let right = (x + column).min(w);
+                        add(left, 0.0, (right - left).max(0.0), h);
+                    }
+                }
+                ScrollingOrientation::Vertical => {
+                    let column = (h * settings.column_width_ratio).max(8.0);
+                    let anchor = match settings.alignment {
+                        ScrollingAlignment::Left => 0.0,
+                        ScrollingAlignment::Center => (h - column) / 2.0,
+                        ScrollingAlignment::Right => h - column,
+                    };
+                    for i in -1..=1 {
+                        let y = anchor + i as f64 * (column + gap);
+                        let top = y.max(0.0);
+                        let bottom = (y + column).min(h);
+                        add(0.0, top, w, (bottom - top).max(0.0));
+                    }
+                }
             }
         }
         LayoutMode::Floating => {

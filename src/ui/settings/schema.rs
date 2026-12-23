@@ -303,7 +303,7 @@ impl FormBuilder {
             || (kind == std::any::TypeId::of::<crate::common::config::GestureSettings>()
                 && matches!(field.key, "invert_horizontal_swipe" | "skip_empty" | "fingers"))
             || (kind == std::any::TypeId::of::<crate::common::config::ScrollingGestureSettings>()
-                && matches!(field.key, "invert_horizontal" | "fingers"));
+                && matches!(field.key, "invert_horizontal" | "invert_vertical" | "fingers"));
         let row = if redundant {
             row
         } else if self.tooltips {

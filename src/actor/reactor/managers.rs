@@ -397,7 +397,11 @@ impl Reactor {
                 let engine = &layout.layout_engine;
                 let bounds = (engine.active_layout_mode_at(space) == LayoutMode::Scrolling)
                     .then(|| {
-                        ScrollingDisplayBounds::for_screen(frame, screens.iter().map(|s| s.frame))
+                        ScrollingDisplayBounds::for_screen(
+                            frame,
+                            screens.iter().map(|s| s.frame),
+                            engine.scrolling_orientation_for_space(space),
+                        )
                     })
                     .flatten();
                 if let Some(bounds) = bounds

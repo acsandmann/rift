@@ -1,5 +1,6 @@
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
+use crate::common::config::ScrollingOrientation;
 use crate::sys::geometry::{CGRectExt, Round};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,26 +24,38 @@ impl HideCorner {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScrollingDisplayBounds {
     screen: CGRect,
-    left: bool,
-    right: bool,
+    orientation: ScrollingOrientation,
+    start: bool,
+    end: bool,
 }
 
 impl ScrollingDisplayBounds {
     pub(crate) fn for_screen(
         screen: CGRect,
         screens: impl IntoIterator<Item = CGRect>,
+        orientation: ScrollingOrientation,
     ) -> Option<Self> {
+        let horizontal = orientation == ScrollingOrientation::Horizontal;
         let mut bounds = Self {
             screen,
-            left: false,
-            right: false,
+            orientation,
+            start: false,
+            end: false,
         };
         for other in screens.into_iter().filter(|other| *other != screen) {
-            if other.max().y <= screen.origin.y || other.origin.y >= screen.max().y {
-                continue;
+            if horizontal {
+                if other.max().y <= screen.origin.y || other.origin.y >= screen.max().y {
+                    continue;
+                }
+                bounds.start |= other.origin.x < screen.origin.x;
+                bounds.end |= other.max().x > screen.max().x;
+            } else {
+                if other.max().x <= screen.origin.x || other.origin.x >= screen.max().x {
+                    continue;
+                }
+                bounds.start |= other.origin.y < screen.origin.y;
+                bounds.end |= other.max().y > screen.max().y;
             }
-            bounds.left |= other.origin.x < screen.origin.x;
-            bounds.right |= other.max().x > screen.max().x;
         }
         Some(bounds)
     }
@@ -52,51 +65,102 @@ impl ScrollingDisplayBounds {
         current: CGRect,
         target: CGRect,
     ) -> Option<Option<CGPoint>> {
-        let w = current.size.width.max(target.size.width);
-        let safe = |x: f64| {
-            x >= self.screen.origin.x
-                && x < self.screen.max().x
-                && (!self.right || x + w <= self.screen.max().x)
+        let horizontal = self.orientation == ScrollingOrientation::Horizontal;
+        let primary_origin = |frame: CGRect| {
+            if horizontal {
+                frame.origin.x
+            } else {
+                frame.origin.y
+            }
         };
-        match (safe(current.origin.x), safe(target.origin.x)) {
+        let primary_max = |frame: CGRect| {
+            if horizontal {
+                frame.max().x
+            } else {
+                frame.max().y
+            }
+        };
+        let primary_size = |frame: CGRect| {
+            if horizontal {
+                frame.size.width
+            } else {
+                frame.size.height
+            }
+        };
+        let screen_start = primary_origin(self.screen);
+        let screen_end = primary_max(self.screen);
+        let w = primary_size(current).max(primary_size(target));
+        let safe =
+            |x: f64| x >= screen_start && x < screen_end && (!self.end || x + w <= screen_end);
+        match (safe(primary_origin(current)), safe(primary_origin(target))) {
             (true, true) => None,
             (false, true) => Some(Some(target.origin)),
             (true, false) => Some(None),
-            (false, false) => Some(Some(if self.right {
+            (false, false) => Some(Some(if self.end {
                 self.screen.origin
-            } else if current.max().x
-                <= self.screen.origin.x + HiddenWindowPlacement::REVEAL_PX + 1.0
+            } else if primary_max(current) <= screen_start + HiddenWindowPlacement::REVEAL_PX + 1.0
             {
-                CGPoint::new(
-                    self.screen.max().x - HiddenWindowPlacement::REVEAL_PX,
-                    self.screen.origin.y,
-                )
-            } else {
+                if horizontal {
+                    CGPoint::new(
+                        screen_end - HiddenWindowPlacement::REVEAL_PX,
+                        self.screen.origin.y,
+                    )
+                } else {
+                    CGPoint::new(
+                        self.screen.origin.x,
+                        screen_end - HiddenWindowPlacement::REVEAL_PX,
+                    )
+                }
+            } else if horizontal {
                 let y = current.origin.y.clamp(
                     self.screen.origin.y,
                     (self.screen.max().y - current.size.height).max(self.screen.origin.y),
                 );
-                CGPoint::new(self.screen.origin.x, y)
+                CGPoint::new(screen_start, y)
+            } else {
+                let x = current.origin.x.clamp(
+                    self.screen.origin.x,
+                    (self.screen.max().x - current.size.width).max(self.screen.origin.x),
+                );
+                CGPoint::new(x, screen_start)
             })),
         }
     }
 
     pub(crate) fn apply(self, mut frame: CGRect) -> CGRect {
-        let left = if self.left {
-            self.screen.origin.x
+        if self.orientation == ScrollingOrientation::Horizontal {
+            let left = if self.start {
+                self.screen.origin.x
+            } else {
+                self.screen.origin.x - frame.size.width + HiddenWindowPlacement::REVEAL_PX
+            };
+            let right = if self.end {
+                (self.screen.max().x - frame.size.width).max(self.screen.origin.x)
+            } else {
+                self.screen.max().x - HiddenWindowPlacement::REVEAL_PX
+            };
+            frame.origin.x = frame.origin.x.clamp(left.min(right), right);
+            frame.origin.y = frame.origin.y.clamp(
+                self.screen.origin.y,
+                (self.screen.max().y - frame.size.height).max(self.screen.origin.y),
+            );
         } else {
-            self.screen.origin.x - frame.size.width + HiddenWindowPlacement::REVEAL_PX
-        };
-        let right = if self.right {
-            (self.screen.max().x - frame.size.width).max(self.screen.origin.x)
-        } else {
-            self.screen.max().x - HiddenWindowPlacement::REVEAL_PX
-        };
-        frame.origin.x = frame.origin.x.clamp(left.min(right), right);
-        frame.origin.y = frame.origin.y.clamp(
-            self.screen.origin.y,
-            (self.screen.max().y - frame.size.height).max(self.screen.origin.y),
-        );
+            let top = if self.start {
+                self.screen.origin.y
+            } else {
+                self.screen.origin.y - frame.size.height + HiddenWindowPlacement::REVEAL_PX
+            };
+            let bottom = if self.end {
+                (self.screen.max().y - frame.size.height).max(self.screen.origin.y)
+            } else {
+                self.screen.max().y - HiddenWindowPlacement::REVEAL_PX
+            };
+            frame.origin.y = frame.origin.y.clamp(top.min(bottom), bottom);
+            frame.origin.x = frame.origin.x.clamp(
+                self.screen.origin.x,
+                (self.screen.max().x - frame.size.width).max(self.screen.origin.x),
+            );
+        }
         frame
     }
 }
@@ -236,6 +300,26 @@ mod tests {
     }
 
     #[test]
+    fn vertical_scrolling_bounds_follow_vertical_edges() {
+        let screen = rect(0.0, 0.0, 1000.0, 800.0);
+        let below = rect(0.0, 800.0, 1000.0, 800.0);
+        let bounds =
+            ScrollingDisplayBounds::for_screen(screen, [below], ScrollingOrientation::Vertical)
+                .unwrap();
+        let frame = bounds.apply(rect(100.0, 900.0, 200.0, 100.0));
+        assert_eq!(frame.origin.y, 700.0);
+        let frame = bounds.apply(rect(-500.0, 100.0, 200.0, 100.0));
+        assert_eq!(frame.origin.x, 0.0);
+
+        let bounds =
+            ScrollingDisplayBounds::for_screen(screen, [], ScrollingOrientation::Vertical).unwrap();
+        let frame = bounds.apply(rect(100.0, 900.0, 200.0, 100.0));
+        assert_eq!(frame.origin.y, 799.0);
+        let frame = bounds.apply(rect(100.0, -900.0, 200.0, 100.0));
+        assert_eq!(frame.origin.y, -99.0);
+    }
+
+    #[test]
     fn scrolling_retains_its_display_across_topologies_and_rounding() {
         let screen = rect(-1200.5, -900.5, 1000.0, 800.0);
         for neighbor in [
@@ -245,7 +329,12 @@ mod tests {
             rect(-200.5, -900.5, 1000.0, 800.0),
             rect(-250.5, -150.5, 1000.0, 800.0),
         ] {
-            let bounds = ScrollingDisplayBounds::for_screen(screen, [neighbor]).unwrap();
+            let bounds = ScrollingDisplayBounds::for_screen(
+                screen,
+                [neighbor],
+                ScrollingOrientation::Horizontal,
+            )
+            .unwrap();
             for scale in [1.0_f64, 2.0] {
                 for x in [-3000.25, -1250.25, -200.25, 1000.25] {
                     let frame =
