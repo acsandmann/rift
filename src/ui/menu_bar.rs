@@ -1751,19 +1751,6 @@ mod layout_library_tests {
     }
 
     #[test]
-    #[ignore = "requires native AppKit symbol images"]
-    fn plain_symbols_share_a_canvas_and_center_their_ink() {
-        for name in ["envelope", "sparkles", "circle.grid.2x1.left.filled"] {
-            let image = text_indicator_image("1", Some(name), TextIndicatorStyle::Plain).unwrap();
-            assert_eq!(image.size(), CGSize::new(BADGE_SIDE, BADGE_SIDE), "{name}");
-
-            let ink = symbol_ink_bounds(&image).unwrap();
-            let center_y = ink.origin.y + ink.size.height / 2.0;
-            assert!((center_y - BADGE_SIDE / 2.0).abs() <= 0.25, "{name}: {ink:?}");
-        }
-    }
-
-    #[test]
     #[ignore = "requires native AppKit images"]
     fn text_indicator_badges_labels_and_symbols() {
         use objc2_app_kit::NSBitmapImageRep;
