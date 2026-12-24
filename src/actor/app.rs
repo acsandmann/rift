@@ -627,7 +627,7 @@ pub enum Request {
     /// Carbon supplies the activation edge, while the app thread resolves the
     /// focused/main window and the quiet marker before notifying the reactor.
     ApplicationGloballyActivated(pid_t),
-    CloseWindow(Option<WindowServerId>),
+    CloseWindow(WindowId),
 
     SetWindowFrames(
         Vec<(WindowId, CGRect)>,
@@ -1776,15 +1776,20 @@ impl State {
             Request::Terminate => {
                 return Ok(true);
             }
-            Request::CloseWindow(window_server_id) => {
-                if let Some(wsid) = window_server_id
+            Request::CloseWindow(wid) => {
+                let window = self.window(wid)?;
+                if let Some(button) = window.elem.close_button()? {
+                    button.press()?;
+                    return Ok(false);
+                }
+                if let Some(wsid) = window.window_server_id
                     && let Err(err) = window_server::make_key_window(self.pid, wsid)
                 {
-                    warn!(pid = self.pid, ?wsid, ?err, "Failed to focus close target");
+                    warn!(?wid, ?err, "Failed to focus close target");
                     return Ok(false);
                 }
                 if !event::post_command_w(self.pid) {
-                    warn!(pid = self.pid, ?window_server_id, "Failed to post Command-W");
+                    warn!(?wid, "Failed to post Command-W");
                 }
             }
             Request::RefreshWindowInventory(token) => {

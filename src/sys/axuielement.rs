@@ -333,6 +333,16 @@ impl AXUIElement {
         Ok(Some(AXUIElement::new(element)))
     }
 
+    pub fn close_button(&self) -> Result<Option<AXUIElement>> {
+        let value = match self.copy_attribute("AXCloseButton") {
+            Ok(Some(value)) => value,
+            Ok(None) | Err(Error::Ax(AXError::AttributeUnsupported)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let element = self.downcast::<RawAXUIElement>(value)?;
+        Ok(Some(AXUIElement::new(element)))
+    }
+
     pub fn attribute(&self, name: &'static str) -> Result<Option<CFRetained<CFType>>> {
         self.copy_attribute(name)
     }
@@ -355,6 +365,16 @@ impl AXUIElement {
         // request. Failing here would leave the focus unconfirmed until the raise
         // manager's timeout, stalling focus-follows-mouse.
         if status == AXError::Success || status == AXError::ActionUnsupported {
+            Ok(())
+        } else {
+            Err(Error::Ax(status))
+        }
+    }
+
+    pub fn press(&self) -> Result<()> {
+        let action = CFString::from_static_str("AXPress");
+        let status = unsafe { self.inner.perform_action(action.as_ref()) };
+        if status == AXError::Success {
             Ok(())
         } else {
             Err(Error::Ax(status))
