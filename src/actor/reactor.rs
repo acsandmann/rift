@@ -79,6 +79,11 @@ use crate::sys::window_server::{
 
 pub type Sender = actor::Sender<Event>;
 type Receiver = actor::Receiver<Event>;
+
+/// How long an app that came forward may keep the pointer from focusing without a window of its
+/// own. Some never get one: menu bar agents, or windows Accessibility does not report.
+const MOUSE_FOCUS_LAUNCH_HOLD: Duration = Duration::from_secs(5);
+
 pub use query::ReactorQueryHandle;
 
 pub(crate) use crate::model::reactor::{AppState, WindowState};
@@ -5104,6 +5109,14 @@ impl Reactor {
 
     fn blocks_mouse_focus(&self) -> bool {
         self.transient_blocks_mouse_focus()
+            // The app that just came forward has a window Rift does not know yet.
+            || self.main_window_tracker.global_frontmost().is_some_and(|pid| {
+                let since = self.main_window_tracker.frontmost_since;
+                let recent = since.is_some_and(|at| at.elapsed() < MOUSE_FOCUS_LAUNCH_HOLD);
+                (recent && !self.apps.contains_key(&pid))
+                    || (recent || self.window_inventory_manager.in_flight.contains_key(&pid))
+                        && self.windows.has_pending_window_for_pid(pid)
+            })
             || self.windows.suppresses_focus_follows_mouse(self.main_window())
     }
 

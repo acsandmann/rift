@@ -16587,3 +16587,110 @@ fn bsp_focusing_parked_joined_window_restores_tile_and_warps_mouse() {
     }
     assert_eq!(warps.last(), Some(&right_tile.mid()));
 }
+
+fn mouse_over_tile_setup() -> (
+    Reactor,
+    WindowId,
+    WindowServerId,
+    SpaceId,
+    actor::Receiver<FocusPlan>,
+) {
+    let (mut reactor, window, wsid, space, _, _) = reactor_with_window_on_space1();
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(space, window));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window));
+    let _ = reactor
+        .main_window_tracker
+        .handle_event(&Event::ApplicationGloballyActivated(window.pid));
+    let _ = reactor
+        .main_window_tracker
+        .handle_event(&Event::WindowServerFocusChanged(window, space, None));
+    window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+    let (tx, rx) = actor::channel();
+    reactor.focus_plans = Some(tx);
+    (reactor, window, wsid, space, rx)
+}
+
+#[test]
+fn mouse_does_not_refocus_tile_while_app_launches() {
+    let (mut reactor, window, wsid, _, mut rx) = mouse_over_tile_setup();
+    reactor.handle_event(Event::ApplicationGloballyActivated(77));
+    reactor.handle_loop_event(Event::MouseMoved(wsid));
+    let hit = rx.try_recv().ok().and_then(|(_, p)| p.focus_window).map(|(w, _)| w);
+    window_server::set_window_spaces_override(wsid, None);
+    assert_ne!(hit, Some(window));
+}
+
+#[test]
+fn mouse_does_not_refocus_tile_while_window_is_pending() {
+    let (mut reactor, window, wsid, space, mut rx) = mouse_over_tile_setup();
+    let pid = 77;
+    reactor.add_test_app(pid);
+    reactor.handle_event(Event::ApplicationGloballyActivated(pid));
+    let id = WindowServerId::new(20_077);
+    reactor.windows.track_window_server_info(WindowServerInfo {
+        id,
+        pid,
+        layer: 0,
+        frame: CGRect::new(CGPoint::new(300., 100.), CGSize::new(700., 600.)),
+        min_frame: CGSize::ZERO,
+        max_frame: CGSize::ZERO,
+        attributes: Default::default(),
+    });
+    reactor.windows.mark_window_server_observed(id);
+    reactor.windows.mark_window_visible(id);
+    reactor.windows.set_window_server_space(id, Some(space));
+    assert!(reactor.windows.has_pending_window_for_pid(pid));
+    reactor.handle_loop_event(Event::MouseMoved(wsid));
+    let hit = rx.try_recv().ok().and_then(|(_, p)| p.focus_window).map(|(w, _)| w);
+    window_server::set_window_spaces_override(wsid, None);
+    assert_ne!(hit, Some(window));
+}
+
+/// The window that pointer motion over the tile focuses when the frontmost app came forward long
+/// ago.
+fn focused_long_after_activation(
+    reactor: &mut Reactor,
+    wsid: WindowServerId,
+    rx: &mut actor::Receiver<FocusPlan>,
+) -> Option<WindowId> {
+    reactor.main_window_tracker.frontmost_since =
+        Instant::now().checked_sub(MOUSE_FOCUS_LAUNCH_HOLD);
+    reactor.handle_loop_event(Event::MouseMoved(wsid));
+    rx.try_recv()
+        .ok()
+        .and_then(|(_, plan)| plan.focus_window)
+        .map(|(window, _)| window)
+}
+
+#[test]
+fn mouse_focus_returns_when_the_frontmost_app_is_never_tracked() {
+    let (mut reactor, window, wsid, _, mut rx) = mouse_over_tile_setup();
+    // A menu bar agent, which Rift leaves alone, stays frontmost after its panel closes.
+    reactor.handle_event(Event::ApplicationGloballyActivated(77));
+    let hit = focused_long_after_activation(&mut reactor, wsid, &mut rx);
+    window_server::set_window_spaces_override(wsid, None);
+    assert_eq!(hit, Some(window));
+}
+
+#[test]
+fn mouse_focus_returns_when_a_window_is_never_reported_by_its_app() {
+    let (mut reactor, window, wsid, space, mut rx) = mouse_over_tile_setup();
+    let pid = 77;
+    reactor.add_test_app(pid);
+    reactor.handle_event(Event::ApplicationGloballyActivated(pid));
+    let id = WindowServerId::new(20_077);
+    let frame = CGRect::new(CGPoint::ZERO, CGSize::new(700., 600.));
+    reactor.track_test_window_server_info(id, pid, frame);
+    reactor.windows.mark_window_server_observed(id);
+    reactor.windows.mark_window_visible(id);
+    reactor.windows.set_window_server_space(id, Some(space));
+
+    // A window that has just appeared is being looked up.
+    reactor.request_window_inventory(pid);
+    assert!(reactor.window_inventory_manager.in_flight.contains_key(&pid));
+    let during = focused_long_after_activation(&mut reactor, wsid, &mut rx);
+    reactor.forget_window_inventory(pid);
+    let after = focused_long_after_activation(&mut reactor, wsid, &mut rx);
+    window_server::set_window_spaces_override(wsid, None);
+    assert_eq!((during, after), (None, Some(window)));
+}
