@@ -55,6 +55,20 @@ impl Update {
             .map(|display| display.workspaces.as_slice())
             .unwrap_or_default()
     }
+
+    /// Whether both show the same active workspace on each display and the same context display.
+    fn same_active_workspaces(&self, other: &Self) -> bool {
+        fn active(display: &DisplayWorkspaces) -> Option<&str> {
+            let active = display.workspaces.iter().find(|workspace| workspace.is_active);
+            active.map(|workspace| workspace.id.as_str())
+        }
+        self.displays.len() == other.displays.len()
+            && self.displays.iter().zip(&other.displays).all(|(a, b)| {
+                a.space == b.space
+                    && a.is_active_context == b.is_active_context
+                    && active(a) == active(b)
+            })
+    }
 }
 
 pub enum Event {
@@ -134,12 +148,13 @@ impl Menu {
     }
 
     pub async fn run(mut self) {
-        // Updates are latest-wins: only the newest one is applied once updates go quiet.
+        // Updates are latest-wins: a workspace switch is applied at once, anything else once
+        // updates go quiet.
         const DEBOUNCE: Duration = Duration::from_millis(150);
 
         let mut pending: Option<Update> = None;
         // Reusable main-run-loop timers; idle while disarmed, so they cost no thread or wakeup.
-        // The debounce stays exact: it already delays the visible workspace indicator.
+        // The debounce stays exact: it already delays visible window changes.
         let mut debounce = Timer::manual();
         // Nothing waits on a layout-folder rescan, so it may coalesce with other wakeups.
         let mut refresh_layouts = Timer::manual().with_tolerance(Duration::from_millis(50));
@@ -170,8 +185,18 @@ impl Menu {
                             let _enter = span.enter();
                             match event {
                                 Event::Update(update) => {
-                                    pending = Some(update);
-                                    debounce.set_next_fire(DEBOUNCE);
+                                    if self
+                                        .last_update
+                                        .as_ref()
+                                        .is_some_and(|last| last.same_active_workspaces(&update))
+                                    {
+                                        pending = Some(update);
+                                        debounce.set_next_fire(DEBOUNCE);
+                                    } else {
+                                        // An older pending update must not be drawn over this one.
+                                        pending = None;
+                                        self.handle_update(update);
+                                    }
                                 }
                                 Event::BindingModeChanged(mode) => {
                                     self.binding_mode = mode;
@@ -463,5 +488,28 @@ mod tests {
         changed = base.clone();
         changed.displays.pop();
         assert_ne!(before, sig(&changed));
+    }
+
+    #[test]
+    fn only_a_switch_changes_the_active_workspaces() {
+        let mut base = update(vec![workspace("bsp"), workspace("bsp")]);
+        base.displays[0].workspaces[1].id = "VirtualWorkspaceId(2v1)".into();
+        base.displays[0].workspaces[1].is_active = false;
+
+        let mut changed = base.clone();
+        changed.displays[0].workspaces[0].window_count = 2;
+        changed.displays[0].workspaces[0].windows.push(CGRect::ZERO);
+        changed.displays[0].workspaces[1].has_fullscreen = true;
+        assert!(base.same_active_workspaces(&changed));
+
+        changed.displays[0].workspaces[0].is_active = false;
+        changed.displays[0].workspaces[1].is_active = true;
+        assert!(!base.same_active_workspaces(&changed));
+
+        changed = base.clone();
+        changed.displays[0].is_active_context = false;
+        assert!(!base.same_active_workspaces(&changed));
+        changed.displays.clear();
+        assert!(!base.same_active_workspaces(&changed));
     }
 }
