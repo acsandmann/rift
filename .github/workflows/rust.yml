@@ -13,11 +13,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  RUSTFLAGS: "-C debuginfo=0"
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # Use the stable toolchain shipped with the runner without updating it on each job.
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   format:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -26,17 +28,36 @@ jobs:
       - name: Format Check
         run: cargo +nightly fmt --all --check --verbose
 
-  test:
+  check:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
-      - name: Compile
-        run: cargo check --locked
-      # settings_native drives real AppKit windows, which is flaky on headless CI runners.
-      # It is ignored by default; run it locally with
-      # `cargo nextest run --run-ignored all -E 'binary(settings_native)'`.
-      - name: Test
-        run: cargo nextest run -E 'not binary(settings_native)'
+      - run: cargo check --locked
+
+  # Build the library test harness independently of the normal library linked
+  # into the binaries. Splitting by test name would rebuild the same harness.
+  test:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [library, binaries]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.suite }}
+      - name: Library tests
+        if: matrix.suite == 'library'
+        # Run in one process to avoid launching a process per test on macOS.
+        # Override the local single-thread default only for this CI suite.
+        run: cargo test --locked --lib -- --test-threads=3
+      - uses: taiki-e/install-action@nextest
+        if: matrix.suite == 'binaries'
+      # Build all integration targets. settings_native opens AppKit windows and
+      # is flaky on headless runners. Run it locally with
+      # cargo nextest run --run-ignored all -E 'binary(settings_native)'
+      - name: Binary and integration tests
+        if: matrix.suite == 'binaries'
+        run: cargo nextest run --locked --bins --test '*' -E 'not binary(settings_native)'
