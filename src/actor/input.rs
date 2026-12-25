@@ -121,6 +121,9 @@ pub struct Input {
     gesture_control: super::gesture::Control,
     gesture_filter: RefCell<gesture::Filter>,
     tap: RefCell<Option<crate::sys::event_tap::EventTap>>,
+    /// Keyboard-only tap for keys posted downstream of the HID tap.
+    session_tap: RefCell<Option<crate::sys::event_tap::EventTap>>,
+    hid_keys: RefCell<HidKeys>,
     tap_generation: Cell<u64>,
     disable_hotkey: RefCell<Option<Hotkey>>,
     binding_mode_specs: RefCell<BindingModeSpecs>,
@@ -194,6 +197,59 @@ struct CallbackCtx {
     this: *const Input,
     recovery_tx: RecoverySender,
     tap_generation: u64,
+}
+
+const KEYBOARD_EVENT_MASK: CGEventMask = (1u64 << CGEventType::KeyDown.0)
+    | (1u64 << CGEventType::KeyUp.0)
+    | (1u64 << CGEventType::FlagsChanged.0);
+
+/// Recognizes the same keyboard event at both the HID and session taps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyEventId {
+    event_type: u32,
+    key_code: i64,
+    timestamp: u64,
+}
+
+impl KeyEventId {
+    fn new(event_type: CGEventType, event: &CGEvent) -> Self {
+        Self {
+            event_type: event_type.0,
+            key_code: CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode),
+            timestamp: CGEvent::timestamp(Some(event)),
+        }
+    }
+}
+
+/// Keyboard events the HID tap forwarded that have not reached the session tap yet.
+///
+/// An unrecognized event is handled rather than skipped: handling an unbound key twice
+/// is harmless, whereas skipping an injected key would lose its hotkey.
+#[derive(Default)]
+struct HidKeys(std::collections::VecDeque<KeyEventId>);
+
+impl HidKeys {
+    const CAPACITY: usize = 32;
+
+    fn forwarded(&mut self, id: KeyEventId) {
+        // Events without a timestamp cannot be told apart.
+        if id.timestamp == 0 {
+            return;
+        }
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back(id);
+    }
+
+    /// Whether the HID tap already handled this event. Each sighting matches once.
+    fn take(&mut self, id: KeyEventId) -> bool {
+        let Some(index) = self.0.iter().position(|seen| *seen == id) else {
+            return false;
+        };
+        self.0.remove(index);
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -284,12 +340,18 @@ impl Input {
         mask
     }
 
-    fn create_tap_with_mask(
+    fn create_tap(
         &self,
+        location: CGTapLoc,
         mask: CGEventMask,
+        tap_generation: u64,
         recovery_tx: RecoverySender,
     ) -> Option<crate::sys::event_tap::EventTap> {
-        let tap_generation = self.tap_generation.get().wrapping_add(1);
+        let callback = if location == CGTapLoc::SessionEventTap {
+            session_key_callback
+        } else {
+            input_callback
+        };
         let ctx = Box::new(CallbackCtx {
             this: self as *const Input,
             recovery_tx,
@@ -299,10 +361,10 @@ impl Input {
 
         let tap = unsafe {
             crate::sys::event_tap::EventTap::new(
-                CGTapLoc::HIDEventTap,
+                location,
                 CGTapOpt::Default,
                 mask,
-                Some(input_callback),
+                Some(callback),
                 ctx_ptr,
                 Some(drop_input_ctx),
                 Some(event_tap_reenabled),
@@ -310,9 +372,7 @@ impl Input {
             )
         };
 
-        if tap.is_some() {
-            self.tap_generation.set(tap_generation);
-        } else {
+        if tap.is_none() {
             unsafe { drop(Box::from_raw(ctx_ptr as *mut CallbackCtx)) };
         }
         tap
@@ -323,6 +383,8 @@ impl Input {
             return;
         }
         self.tap.borrow_mut().take();
+        self.session_tap.borrow_mut().take();
+        self.hid_keys.borrow_mut().0.clear();
         self.reset_gestures();
     }
 
@@ -336,12 +398,29 @@ impl Input {
         if next_mask == 0 {
             return;
         }
-        let Some(new_tap) = self.create_tap_with_mask(next_mask, recovery_tx.clone()) else {
+        let generation = self.tap_generation.get().wrapping_add(1);
+        let Some(new_tap) =
+            self.create_tap(CGTapLoc::HIDEventTap, next_mask, generation, recovery_tx.clone())
+        else {
             warn!("Failed to rebuild event tap with updated mask");
             return;
         };
+        self.tap_generation.set(generation);
+
+        // Chrome Remote Desktop and similar tools post keys at the session level,
+        // which is after the HID tap. Catch those here so hotkeys work remotely.
+        let session_tap = self.create_tap(
+            CGTapLoc::SessionEventTap,
+            next_mask & KEYBOARD_EVENT_MASK,
+            generation,
+            recovery_tx.clone(),
+        );
+        if session_tap.is_none() {
+            warn!("Failed to create session event tap; hotkeys from remote desktops will not work");
+        }
 
         *self.tap.borrow_mut() = Some(new_tap);
+        *self.session_tap.borrow_mut() = session_tap;
         self.event_mask.set(next_mask);
     }
 
@@ -445,6 +524,8 @@ impl Input {
             gesture_control,
             gesture_filter: RefCell::new(gesture::Filter::default()),
             tap: RefCell::new(None),
+            session_tap: RefCell::new(None),
+            hid_keys: RefCell::new(HidKeys::default()),
             tap_generation: Cell::new(0),
             disable_hotkey: RefCell::new(disable_hotkey),
             binding_mode_specs: RefCell::new(Vec::new()),
@@ -1491,9 +1572,37 @@ unsafe extern "C-unwind" fn input_callback(
         let _ = ctx.recovery_tx.send(Recovery::NativeGestureHeld);
     }
     match result {
-        Ok(true) => event_ref.as_ptr(),
         Ok(false) => core::ptr::null_mut(),
-        Err(_) => event_ref.as_ptr(),
+        Ok(true) | Err(_) => {
+            if KEYBOARD_EVENT_MASK & (1u64 << event_type.0) != 0 {
+                this.hid_keys.borrow_mut().forwarded(KeyEventId::new(event_type, event));
+            }
+            event_ref.as_ptr()
+        }
+    }
+}
+
+/// Handles keyboard events that entered the event stream after the HID tap.
+unsafe extern "C-unwind" fn session_key_callback(
+    proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event_ref: core::ptr::NonNull<CGEvent>,
+    user_info: *mut std::ffi::c_void,
+) -> *mut CGEvent {
+    if user_info.is_null() {
+        return event_ref.as_ptr();
+    }
+    let ctx = unsafe { &*(user_info as *const CallbackCtx) };
+    let event = unsafe { event_ref.as_ref() };
+    let this = unsafe { &*ctx.this };
+
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        this.hid_keys.borrow_mut().take(KeyEventId::new(event_type, event))
+            || this.on_event(event_type, event, Some(proxy))
+    }));
+    match result {
+        Ok(false) => core::ptr::null_mut(),
+        Ok(true) | Err(_) => event_ref.as_ptr(),
     }
 }
 
@@ -2590,6 +2699,67 @@ mod tests {
                 rx.try_recv().is_err(),
                 "releasing a cancelled opener must not activate again"
             );
+        }
+    }
+
+    #[test]
+    fn session_tap_skips_only_keys_the_hid_tap_forwarded() {
+        let id = |key_code, timestamp| KeyEventId {
+            event_type: CGEventType::KeyDown.0,
+            key_code,
+            timestamp,
+        };
+        let mut keys = HidKeys::default();
+        keys.forwarded(id(4, 100));
+        assert!(!keys.take(id(4, 101)), "an injected key must be handled");
+        assert!(keys.take(id(4, 100)));
+        assert!(!keys.take(id(4, 100)), "a sighting matches once");
+
+        keys.forwarded(id(4, 0));
+        assert!(
+            !keys.take(id(4, 0)),
+            "events without a timestamp are never skipped"
+        );
+
+        for timestamp in 1..=HidKeys::CAPACITY as u64 + 1 {
+            keys.forwarded(id(4, timestamp));
+        }
+        assert_eq!(keys.0.len(), HidKeys::CAPACITY);
+        assert!(!keys.take(id(4, 1)));
+    }
+
+    /// Chrome Remote Desktop sets only the family-wide modifier masks, without the
+    /// left/right bits a physical keyboard reports.
+    #[test]
+    fn remote_modifier_flags_match_generic_bindings() {
+        for (mask, modifier_key, modifiers) in [
+            (CGEventFlags::MaskAlternate, 58, Modifiers::ALT),
+            (CGEventFlags::MaskCommand, 55, Modifiers::META),
+            (CGEventFlags::MaskControl, 59, Modifiers::CONTROL),
+        ] {
+            let (input, _wm_rx, _events_rx) = input();
+            *input.hotkeys.borrow_mut() = vec![
+                modifiers
+                    .expand_to_specific()
+                    .into_iter()
+                    .map(|m| {
+                        (Hotkey::new(m, KeyCode::KeyH), vec![WmCommand::Wm(
+                            wm_controller::WmCmd::BindingMode("default".into()),
+                        )])
+                    })
+                    .collect(),
+            ];
+
+            let modifier = CGEvent::new_keyboard_event(None, modifier_key, true).unwrap();
+            CGEvent::set_flags(Some(&modifier), mask);
+            assert!(input.on_event(CGEventType::FlagsChanged, &modifier, None));
+
+            let key = CGEvent::new_keyboard_event(None, 4, true).unwrap();
+            CGEvent::set_flags(Some(&key), mask);
+            assert!(!input.on_event(CGEventType::KeyDown, &key, None), "{mask:?} + H");
+
+            CGEvent::set_flags(Some(&key), CGEventFlags::empty());
+            assert!(input.on_event(CGEventType::KeyDown, &key, None));
         }
     }
 
