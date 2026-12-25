@@ -3668,6 +3668,16 @@ impl Reactor {
             changes.overview_changed = true;
         }
         if display_set_changed {
+            // Deferred snapshots merge change flags, so check the net display set.
+            let previous = &self.space_state.screens;
+            if !previous.is_empty()
+                && (previous.len() != screens.len()
+                    || screens.iter().any(|screen| {
+                        !previous.iter().any(|old| old.display_uuid == screen.display_uuid)
+                    }))
+            {
+                self.channels.event_broadcaster.send(BroadcastEvent::DisplaysChanged);
+            }
             if let Some(tx) = &self.animation_tx {
                 let _ = tx.send(animation::Message::Displays(
                     screens.iter().map(|s| s.id.as_u32()).collect(),

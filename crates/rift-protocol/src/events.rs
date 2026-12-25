@@ -17,6 +17,7 @@ pub enum EventKind {
     SelectionChanged,
     BindingModeChanged,
     ConfigChanged,
+    DisplaysChanged,
     #[serde(rename = "*")]
     All,
 }
@@ -32,6 +33,7 @@ impl EventKind {
             Self::LayoutChanged => "layout_changed",
             Self::SelectionChanged => "selection_changed",
             Self::BindingModeChanged => "binding_mode_changed",
+            Self::DisplaysChanged => "displays_changed",
             Self::ConfigChanged => "config_changed",
             Self::All => "*",
         }
@@ -57,6 +59,8 @@ pub enum RiftEvent {
     ConfigChanged {
         revision: u64,
     },
+    /// The connected display set changed after topology settled.
+    DisplaysChanged,
     WorkspaceChanged {
         space_id: u64,
         workspace_id: WorkspaceId,
@@ -119,6 +123,7 @@ impl RiftEvent {
     pub const fn kind(&self) -> EventKind {
         match self {
             Self::BindingModeChanged { .. } => EventKind::BindingModeChanged,
+            Self::DisplaysChanged => EventKind::DisplaysChanged,
             Self::ConfigChanged { .. } => EventKind::ConfigChanged,
             Self::WorkspaceChanged { .. } => EventKind::WorkspaceChanged,
             Self::WindowsChanged { .. } => EventKind::WindowsChanged,
@@ -142,7 +147,9 @@ impl RiftEvent {
     /// Global events have no associated macOS space.
     pub const fn space_id_opt(&self) -> Option<u64> {
         match self {
-            Self::BindingModeChanged { .. } | Self::ConfigChanged { .. } => None,
+            Self::BindingModeChanged { .. }
+            | Self::ConfigChanged { .. }
+            | Self::DisplaysChanged => None,
             Self::WorkspaceChanged { space_id, .. }
             | Self::WindowsChanged { space_id, .. }
             | Self::WindowTitleChanged { space_id, .. }
@@ -155,7 +162,9 @@ impl RiftEvent {
 
     pub fn display_uuid(&self) -> Option<&str> {
         match self {
-            Self::BindingModeChanged { .. } | Self::ConfigChanged { .. } => None,
+            Self::BindingModeChanged { .. }
+            | Self::ConfigChanged { .. }
+            | Self::DisplaysChanged => None,
             Self::WorkspaceChanged { display_uuid, .. }
             | Self::WindowsChanged { display_uuid, .. }
             | Self::WindowTitleChanged { display_uuid, .. }

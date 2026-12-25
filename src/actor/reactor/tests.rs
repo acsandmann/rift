@@ -4346,6 +4346,44 @@ fn discovery_preserves_hidden_windows_on_their_original_same_display_space() {
 }
 
 #[test]
+fn displays_changed_only_reports_net_changes_after_churn() {
+    let mut reactor = test_reactor();
+    let (tx, mut rx) = actor::channel();
+    reactor.channels.event_broadcaster = tx;
+    let mut notifications = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|(_, event)| matches!(event, BroadcastEvent::DisplaysChanged))
+            .count()
+    };
+    let snapshot = |count| {
+        let frames = (0..count)
+            .map(|i| CGRect::new(CGPoint::new(i as f64 * 1000., 0.), CGSize::new(1000., 800.)))
+            .collect();
+        let spaces = (1..=count).map(|i| Some(SpaceId::new(i))).collect();
+        space_state_event_with(frames, spaces, |state| {
+            state.display_set_changed = true;
+            state.membership_complete = true;
+        })
+    };
+
+    reactor.handle_event(snapshot(1));
+    reactor.handle_event(Event::TopologyInvalidated(next_test_topology_revision()));
+    reactor.handle_event(Event::TopologyInvalidated(next_test_topology_revision()));
+    assert_eq!(notifications(), 0);
+    reactor.handle_event(snapshot(2));
+    reactor.handle_event(snapshot(2));
+    assert_eq!(notifications(), 1);
+
+    reactor.handle_event(Event::MissionControlNativeEntered);
+    reactor.handle_event(snapshot(1));
+    reactor.handle_event(snapshot(2));
+    reactor.handle_event(Event::MissionControlNativeExited);
+    assert_eq!(notifications(), 0);
+    reactor.handle_event(snapshot(1));
+    assert_eq!(notifications(), 1);
+}
+
+#[test]
 fn forwarded_space_state_is_queued_during_mission_control_and_applied_on_exit() {
     let mut reactor = test_reactor();
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));

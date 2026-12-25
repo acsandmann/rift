@@ -52,6 +52,9 @@ pub(crate) fn execute_serialized_cli_subscription(
             env_vars.insert("RIFT_PREVIOUS_BINDING_MODE".into(), previous_mode.clone());
             env_vars.insert("RIFT_BINDING_MODE".into(), mode.clone());
         }
+        BroadcastEvent::DisplaysChanged => {
+            env_vars.insert("RIFT_EVENT_TYPE".into(), "displays_changed".into());
+        }
         BroadcastEvent::ConfigChanged { revision } => {
             env_vars.insert("RIFT_EVENT_TYPE".into(), "config_changed".into());
             env_vars.insert("RIFT_CONFIG_REVISION".into(), revision.to_string());
