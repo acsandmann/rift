@@ -16587,3 +16587,51 @@ fn bsp_focusing_parked_joined_window_restores_tile_and_warps_mouse() {
     }
     assert_eq!(warps.last(), Some(&right_tile.mid()));
 }
+
+#[test]
+fn toggle_focus_floating_recovers_after_workspace_switch() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    reactor.config.settings.layout.mode = LayoutMode::Scrolling;
+    reactor.config.settings.layout.scrolling.animate = Some(false);
+    reactor
+        .layout_manager
+        .layout_engine
+        .set_layout_settings(&reactor.config.settings.layout);
+    reactor.handle_event(space_state_event(
+        vec![CGRect::new(CGPoint::ZERO, CGSize::new(1440., 900.))],
+        vec![Some(space)],
+    ));
+    apps.make_app_and_settle(&mut reactor, 1, make_windows(2));
+    apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
+    let [t1, f1, f2] = [
+        WindowId::new(1, 1),
+        WindowId::new(1, 2),
+        WindowId::new(2, 1),
+    ];
+    let ws2 = reactor.test_workspace(space, 1);
+    assert!(reactor.assign_test_window_to_workspace(space, f2, ws2));
+    reactor.handle_event(Event::WindowServerFocusChanged(f1, space, None));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::WindowServerFocusChanged(f2, space, None));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::WindowServerFocusChanged(t1, space, None));
+
+    // Ignores stale last_floating_focus from ws2 and toggles between f1 and t1.
+    for expected in [f1, t1] {
+        reactor.handle_test_layout_command(LayoutCommand::ToggleFocusFloating);
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.main_window(), Some(expected));
+    }
+
+    // No-ops cleanly without corrupting focus when ws1 has no available floating windows.
+    reactor.handle_event(Event::WindowMinimized(f1));
+    let _ = apps.requests();
+    reactor.handle_test_layout_command(LayoutCommand::ToggleFocusFloating);
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(t1));
+    assert!(apps.requests().is_empty());
+}

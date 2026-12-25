@@ -4871,7 +4871,9 @@ impl Reactor {
             | LayoutEvent::WindowRemovedPreserveFloating(wid)
             | LayoutEvent::WindowSuspended(wid) => self
                 .assigned_space_for_window_id(*wid)
-                .or_else(|| self.layout_manager.layout_engine.space_with_window(*wid))
+                .or_else(|| {
+                    self.layout_manager.layout_engine.space_with_window(&self.windows, *wid)
+                })
                 .or_else(|| self.layout_manager.layout_engine.space_with_layout_member(*wid)),
             _ => None,
         };
@@ -5947,7 +5949,7 @@ impl Reactor {
             && let Some(space) = self
                 .layout_manager
                 .layout_engine
-                .space_with_window(wid)
+                .space_with_window(&self.windows, wid)
                 .filter(|space| self.is_space_active(*space))
                 .or_else(|| self.workspace_command_space())
         {

@@ -887,10 +887,17 @@ impl LayoutEngine {
         window_store: &WindowStore,
         space: SpaceId,
     ) -> Vec<WindowId> {
-        self.floating
-            .active_windows(space)
-            .filter(|&window| self.is_active_workspace_window(window_store, space, window))
-            .collect()
+        let mut windows: Vec<_> = self
+            .workspaces
+            .windows_in_active_workspace(window_store, space)
+            .into_iter()
+            .filter(|&window| {
+                self.floating.is_floating(window)
+                    && !window_store.is_temporarily_unavailable(window)
+            })
+            .collect();
+        windows.sort_unstable();
+        windows
     }
 
     pub(crate) fn has_other_active_floating_window(
@@ -899,9 +906,9 @@ impl LayoutEngine {
         space: SpaceId,
         wid: WindowId,
     ) -> bool {
-        self.floating.active_windows(space).any(|window| {
-            window != wid && self.is_active_workspace_window(window_store, space, window)
-        })
+        self.active_floating_windows_in_workspace(window_store, space)
+            .into_iter()
+            .any(|window| window != wid)
     }
 
     fn preferred_focus_for_workspace(
@@ -983,7 +990,6 @@ impl LayoutEngine {
         if !self.workspaces.set_active_workspace(space, workspace_id) {
             return EventResponse::default();
         }
-        self.update_active_floating_windows(window_store, space);
 
         EventResponse {
             changed: true,
@@ -1564,6 +1570,7 @@ impl LayoutEngine {
         if let Some(assignment) = window_store.workspace_for_window(wid)
             && let Some(workspace) = self.workspaces.workspaces.get_mut(assignment)
         {
+            let space = workspace.space;
             let projected = workspace
                 .active_layout()
                 .is_some_and(|layout| workspace.layout_system.contains_window(layout, wid));
@@ -1571,8 +1578,9 @@ impl LayoutEngine {
             if changed {
                 self.retile_workspaces.insert(assignment);
             }
-            let changed = changed || self.floating.is_active(workspace.space, wid);
-            self.floating.remove_active_for_window(wid);
+            let changed = changed
+                || (self.floating.is_floating(wid)
+                    && self.workspaces.active_workspace(space) == Some(assignment));
             if self.focused_window == Some(wid) {
                 self.focused_window = None;
             }
@@ -1589,13 +1597,8 @@ impl LayoutEngine {
     ) -> bool {
         let removal = self.remove_window_layout_membership(window_store, wid);
 
-        if preserve_floating {
-            self.floating.remove_active_for_window(wid);
-        } else {
-            self.floating.remove_floating(wid);
-        }
-
         if !preserve_floating {
+            self.floating.remove_floating(wid);
             self.workspaces.remove_window(window_store, wid);
             self.floating_positions.remove_window(wid);
             self.forget_persisted_window(wid);
@@ -1617,6 +1620,7 @@ impl LayoutEngine {
         if let Some(assignment) = window_store.workspace_for_window(wid)
             && let Some(workspace) = self.workspaces.workspaces.get_mut(assignment)
         {
+            let space = workspace.space;
             let projected = workspace
                 .active_layout()
                 .is_some_and(|layout| workspace.layout_system.contains_window(layout, wid));
@@ -1627,10 +1631,12 @@ impl LayoutEngine {
             if workspace.last_focused() == Some(wid) {
                 workspace.set_last_focused(None);
             }
-            return (projected || self.floating.is_active(workspace.space, wid))
-                .then_some(workspace.space);
+            return (projected
+                || (self.floating.is_floating(wid)
+                    && self.workspaces.active_workspace(space) == Some(assignment)))
+            .then_some(space);
         }
-        let mut projected_space = self.space_with_window(wid);
+        let mut projected_space = self.space_with_window(window_store, wid);
 
         // The store may already have dropped the record (for example after
         // WindowDestroyed). Layout membership is only a projection, so scrub
@@ -1668,7 +1674,6 @@ impl LayoutEngine {
             return false;
         };
 
-        let active_space_before = self.projected_space_in(assigned_workspace, wid);
         let mut inserted = false;
 
         if matches!(
@@ -1683,7 +1688,7 @@ impl LayoutEngine {
             .set_window_participation(wid, true);
 
         if should_be_floating {
-            self.floating.add_active(space, wid.pid, wid);
+            return true;
         } else if let Some(layout) = self.workspaces.active_layout(space, assigned_workspace) {
             if !self.workspaces[assigned_workspace].layout_system.contains_window(layout, wid) {
                 if matches!(
@@ -1724,12 +1729,10 @@ impl LayoutEngine {
         if inserted {
             self.restore_native_layout(window_store, assigned_workspace, Some(wid));
         }
-        if !should_be_floating && (inserted || resumed) {
+        if inserted || resumed {
             self.retile_workspaces.insert(assigned_workspace);
         }
-        inserted
-            || resumed
-            || self.projected_space_in(assigned_workspace, wid) != active_space_before
+        inserted || resumed
     }
 
     fn preserve_scrolling_window_width(&mut self, window_store: &WindowStore, wid: WindowId) {
@@ -1779,15 +1782,20 @@ impl LayoutEngine {
 
     fn projected_space_in(
         &self,
+        window_store: &WindowStore,
         workspace: VirtualWorkspaceId,
         window: WindowId,
     ) -> Option<SpaceId> {
         let current = self.workspaces.workspaces.get(workspace)?;
-        let visible = self.workspaces.active_workspace(current.space) == Some(workspace)
-            && current
+        let active = self.workspaces.active_workspace(current.space) == Some(workspace);
+        let visible = active
+            && (current
                 .active_layout()
-                .is_some_and(|layout| current.layout_system.contains_window(layout, window));
-        (visible || self.floating.is_active(current.space, window)).then_some(current.space)
+                .is_some_and(|layout| current.layout_system.contains_window(layout, window))
+                || (self.floating.is_floating(window)
+                    && window_store.workspace_for_window(window) == Some(workspace)
+                    && !window_store.is_temporarily_unavailable(window)));
+        visible.then_some(current.space)
     }
 
     pub(crate) fn space_with_layout_member(&self, wid: WindowId) -> Option<SpaceId> {
@@ -1799,8 +1807,14 @@ impl LayoutEngine {
         })
     }
 
-    pub(crate) fn space_with_window(&self, wid: WindowId) -> Option<SpaceId> {
-        self.workspaces.catalog().find_map(|id| self.projected_space_in(id, wid))
+    pub(crate) fn space_with_window(
+        &self,
+        window_store: &WindowStore,
+        wid: WindowId,
+    ) -> Option<SpaceId> {
+        self.workspaces
+            .catalog()
+            .find_map(|id| self.projected_space_in(window_store, id, wid))
     }
 
     fn active_workspace_id_and_name(
@@ -1881,8 +1895,6 @@ impl LayoutEngine {
             return;
         }
 
-        self.floating.remap_space(old_space, new_space);
-
         // Saved native arrangements are keyed by workspace; one for a deleted workspace
         // would no longer resolve.
         for deleted in self.workspaces.remap_space(window_store, old_space, new_space) {
@@ -1948,7 +1960,6 @@ impl LayoutEngine {
         let should_float = effects.should_float(was_floating);
         if should_float {
             self.floating.add_floating(window);
-            self.floating.add_active(space, window.pid, window);
         } else if was_floating {
             self.floating.remove_floating(window);
         }
@@ -2149,8 +2160,8 @@ impl LayoutEngine {
                 let source_workspace = effects.source_workspace;
                 let should_focus = effects.focus;
                 let projected_space_before = source_workspace.map_or_else(
-                    || self.space_with_window(wid),
-                    |id| self.projected_space_in(id, wid),
+                    || self.space_with_window(window_store, wid),
+                    |id| self.projected_space_in(window_store, id, wid),
                 );
                 let was_floating = self.floating.is_floating(wid);
                 let focus_request = self.apply_app_rule_outcome(
@@ -2206,7 +2217,6 @@ impl LayoutEngine {
                 }
 
                 if !relocated {
-                    self.floating.remove_active_for_window(wid);
                     let previous_selection = self
                         .workspaces
                         .active_layout(space, target_workspace)
@@ -2232,8 +2242,8 @@ impl LayoutEngine {
                             .handled;
                     }
                 }
-                membership_changed |=
-                    self.projected_space_in(target_workspace, wid) != projected_space_before;
+                membership_changed |= self.projected_space_in(window_store, target_workspace, wid)
+                    != projected_space_before;
 
                 if let Some((window, workspace)) = focus_request {
                     if self.workspaces.active_workspace(space) != Some(workspace) {
@@ -2520,14 +2530,10 @@ impl LayoutEngine {
                             wid, assigned_workspace
                         );
                     }
-
-                    self.floating.remove_active(space, wid.pid, wid);
                 }
                 self.floating.remove_floating(wid);
-                self.floating.set_last_focus(None);
             } else {
                 if let Some(space) = space {
-                    self.floating.add_active(space, wid.pid, wid);
                     if let Some((ws_id, _)) = self.workspaces.active_layout_for_space(space) {
                         self.workspaces[ws_id].layout_system.update(WindowChange::Remove(wid));
                         if options != ToggleWindowFloatingOptions::default()
@@ -2628,26 +2634,36 @@ impl LayoutEngine {
         };
 
         if let LayoutCommand::ToggleFocusFloating = &command {
-            let (mut raise_windows, selection) = if is_floating {
+            let focusable = |wid: WindowId| {
+                self.is_active_workspace_window(window_store, space, wid)
+                    && window_store.can_place_window(wid)
+            };
+            let (mut raise_windows, selection) = if self
+                .focused_window
+                .is_some_and(|wid| self.floating.is_floating(wid) && focusable(wid))
+            {
                 let system = &self.workspaces[workspace_id].layout_system;
-                (
-                    system.windows(layout, WindowQuery::Visible),
-                    system.selected_window(layout),
-                )
-            } else {
-                let selection = self.floating.last_focus();
-                let windows = self
-                    .active_floating_windows_in_workspace(window_store, space)
+                let windows: Vec<_> = system
+                    .windows(layout, WindowQuery::Visible)
                     .into_iter()
-                    .filter(|wid| Some(*wid) != selection)
+                    .filter(|&wid| focusable(wid))
                     .collect();
+                let selection = system.selected_window(layout).filter(|wid| windows.contains(wid));
+                (windows, selection)
+            } else {
+                let mut windows = self.active_floating_windows_in_workspace(window_store, space);
+                windows.retain(|&wid| window_store.can_place_window(wid));
+                let selection = self.floating.last_focus().filter(|wid| windows.contains(wid));
+                windows.retain(|&wid| Some(wid) != selection);
                 (windows, selection)
             };
-            let focus_window = selection.or_else(|| raise_windows.pop());
+            let Some(focus_window) = selection.or_else(|| raise_windows.pop()) else {
+                return EventResponse::default();
+            };
             let response = EventResponse {
                 changed: true,
                 raise_windows,
-                focus_window,
+                focus_window: Some(focus_window),
                 ..Default::default()
             };
             self.apply_focus_response(window_store, space, workspace_id, layout, &response);
@@ -3403,7 +3419,6 @@ impl LayoutEngine {
                     return EventResponse::default();
                 }
                 let placeable = window_store.can_place_window(focused_window);
-                let is_floating = self.floating.is_floating(focused_window);
                 if *follow || target_space != op_space {
                     let mut response = if *follow {
                         self.activate_workspace(
@@ -3436,9 +3451,6 @@ impl LayoutEngine {
                 let active_workspace = self.workspaces.active_workspace(op_space);
 
                 if Some(target_workspace_id) == active_workspace {
-                    if is_floating {
-                        self.floating.add_active(op_space, focused_window.pid, focused_window);
-                    }
                     return EventResponse {
                         changed: true,
                         layout_space: Some(op_space),
@@ -3729,7 +3741,6 @@ impl LayoutEngine {
                 .collect();
             let changed = self.workspaces.active_workspace(target_space) != Some(destination);
             self.workspaces.set_active_workspace(target_space, destination);
-            self.update_active_floating_windows(window_store, target_space);
             return EventResponse {
                 changed: changed || !moved.is_empty(),
                 workspace_space: Some(target_space),
@@ -3782,10 +3793,6 @@ impl LayoutEngine {
         self.workspaces[id].ensure_layout_for_size(size);
         for &window in &members {
             self.evicted.remove(&window);
-            if self.floating.is_floating(window) {
-                self.floating.remove_active_for_window(window);
-                self.floating.add_active(target, window.pid, window);
-            }
         }
 
         EventResponse {
@@ -3889,10 +3896,8 @@ impl LayoutEngine {
         self.workspaces[source].layout_system.update(WindowChange::Remove(window));
         let project_as_floating = directional.is_none() && was_floating && !target_floating_layout;
         if directional.is_none() {
-            self.floating.remove_active_for_window(window);
             if project_as_floating {
                 self.floating.add_floating(window);
-                self.floating.add_active(space, window.pid, window);
                 if observed {
                     if self.active_workspace_contains_window(space, destination, window) {
                         self.retile_workspaces.insert(destination);
@@ -3904,7 +3909,9 @@ impl LayoutEngine {
             }
             if was_floating {
                 self.floating_positions.remove_window(window);
-                self.floating.set_last_focus(Some(window));
+                if project_as_floating {
+                    self.floating.set_last_focus(Some(window));
+                }
             }
         }
 
@@ -4054,16 +4061,6 @@ impl LayoutEngine {
         if self.focused_window == Some(from) {
             self.focused_window = Some(to);
         }
-    }
-
-    fn update_active_floating_windows(&mut self, window_store: &WindowStore, space: SpaceId) {
-        let windows_in_workspace = self
-            .workspaces
-            .windows_in_active_workspace(window_store, space)
-            .into_iter()
-            .filter(|wid| !window_store.is_temporarily_unavailable(*wid))
-            .collect();
-        self.floating.rebuild_active_for_workspace(space, windows_in_workspace);
     }
 
     pub fn store_floating_window_positions(

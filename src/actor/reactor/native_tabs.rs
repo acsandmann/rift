@@ -22,7 +22,8 @@ impl Reactor {
         if !info.is_standard || info.is_minimized {
             return;
         }
-        if self.layout_manager.layout_engine.space_with_window(incoming).is_some() {
+        let engine = &self.layout_manager.layout_engine;
+        if engine.space_with_window(&self.windows, incoming).is_some() {
             return;
         }
         let native_frame = std::cell::OnceCell::<Option<CGRect>>::new();
@@ -33,7 +34,7 @@ impl Reactor {
             .filter_map(|old| {
                 let window = self.windows.window(old)?;
                 let wsid = window.info.sys_id?;
-                let space = self.layout_manager.layout_engine.space_with_window(old)?;
+                let space = engine.space_with_window(&self.windows, old)?;
                 if Some(wsid) == info.sys_id
                     || !self.is_space_active(space)
                     || self.window_in_non_active_workspace(space, old)
@@ -87,7 +88,8 @@ impl Reactor {
         let Some(window) = self.windows.window(old) else {
             return false;
         };
-        let Some(space) = self.layout_manager.layout_engine.space_with_window(old) else {
+        let Some(space) = self.layout_manager.layout_engine.space_with_window(&self.windows, old)
+        else {
             return false;
         };
         if self.windows.is_claimed(old)
