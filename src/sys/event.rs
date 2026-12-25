@@ -85,8 +85,7 @@ pub fn show_mouse() -> Result<(), CGError> { cg_ok(CGDisplayShowCursor(kCGNullDi
 
 /// Ask an application to handle its standard Command-W action.
 ///
-/// Posting to the owning process preserves application-specific close behavior (for example,
-/// closing a tab or prompting to save) instead of pressing the window's AX close button.
+/// Fallback for windows without an AX close button. Tabbed applications may close only a tab.
 pub fn post_command_w(pid: crate::sys::app::pid_t) -> bool {
     let Some(key_down) = CGEvent::new_keyboard_event(None, KEYCODE_W, true) else {
         return false;

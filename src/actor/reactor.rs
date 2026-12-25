@@ -2586,7 +2586,7 @@ impl Reactor {
                 let target = server
                     .map_or_else(|| self.main_window(), |id| self.windows.tracked_window_id(id));
                 if let Some(window) = target {
-                    self.request_close_window(window.pid, server);
+                    self.request_close_window(window);
                 } else {
                     warn!(?server, "Close target not found");
                 }
@@ -6131,16 +6131,11 @@ impl Reactor {
         self.raw_command_space().is_some_and(|space| !self.is_fullscreen_space(space))
     }
 
-    fn request_close_window(&mut self, pid: pid_t, window_server_id: Option<WindowServerId>) {
+    fn request_close_window(&mut self, wid: WindowId) {
         self.focus_input();
-        if let Some(app) = self.apps.get(&pid) {
-            if let Err(err) = app.handle.send(Request::CloseWindow(window_server_id)) {
-                warn!(
-                    pid,
-                    ?window_server_id,
-                    "Failed to send close window request: {}",
-                    err
-                );
+        if let Some(app) = self.apps.get(&wid.pid) {
+            if let Err(err) = app.handle.send(Request::CloseWindow(wid)) {
+                warn!(?wid, "Failed to send close window request: {}", err);
             }
         }
     }

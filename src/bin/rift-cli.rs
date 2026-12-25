@@ -237,7 +237,7 @@ enum WindowCommands {
         #[arg(long)]
         amount: f64,
     },
-    /// Close a window as if Command-W was pressed
+    /// Close a window as if its close button was pressed, or Command-W if it has none
     Close {
         /// Optional window server ID; defaults to the focused window
         #[arg(long, visible_alias = "window-server-id")]
