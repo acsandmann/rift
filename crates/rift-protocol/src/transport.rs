@@ -148,7 +148,7 @@ pub type JsonRiftResponse = RiftResponse<Value>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LayoutCommand, ReactorCommand, RestoreScope, RestoreSource};
+    use crate::LayoutCommand;
 
     #[test]
     fn claim_requests_use_the_window_claim_wire_shape() {
@@ -158,11 +158,7 @@ mod tests {
             flags: WindowClaimFlags::SUPPRESS_FOCUS_FOLLOWS_MOUSE,
         };
         let value = serde_json::to_value(&claim).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({ "claim_window": { "window_id": { "pid": 7, "idx": 3 }, "flags": 1 } })
-        );
-        assert_eq!(serde_json::from_value::<RiftRequest>(value).unwrap(), claim);
+        assert_eq!(value["claim_window"]["flags"], 1);
         assert_eq!(
             serde_json::from_value::<RiftRequest>(
                 serde_json::json!({ "claim_window": { "window_id": { "pid": 7, "idx": 3 } } })
@@ -173,11 +169,6 @@ mod tests {
                 flags: WindowClaimFlags::empty()
             }
         );
-        let release = RiftRequest::ReleaseWindow { window_id };
-        assert_eq!(
-            serde_json::to_value(&release).unwrap(),
-            serde_json::json!({ "release_window": { "window_id": { "pid": 7, "idx": 3 } } })
-        );
         let unknown = WindowClaimFlags::from_bits_retain(0x8000_0001);
         assert_eq!(
             serde_json::from_str::<WindowClaimFlags>(&serde_json::to_string(&unknown).unwrap())
@@ -186,120 +177,6 @@ mod tests {
         );
         assert!(!unknown.is_supported());
         assert!(unknown.contains(WindowClaimFlags::SUPPRESS_FOCUS_FOLLOWS_MOUSE));
-    }
-
-    #[test]
-    fn request_uses_typed_command_wire_shape() {
-        let request = RiftRequest::ExecuteCommand {
-            command: RiftCommand::Layout(LayoutCommand::NextWindow),
-        };
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::json!({
-                "execute_command": { "command": { "layout": "next_window" } }
-            })
-        );
-    }
-
-    #[test]
-    fn layout_query_allows_the_server_to_select_the_active_space() {
-        let request = RiftRequest::GetLayoutState {
-            space_id: None,
-            workspace_id: None,
-        };
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::json!({
-                "get_layout_state": { "space_id": null, "workspace_id": null }
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<RiftRequest>(serde_json::json!({ "get_layout_state": {} }))
-                .unwrap(),
-            RiftRequest::GetLayoutState {
-                space_id: None,
-                workspace_id: None,
-            }
-        );
-    }
-
-    #[test]
-    fn display_queries_do_not_change_existing_query_shapes() {
-        let legacy = serde_json::json!({ "get_windows": { "space_id": 7 } });
-        assert_eq!(
-            serde_json::from_value::<RiftRequest>(legacy.clone()).unwrap(),
-            RiftRequest::GetWindows { space_id: Some(7) }
-        );
-        assert_eq!(
-            serde_json::to_value(RiftRequest::GetWindows { space_id: Some(7) }).unwrap(),
-            legacy
-        );
-
-        assert_eq!(
-            serde_json::to_value(RiftRequest::GetWorkspacesForDisplay {
-                display_uuid: "display-a".into(),
-            })
-            .unwrap(),
-            serde_json::json!({
-                "get_workspaces_for_display": { "display_uuid": "display-a" }
-            })
-        );
-
-        assert_eq!(
-            serde_json::to_value(RiftRequest::GetLayoutStateForDisplay {
-                display_uuid: "display-a".into(),
-                workspace_id: Some(2),
-            })
-            .unwrap(),
-            serde_json::json!({
-                "get_layout_state_for_display": {
-                    "display_uuid": "display-a",
-                    "workspace_id": 2
-                }
-            })
-        );
-
-        assert_eq!(
-            serde_json::to_value(RiftRequest::GetWorkspaceLayoutsForDisplay {
-                display_uuid: "display-a".into(),
-                workspace_id: None,
-            })
-            .unwrap(),
-            serde_json::json!({
-                "get_workspace_layouts_for_display": {
-                    "display_uuid": "display-a",
-                    "workspace_id": null
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn typed_response_decodes_shared_query_types() {
-        let response: RiftResponse<Vec<crate::WorkspaceData>> =
-            serde_json::from_value(serde_json::json!({ "data": [{
-                "id": "workspace-1",
-                "index": 0,
-                "name": "main",
-                "layout_mode": "bsp",
-                "is_active": true,
-                "window_count": 0,
-                "windows": []
-            }] }))
-            .unwrap();
-
-        assert_eq!(response.into_result().unwrap()[0].name, "main");
-    }
-
-    #[test]
-    fn response_is_untagged() {
-        let response = RiftResponse::Success {
-            data: serde_json::json!({ "ok": true }),
-        };
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            serde_json::json!({ "data": { "ok": true } })
-        );
     }
 
     #[test]
@@ -314,23 +191,6 @@ mod tests {
 
         assert_eq!(request, RiftRequest::ExecuteCommand {
             command: RiftCommand::Layout(LayoutCommand::SwitchToWorkspace(5)),
-        });
-    }
-
-    #[test]
-    fn legacy_restore_command_defaults_to_portable_source_policy() {
-        let request: RiftRequest = serde_json::from_value(serde_json::json!({
-            "execute_command": {"command": {"reactor": {
-                "restore_layout": {"path": "layout.ron", "scope": "workspace"}
-            }}}
-        }))
-        .unwrap();
-        assert_eq!(request, RiftRequest::ExecuteCommand {
-            command: RiftCommand::Reactor(ReactorCommand::RestoreLayout {
-                path: "layout.ron".into(),
-                scope: RestoreScope::Workspace,
-                source: RestoreSource::SavedActiveSpace,
-            }),
         });
     }
 

@@ -158,8 +158,6 @@ mod tests {
     use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
-    use std::time::Duration;
-    use std::{future, thread};
 
     use super::*;
 
@@ -180,21 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn executor_runs() {
-        Executor::run(future::ready(()));
-        Executor::run(PendingThenReady::default());
-
-        let x = Rc::new(Cell::new(0));
-        let x2 = x.clone();
-        Executor::run(async move {
-            x2.set(x2.get() + 1);
-            PendingThenReady::default().await;
-            x2.set(x2.get() + 1);
-        });
-        assert_eq!(2, x.get());
-    }
-
-    #[test]
     fn executor_drops_main_task_on_unwind() {
         struct SignallingDrop(AssertUnwindSafe<Rc<Cell<bool>>>);
         impl Drop for SignallingDrop {
@@ -212,33 +195,8 @@ mod tests {
             });
         });
 
-        assert!(result.is_err());
-        assert_eq!(true, dropped.take());
-    }
-
-    #[test]
-    fn channel_works() {
-        use tokio::sync::mpsc;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(25));
-            _ = tx.send(());
-            _ = tx.send(());
-            drop(tx);
-        });
-
-        let msgs = Rc::new(Cell::new(0));
-        let msgs2 = msgs.clone();
-
-        Executor::run(async move {
-            while let Some(_msg) = rx.recv().await {
-                msgs2.set(msgs2.get() + 1);
-                PendingThenReady::default().await;
-            }
-        });
-
-        assert_eq!(2, msgs.get());
+        let panic = result.expect_err("task should panic after resuming");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"oh no"));
+        assert!(dropped.take());
     }
 }

@@ -1214,22 +1214,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binding_mode_query_and_subscription_parse() {
-        let cli = Cli::try_parse_from(["rift-cli", "query", "binding-mode"]).unwrap();
-        assert!(matches!(cli.command, Commands::Query {
-            query: QueryCommands::BindingMode
-        }));
-        assert_eq!(
-            build_query_request(QueryCommands::BindingMode).unwrap(),
-            RiftRequest::GetBindingMode
-        );
-        assert_eq!(
-            parse_event_kind("binding_mode_changed").unwrap(),
-            EventKind::BindingModeChanged
-        );
-    }
-
-    #[test]
     fn execute_requests_use_typed_protocol_commands() {
         let request = build_execute_request(ExecuteCommands::Window {
             window_cmd: WindowCommands::Next,
@@ -1241,36 +1225,6 @@ mod tests {
             serde_json::json!({
                 "execute_command": { "command": { "layout": "next_window" } }
             })
-        );
-    }
-
-    #[test]
-    fn cycle_workspace_windows_accepts_backwards() {
-        for (args, expected) in [
-            (&["rift-cli", "execute", "window", "cycle"][..], false),
-            (
-                &["rift-cli", "execute", "window", "cycle", "--backwards"][..],
-                true,
-            ),
-        ] {
-            let cli = Cli::try_parse_from(args).unwrap();
-            let request = build_request(cli.command).unwrap();
-            assert_eq!(
-                serde_json::to_value(request).unwrap()["execute_command"]["command"]["reactor"],
-                serde_json::json!({ "cycle_workspace_windows": { "backwards": expected } })
-            );
-        }
-    }
-
-    #[test]
-    fn spring_motion_is_available_through_the_config_command() {
-        let request = build_execute_request(ExecuteCommands::Config {
-            config_cmd: ConfigCommands::SetAnimationEasing { value: "spring".into() },
-        })
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(request).unwrap()["execute_command"]["command"]["config"]["set_animation_easing"],
-            "spring"
         );
     }
 

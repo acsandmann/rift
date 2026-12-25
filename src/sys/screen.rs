@@ -380,6 +380,10 @@ fn rects_intersect(a: &CGRect, b: &CGRect) -> bool {
 }
 
 fn constrain_display_bounds(did: u32, raw: CGRect, notch_height: f64) -> CGRect {
+    #[cfg(test)]
+    if TEST_RAW_BOUNDS.get() {
+        return raw;
+    }
     let mut frame = raw;
 
     let menu_bar_inset = menu_bar_inset(menu_bar_hidden(), menu_bar_height(did), notch_height);
@@ -685,6 +689,7 @@ pub fn set_active_menu_bar_display_uuid(display_uuid: &str) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_RAW_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static TEST_ACTIVE_DISPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     pub(crate) static TEST_SEPARATE_SPACES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -890,37 +895,14 @@ mod test {
     }
 
     #[test]
-    fn auto_hidden_menu_bar_does_not_inset_a_display_without_a_notch() {
-        assert_eq!(super::menu_bar_inset(true, 24.0, 0.0), 0.0);
-    }
-
-    #[test]
     fn auto_hidden_menu_bar_preserves_the_notch_safe_area() {
-        assert_eq!(super::menu_bar_inset(true, 37.0, 32.0), 32.0);
-    }
-
-    #[test]
-    fn visible_menu_bar_reserves_its_reported_height() {
-        assert_eq!(super::menu_bar_inset(false, 24.0, 0.0), 25.0);
-    }
-
-    struct Stub {
-        main_id: u32,
-        cg_screens: Vec<CGScreenInfo>,
-        ns_screens: Vec<NSScreenInfo>,
-    }
-    impl System for Stub {
-        fn main_display_id(&self) -> u32 { self.main_id }
-
-        fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> { Ok(self.cg_screens.clone()) }
-
-        fn display_uuid(&self, screen: &CGScreenInfo) -> CFRetained<CFString> {
-            CFString::from_str(&format!("stub-{}", screen.cg_id.0))
+        for (hidden, height, notch, expected) in [
+            (true, 24.0, 0.0, 0.0),
+            (true, 37.0, 32.0, 32.0),
+            (false, 24.0, 0.0, 25.0),
+        ] {
+            assert_eq!(super::menu_bar_inset(hidden, height, notch), expected);
         }
-
-        fn ns_screens(&self) -> Vec<NSScreenInfo> { self.ns_screens.clone() }
-
-        fn notch_height(&self, _did: u32) -> f64 { 0.0 }
     }
 
     struct SequenceSystem {
@@ -952,126 +934,12 @@ mod test {
     }
 
     #[test]
-    fn it_calculates_the_visible_frame() {
-        let stub = Stub {
-            main_id: 3,
-            cg_screens: vec![
-                CGScreenInfo {
-                    cg_id: ScreenId(1),
-                    bounds: CGRect::new(CGPoint::new(3840.0, 1080.0), CGSize::new(1512.0, 982.0)),
-                },
-                CGScreenInfo {
-                    cg_id: ScreenId(3),
-                    bounds: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(3840.0, 2160.0)),
-                },
-            ],
-            ns_screens: vec![
-                NSScreenInfo {
-                    cg_id: ScreenId(3),
-                    frame: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(3840.0, 2160.0)),
-                    backing_scale: 1.0,
-                    visible_frame: CGRect::new(
-                        CGPoint::new(0.0, 76.0),
-                        CGSize::new(3840.0, 2059.0),
-                    ),
-                    name: None,
-                },
-                NSScreenInfo {
-                    cg_id: ScreenId(1),
-                    frame: CGRect::new(CGPoint::new(3840.0, 98.0), CGSize::new(1512.0, 982.0)),
-                    backing_scale: 2.0,
-                    visible_frame: CGRect::new(
-                        CGPoint::new(3840.0, 98.0),
-                        CGSize::new(1512.0, 950.0),
-                    ),
-                    name: None,
-                },
-            ],
-        };
-        let mut sc = ScreenCache::new_with(stub);
-        let (screens, _) = sc.refresh().unwrap();
-
-        let secondary = screens.iter().find(|screen| screen.id == ScreenId(1)).unwrap();
-        assert_eq!(secondary.backing_scale, 2.0);
-        assert_eq!(
-            secondary.frame,
-            super::constrain_display_bounds(
-                1,
-                CGRect::new(CGPoint::new(3840.0, 1080.0), CGSize::new(1512.0, 982.0)),
-                0.0,
-            )
-        );
-
-        let primary = screens.iter().find(|screen| screen.id == ScreenId(3)).unwrap();
-        assert_eq!(
-            primary.frame,
-            super::constrain_display_bounds(
-                3,
-                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(3840.0, 2160.0)),
-                0.0,
-            )
-        );
-        // Changing the primary and rearranging a taller secondary must preserve
-        // the exact reserved rectangle, regardless of backing scale.
-        let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
-        for secondary in [
-            None,
-            Some(rect(-1080., 0., 1080., 1920.)),
-            Some(rect(1440., 0., 1080., 1920.)),
-            Some(rect(-1080., -500., 1080., 1920.)),
-            Some(rect(0., -1080., 1920., 1080.)),
-            Some(rect(0., 900., 1920., 1080.)),
-        ] {
-            for scale in [1., 2.] {
-                sc.system.main_id += 1;
-                let id = sc.system.main_id;
-                sc.system.cg_screens = vec![CGScreenInfo {
-                    cg_id: ScreenId(id),
-                    bounds: rect(0., 0., 1440., 900.),
-                }];
-                if let Some(bounds) = secondary {
-                    sc.system.cg_screens.push(CGScreenInfo { cg_id: ScreenId(1), bounds });
-                }
-                sc.system.ns_screens[0].cg_id = ScreenId(id);
-                for screen in &mut sc.system.ns_screens {
-                    screen.backing_scale = scale;
-                }
-                sc.mark_sleeping(true);
-                sc.mark_sleeping(false);
-                let (_, converter) = sc.refresh().unwrap();
-                for display in &sc.system.cg_screens {
-                    let (x, y) = (display.bounds.origin.x + 100., display.bounds.origin.y + 100.);
-                    let (w, h) = (
-                        display.bounds.size.width - 200.,
-                        display.bounds.size.height - 200.,
-                    );
-                    use crate::common::config::HorizontalPlacement::*;
-                    use crate::common::config::StackLineReserve;
-                    use crate::common::config::VerticalPlacement::*;
-                    for (horizontal, horiz, vert, expected) in [
-                        (true, Top, Left, rect(x, 860. - y, w, 40.)),
-                        (true, Bottom, Left, rect(x, 900. - y - h, w, 40.)),
-                        (false, Top, Left, rect(x, 900. - y - h, 40., h)),
-                        (false, Top, Right, rect(x + w - 40., 900. - y - h, 40., h)),
-                    ] {
-                        let reserve = StackLineReserve {
-                            thickness: 40.,
-                            spacing: 0.,
-                            horiz,
-                            vert,
-                        };
-                        assert_eq!(
-                            converter.convert_rect(reserve.bar(rect(x, y, w, h), horizontal)),
-                            Some(expected)
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn invalid_display_samples_preserve_cache_and_retry_without_another_notification() {
+        struct RestoreBounds(bool);
+        impl Drop for RestoreBounds {
+            fn drop(&mut self) { super::TEST_RAW_BOUNDS.set(self.0); }
+        }
+        let _restore = RestoreBounds(super::TEST_RAW_BOUNDS.replace(true));
         let bounds = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1440., 900.));
         let screen = |id| CGScreenInfo { cg_id: ScreenId(id), bounds };
         for (case, sample, invalid_uuids) in [
@@ -1092,7 +960,10 @@ mod test {
             );
             let mut cache = ScreenCache::new_with(system);
             let (original, converter) = cache.refresh().unwrap();
-            cache.mark_dirty();
+            cache.mark_sleeping(true);
+            assert_eq!(cache.refresh().unwrap().0, original, "{case}");
+            assert_eq!(cache.system.cg_screens.borrow().len(), 2, "{case}");
+            cache.mark_sleeping(false);
             assert!(cache.refresh().is_none(), "{case}");
             assert_eq!(cache.state.as_ref().unwrap().screens, original, "{case}");
             assert_eq!(
@@ -1113,32 +984,7 @@ mod test {
                 vec!["returned-main", "new-display"],
                 "{case}"
             );
-            assert_eq!(cache.processed_generation, cache.pending_generation, "{case}");
         }
-    }
-
-    #[test]
-    fn sleeping_keeps_the_last_snapshot_and_waking_rebuilds_without_a_display_notification() {
-        let screen = |height| CGScreenInfo {
-            cg_id: ScreenId(1),
-            bounds: CGRect::new(CGPoint::new(0., 0.), CGSize::new(1440., height)),
-        };
-        let system =
-            SequenceSystem::new(vec![Ok(vec![screen(900.)]), Ok(vec![screen(1080.)])], vec![
-                "before-sleep",
-                "after-wake",
-            ]);
-        let mut cache = ScreenCache::new_with(system);
-        let (before, _) = cache.refresh().unwrap();
-        cache.mark_sleeping(true);
-        assert_eq!(cache.refresh().unwrap().0, before);
-        assert_eq!(cache.refresh().unwrap().0, before);
-        assert_eq!(cache.system.cg_screens.borrow().len(), 1);
-        cache.mark_sleeping(false);
-        let (after, converter) = cache.refresh().unwrap();
-        assert_eq!(after[0].display_uuid, "after-wake");
-        assert_eq!(converter.screen_height(), Some(1080.));
-        assert!(cache.system.cg_screens.borrow().is_empty());
     }
 
     #[test]

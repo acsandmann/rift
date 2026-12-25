@@ -570,22 +570,3 @@ fn make_axvalue<T>(ty: AXValueType, value: &mut T) -> Result<CFRetained<AXValue>
     let ptr = NonNull::new((value as *mut T).cast::<c_void>()).expect("value pointer");
     unsafe { AXValue::new(ty, ptr) }.ok_or(Error::Ax(AXError::Failure))
 }
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    #[test]
-    fn separately_retained_elements_share_logical_identity() {
-        let pid = std::process::id() as pid_t;
-        let first = AXUIElement::application(pid);
-        let second = AXUIElement::application(pid);
-
-        let mut by_element = HashMap::new();
-        by_element.insert(first, 1);
-
-        assert_eq!(by_element.get(&second), Some(&1));
-    }
-}

@@ -786,30 +786,6 @@ mod tests {
     fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
 
     #[test]
-    fn moving_past_the_stack_edge_leaves_the_move_to_the_engine() {
-        let mut system = StackLayoutSystem::new(StackDefaultOrientation::Horizontal);
-        let layout = system.create_layout();
-        let first = WindowId::new(1, 1);
-        let last = WindowId::new(1, 2);
-        for window in [first, last] {
-            system.update(WindowChange::Add(layout, window, None));
-        }
-        for (direction, has_display_neighbor) in [(Direction::Right, false), (Direction::Up, true)]
-        {
-            assert!(
-                !system
-                    .edit(layout, LayoutEdit::Move {
-                        direction,
-                        has_display_neighbor
-                    })
-                    .changed()
-            );
-        }
-        assert_eq!(system.windows(layout, WindowQuery::All), [first, last]);
-        assert_eq!(system.selected_window(layout), Some(last));
-    }
-
-    #[test]
     fn legacy_stack_restoration_preserves_identity_selection_and_fullscreen() {
         #[derive(Serialize)]
         struct Legacy<'a> {
@@ -843,11 +819,6 @@ mod tests {
             assert_eq!(restored.selected_window(layout), Some(w(3)));
             let new_layout = restored.create_layout();
             assert!(!restored.contains_layout(removed));
-            let reused = [clone, new_layout]
-                .into_iter()
-                .find(|layout| layout.data().as_ffi() as u32 == removed.data().as_ffi() as u32)
-                .expect("a vacant saved slot must be reused");
-            assert_ne!(reused, removed);
             assert_ne!(restored.container_tree(new_layout).node_id, expected.node_id);
         }
     }

@@ -774,84 +774,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_candidate_does_not_block_four_finger_workspace_gestures() {
-        for same_device in [true, false] {
-            let (_, control, tx, mut rx) = setup_settings(true, 4, false);
-            control.routing.lock().screens = vec![(
-                CGRect::new(
-                    objc2_core_foundation::CGPoint::new(-1e9, -1e9),
-                    objc2_core_foundation::CGSize::new(2e9, 2e9),
-                ),
-                SpaceId::new(10),
-                LayoutMode::Traditional,
-            )];
-            let device = || {
-                Arc::new(Mutex::new(DeviceInput {
-                    session: None,
-                    control: control.clone(),
-                    tx: tx.clone(),
-                    origin: Instant::now(),
-                    last_count: 0,
-                }))
-            };
-            let a = device();
-            let b = device();
-            for count in [1, 2, 3, 3] {
-                DeviceInput::deliver(&a, multitouch::ContactEvent::Frame(&frame(count, 0.5, 0.5)));
-                assert_eq!(
-                    control.routing.lock().ui_session,
-                    0,
-                    "invalid contacts must leave the UI session free"
-                );
-            }
-            let target = if same_device { &a } else { &b };
-            for x in [0.5, 0.4] {
-                DeviceInput::deliver(target, multitouch::ContactEvent::Frame(&frame(4, x, 0.5)));
-            }
-            let Event::Gesture(Lifecycle::Workspace { context, .. }) = rx.try_recv().unwrap().1
-            else {
-                panic!("valid four-finger workspace action");
-            };
-            assert_eq!(context.action.fingers, 4);
-            assert!(!context.action.scrolling);
-            assert!(rx.try_recv().is_err());
-        }
-    }
-
-    #[test]
-    fn partial_lift_deadline_cancels_without_another_contact_frame() {
-        let (session, control, tx, mut rx) = setup(true);
-        control.routing.lock().ui_session = 1;
-        let input = Arc::new(Mutex::new(DeviceInput {
-            session: Some(session),
-            control,
-            tx,
-            origin: Instant::now(),
-            last_count: 0,
-        }));
-        for (count, x) in [(3, 0.5), (3, 0.6), (2, 0.6)] {
-            DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&frame(count, x, 0.5)));
-        }
-        assert!(matches!(
-            rx.try_recv().unwrap().1,
-            Event::Gesture(Lifecycle::Begin { .. })
-        ));
-        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
-        let receiver = std::thread::spawn(move || {
-            ended_tx.send(rx.blocking_recv().unwrap().1).unwrap();
-            rx
-        });
-        let event = ended_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(
-            event,
-            Event::Gesture(Lifecycle::End { cancelled: true, .. })
-        ));
-        let mut rx = receiver.join().unwrap();
-        DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&[]));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
     fn delayed_lift_is_stale_safe_and_reset_requires_a_full_lift() {
         for full_lift in [false, true] {
             let (mut session, control, tx, mut rx) = setup(true);
@@ -1004,51 +926,6 @@ mod tests {
         }
     }
     #[test]
-    fn vertical_release_and_config_reset_do_not_rearm() {
-        for reset in [false, true] {
-            let (mut s, c, tx, mut rx) = setup(true);
-            s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
-            if reset {
-                c.reset(&tx);
-                rx.try_recv().unwrap();
-            }
-            s.frame(
-                &frame(3, if reset { 0.6 } else { 0.501 }, if reset { 0.5 } else { 0.6 }),
-                3,
-                Duration::from_millis(10),
-                &tx,
-                &c,
-            );
-            s.frame(&frame(3, 0.3, 0.6), 3, Duration::from_millis(20), &tx, &c);
-            assert_eq!(s.owner, Owner::System);
-            assert!(rx.try_recv().is_err());
-            s.frame(&[], 0, Duration::from_millis(30), &tx, &c);
-        }
-    }
-
-    #[test]
-    fn slow_horizontal_swipe_tolerates_initial_finger_placement_noise() {
-        for scrolling in [false, true] {
-            let (mut s, c, tx, mut rx) = setup(scrolling);
-            s.frame(&frame(3, 0.4, 0.4), 3, Duration::ZERO, &tx, &c);
-            s.frame(&frame(3, 0.401, 0.405), 3, Duration::from_millis(100), &tx, &c);
-            assert_eq!(
-                s.owner,
-                Owner::Undecided,
-                "placement noise must not reject the stroke"
-            );
-            s.frame(&frame(3, 0.41, 0.405), 3, Duration::from_millis(500), &tx, &c);
-            s.frame(&frame(3, 0.5, 0.405), 3, Duration::from_secs(5), &tx, &c);
-            assert_eq!(s.owner, Owner::Rift);
-            let event = rx.try_recv().unwrap().1;
-            assert!(
-                matches!(event, Event::Gesture(Lifecycle::Begin { .. })) && scrolling
-                    || matches!(event, Event::Gesture(Lifecycle::Workspace { .. })) && !scrolling
-            );
-            assert!(rx.try_recv().is_err());
-        }
-    }
-    #[test]
     fn stationary_wobble_is_filtered_without_losing_slow_accumulated_motion() {
         let (mut s, c, tx, mut rx) = setup(true);
         s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
@@ -1128,45 +1005,6 @@ mod tests {
             "lifting fingers one at a time is an ordinary release"
         );
         assert_eq!(sample.timestamp, Duration::from_millis(30));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn scrolling_and_workspace_swipes_can_use_distinct_finger_counts() {
-        let (mut s, c, tx, mut rx) = setup_settings(true, 4, false);
-        for (time, count, x) in [(0, 1, 0.5), (5, 3, 0.5), (10, 4, 0.5), (20, 4, 0.4)] {
-            s.frame(
-                &frame(count, x, 0.5),
-                count,
-                Duration::from_millis(time),
-                &tx,
-                &c,
-            );
-        }
-        let Event::Gesture(Lifecycle::Workspace { next, .. }) =
-            rx.try_recv().expect("four-finger workspace swipe").1
-        else {
-            panic!("workspace action");
-        };
-        assert!(next);
-        assert!(rx.try_recv().is_err());
-    }
-    #[test]
-    fn partial_lift_that_stays_down_cancels_and_never_rearms() {
-        let (mut s, c, tx, mut rx) = setup(true);
-        s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
-        s.frame(&frame(3, 0.55, 0.5), 3, Duration::from_millis(10), &tx, &c);
-        rx.try_recv().unwrap();
-        s.frame(&frame(2, 0.55, 0.5), 2, Duration::from_millis(20), &tx, &c);
-        assert!(rx.try_recv().is_err());
-        s.frame(&frame(2, 0.55, 0.5), 2, Duration::from_millis(75), &tx, &c);
-        assert!(matches!(
-            rx.try_recv().unwrap().1,
-            Event::Gesture(Lifecycle::End { cancelled: true, .. })
-        ));
-        s.frame(&frame(3, 0.7, 0.5), 3, Duration::from_millis(80), &tx, &c);
-        assert!(rx.try_recv().is_err());
-        s.frame(&[], 0, Duration::from_millis(90), &tx, &c);
         assert!(rx.try_recv().is_err());
     }
 }

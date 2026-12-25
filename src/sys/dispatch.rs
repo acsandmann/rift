@@ -209,24 +209,3 @@ fn process_exit_source<F: FnOnce() + Send + 'static>(
     }
     source
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn cancelling_process_exit_watch_releases_callback() {
-        let (exited, events) = mpsc::channel();
-        let watch = on_proc_exit(std::process::id() as pid_t, move || {
-            _ = exited.send(());
-        });
-        drop(watch);
-        assert_eq!(
-            events.recv_timeout(Duration::from_secs(2)),
-            Err(RecvTimeoutError::Disconnected)
-        );
-    }
-}

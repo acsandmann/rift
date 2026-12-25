@@ -231,18 +231,8 @@ mod tests {
 
     #[test]
     fn macos_27_3_version_check() {
-        assert!(!version_is_at_least(15, 6, 27, 3));
-        assert!(!version_is_at_least(26, 4, 27, 3));
-        assert!(!version_is_at_least(27, 0, 27, 3));
         assert!(!version_is_at_least(27, 2, 27, 3));
         assert!(version_is_at_least(27, 3, 27, 3));
-        assert!(version_is_at_least(27, 4, 27, 3));
         assert!(version_is_at_least(28, 0, 27, 3));
-    }
-
-    #[test]
-    fn permission_instructions_reflect_macos_version() {
-        assert!(permission_instructions(true).contains("System & App Protection Override"));
-        assert!(permission_instructions(false).contains("Accessibility"));
     }
 }

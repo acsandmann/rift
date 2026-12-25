@@ -1426,25 +1426,24 @@ mod tests {
             super::title(&save, s, &[]),
             "Save layout to file /tmp/layout.json"
         );
-        for command in actions().iter().map(|(_, _, c)| c).chain([&save, &sequence]) {
+
+        let templates = actions().iter().enumerate().map(|(i, (section, _, command))| {
+            assert!(*section < SECTIONS.len());
+            if !matches!(command, WmCommand::Sequence(_)) {
+                assert_eq!(template(command), Some(i), "{command:?} shares a template");
+            }
+            command
+        });
+        for command in templates.chain([&save, &sequence]) {
             if *command != WmCommand::Sequence(Vec::new()) {
                 assert_eq!(parse_toml(&toml_text(command)).as_ref(), Ok(command));
             }
         }
         assert!(parse_toml("not toml").is_err());
+
         // Glyphs follow macOS modifier order and expand modifier combinations.
         assert_eq!(glyphs("Alt + Ctrl + E", s), "⌃⌥E");
         assert_eq!(glyphs("comb1 + H", s), "⌥⇧H");
         assert_eq!(glyphs("Alt + Shift + Left", s), "⌥⇧←");
-    }
-
-    #[test]
-    fn every_template_is_listed_once_in_a_section() {
-        for (i, (section, _, command)) in actions().iter().enumerate() {
-            assert!(*section < SECTIONS.len());
-            if !matches!(command, WmCommand::Sequence(_)) {
-                assert_eq!(template(command), Some(i), "{command:?} shares a template");
-            }
-        }
     }
 }

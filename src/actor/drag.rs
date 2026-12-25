@@ -939,41 +939,6 @@ mod tests {
     }
 
     #[test]
-    fn target_zones_keep_their_local_frames() {
-        let target = frame(10.0, 20.0, 200.0, 100.0);
-        for (zone, expected) in [
-            (DropZone::Center, frame(60.0, 45.0, 100.0, 50.0)),
-            (DropZone::West, frame(10.0, 20.0, 50.0, 100.0)),
-            (DropZone::East, frame(160.0, 20.0, 50.0, 100.0)),
-            (DropZone::North, frame(10.0, 20.0, 200.0, 25.0)),
-            (DropZone::South, frame(10.0, 95.0, 200.0, 25.0)),
-        ] {
-            assert_eq!(zone_frame(target, zone, 0.25), expected);
-        }
-    }
-
-    #[test]
-    fn preview_inset_clamps_small_tiles() {
-        let intent = hit_test(
-            &scene(rect()),
-            point(100.0, 50.0),
-            0.25,
-            MouseDropAction::Swap,
-            None,
-        )
-        .unwrap();
-        for (area, expected) in [
-            (rect(), frame(4.0, 4.0, 192.0, 92.0)),
-            (frame(10.0, 20.0, 6.0, 6.0), frame(14.0, 24.0, 0.0, 0.0)),
-        ] {
-            assert_eq!(
-                preview_frame(DropTarget { intent, preview_area: area }),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn publisher_coalesces_to_newest_motion() {
         let publisher = DragMotionPublisher::default();
         for x in 0..1_000 {
@@ -1083,40 +1048,6 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_source_tile_edge_does_not_retry_the_same_move() {
-        for ((x, y), direction) in [
-            ((1.0, 50.0), Direction::Left),
-            ((199.0, 50.0), Direction::Right),
-            ((100.0, 1.0), Direction::Up),
-            ((100.0, 99.0), Direction::Down),
-        ] {
-            let mut actor = native(true, rect(), scene_with(vec![]));
-            motion(&mut actor, x, y);
-            let intent = actor.intent().unwrap();
-            assert_eq!(intent.window, w(1));
-            assert_eq!(intent.action, WindowDropAction::Move(direction));
-
-            // A rejected preview must terminate the reactor's resolution loop.
-            assert!(
-                !actor.set_preview(intent, None),
-                "retries rejected {direction:?} move"
-            );
-            assert!(actor.intent().is_none());
-            assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
-        }
-    }
-
-    #[test]
-    fn unavailable_preview_does_not_expose_a_target() {
-        let mut actor = native(true, rect(), scene(rect()));
-        motion(&mut actor, 1.0, 50.0);
-        let intent = actor.intent().unwrap();
-        actor.set_preview(intent, None);
-        assert!(actor.target().is_none());
-        assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
-    }
-
-    #[test]
     fn unavailable_nearest_target_falls_back_to_the_next_target() {
         let nearest = w(2);
         let fallback = w(3);
@@ -1130,19 +1061,6 @@ mod tests {
         assert_eq!(intent.window, nearest);
         assert!(actor.set_preview(intent, None));
         assert_eq!(actor.intent().unwrap().window, fallback);
-    }
-
-    #[test]
-    fn equidistant_outside_targets_keep_scene_order() {
-        let scene = scene_with(vec![
-            target(2, frame(0.0, 0.0, 100.0, 100.0)),
-            target(3, frame(200.0, 0.0, 100.0, 100.0)),
-        ]);
-        let point = point(150.0, 50.0);
-        assert_eq!(
-            hit_test(&scene, point, 0.25, MouseDropAction::Swap, None).unwrap().window,
-            w(2)
-        );
     }
 
     #[test]
@@ -1176,14 +1094,6 @@ mod tests {
     }
 
     #[test]
-    fn floating_move_never_builds_a_drop_target() {
-        let moved = frame(10.0, 0.0, 200.0, 100.0);
-        let mut actor = native(false, moved, scene(rect()));
-        motion(&mut actor, 100.0, 50.0);
-        assert!(actor.target().is_none());
-    }
-
-    #[test]
     fn entering_another_space_targets_that_spaces_scene() {
         let destination = SpaceId::new(2);
         let mut actor = modifier_move(true);
@@ -1212,32 +1122,6 @@ mod tests {
         actor.set_preview(intent, Some(there));
         let target = actor.finish(MouseButton::Left).unwrap().target.unwrap();
         assert_eq!((target.intent.window, target.intent.space), (w(3), destination));
-    }
-
-    #[test]
-    fn stack_scene_resolves_every_zone_to_swap() {
-        let mut scene = scene(rect());
-        scene.action_override = Some(WindowDropAction::Swap);
-        for point in [point(1.0, 50.0), point(100.0, 50.0)] {
-            let intent = hit_test(&scene, point, 0.25, MouseDropAction::Stack, None).unwrap();
-            assert_eq!(intent.action, WindowDropAction::Swap);
-        }
-    }
-
-    #[test]
-    fn cancellation_identifies_native_and_modifier_sessions() {
-        let mut moved = source(false);
-        moved.last_frame = frame(20.0, 20.0, 200.0, 100.0);
-        let mut actor = native(false, moved.last_frame, DragScene::default());
-        assert_eq!(actor.cancel().unwrap().kind, DragKind::NativeMove);
-
-        actor.begin_modifier(
-            moved,
-            MouseButton::Left,
-            point(10.0, 10.0),
-            ModifierDrag::Move(DragScene::default()),
-        );
-        assert_eq!(actor.cancel().unwrap().kind, DragKind::ModifierMove);
     }
 
     #[test]

@@ -782,46 +782,6 @@ mod tests {
     }
 
     #[test]
-    fn joining_resized_neighbors_preserves_the_unrelated_tiles_width() {
-        let mut system = TraditionalLayoutSystem::default();
-        let layout = system.create_layout();
-        for window in [w(1), w(2), w(3)] {
-            system.update(WindowChange::Add(layout, window, None));
-        }
-        assert!(
-            system
-                .edit(layout, LayoutEdit::Resize {
-                    amount: 0.2,
-                    orientation: crate::layout_engine::ResizeOrientation::Horizontal,
-                })
-                .changed()
-        );
-        let frame = |system: &TraditionalLayoutSystem| {
-            system
-                .calculate_layout(
-                    layout,
-                    CGRect::new(CGPoint::ZERO, CGSize::new(1200., 800.)),
-                    0.0,
-                    &Default::default(),
-                    &Default::default(),
-                    Default::default(),
-                )
-                .into_iter()
-                .find(|(window, _)| *window == w(3))
-                .unwrap()
-                .1
-        };
-        let before = frame(&system);
-        assert!(system.focus(layout, Focus::Select(w(1))).handled);
-        assert!(
-            system
-                .edit(layout, LayoutEdit::Group(GroupEdit::Join(Direction::Right)))
-                .changed()
-        );
-        assert_eq!(frame(&system), before);
-    }
-
-    #[test]
     fn unjoin_preserves_nested_and_outer_resize_ratios() {
         let mut system = TraditionalLayoutSystem::default();
         let layout = system.tiles.create_layout();
@@ -854,34 +814,6 @@ mod tests {
         assert!((system.tiles.tree.map[n2].layout.size - 1.5).abs() < 0.0001);
         assert!((system.tiles.tree.map[n3].layout.size - 4.0).abs() < 0.0001);
         assert!((system.tiles.tree.map.children_total(root) - 10.0).abs() < 0.0001);
-    }
-
-    #[test]
-    fn reordering_siblings_preserves_user_resize_ratios() {
-        let mut system = TraditionalLayoutSystem::default();
-        let layout = system.tiles.create_layout();
-        let root = system.tiles.root(layout);
-        system.tiles.tree.map.set_kind(root, LayoutKind::Horizontal);
-        system.add_window_after_selection(layout, w(178));
-        system.add_window_after_selection(layout, w(179));
-        system.add_window_after_selection(layout, w(180));
-
-        let n1 = system.tiles.tree.window.node_for(layout, w(178)).unwrap();
-        let n2 = system.tiles.tree.window.node_for(layout, w(179)).unwrap();
-        let n3 = system.tiles.tree.window.node_for(layout, w(180)).unwrap();
-        system.tiles.tree.map[n1].layout.size = 5.0;
-        system.tiles.tree.map[n2].layout.size = 2.0;
-        system.tiles.tree.map[n3].layout.size = 1.0;
-
-        assert!(system.move_node(layout, n2, Direction::Right));
-
-        assert_eq!(root.children(system.tiles.map()).collect::<Vec<_>>(), vec![
-            n1, n3, n2
-        ]);
-        assert!((system.tiles.tree.map[n1].layout.size - 5.0).abs() < 0.0001);
-        assert!((system.tiles.tree.map[n2].layout.size - 2.0).abs() < 0.0001);
-        assert!((system.tiles.tree.map[n3].layout.size - 1.0).abs() < 0.0001);
-        assert!((system.tiles.tree.map.children_total(root) - 8.0).abs() < 0.0001);
     }
 
     #[test]

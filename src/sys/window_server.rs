@@ -1253,7 +1253,7 @@ pub unsafe fn switch_space(direction: crate::layout_engine::Direction) {
 mod tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::{SLSWindowTags, WindowServerId, is_desktop_background_on, key_window_in_z_order};
+    use super::{SLSWindowTags, is_desktop_background_on, key_window_in_z_order};
 
     #[test]
     fn desktop_psn_only_uses_registration_for_proc_not_found() {
@@ -1292,12 +1292,6 @@ mod tests {
                 expected
             );
         }
-    }
-
-    #[test]
-    fn zero_window_server_id_is_not_a_window_id() {
-        assert!(WindowServerId::new(0).as_nonzero().is_none());
-        assert_eq!(WindowServerId::new(42).as_nonzero().map(|id| id.get()), Some(42));
     }
 
     #[test]

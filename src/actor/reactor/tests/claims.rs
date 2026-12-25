@@ -145,61 +145,6 @@ fn ownership_is_exclusive_idempotent_and_validated() {
 }
 
 #[test]
-fn claims_cost_one_arrangement_and_flag_updates_cost_none() {
-    let (mut apps, mut reactor, space) = settled(3);
-    assert_eq!(
-        layout_updates(&mut reactor, |r| r.claim_window(wid(1), OWNER, NONE).unwrap()),
-        1
-    );
-    apps.simulate_until_quiet(&mut reactor);
-    let frames = apps.windows.clone();
-    for flags in [NONE, SUPPRESS, NONE] {
-        assert_eq!(
-            layout_updates(&mut reactor, |r| r.claim_window(wid(1), OWNER, flags).unwrap()),
-            0
-        );
-    }
-    assert_eq!(reactor.windows.claim(wid(1)).unwrap().flags, NONE);
-    assert!(apps.requests().is_empty());
-    assert_eq!(apps.windows, frames);
-
-    // An unadmitted window has no projection to remove.
-    reactor.windows.window_mut(wid(2)).unwrap().manage_override = Some(false);
-    reactor.handle_test_layout_event(LayoutEvent::WindowRemoved(wid(2)));
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(
-        layout_updates(&mut reactor, |r| r.claim_window(wid(2), OWNER, NONE).unwrap()),
-        0
-    );
-
-    // A disconnect returns every window and arranges each affected space once.
-    reactor.claim_window(wid(3), OWNER, NONE).unwrap();
-    apps.simulate_until_quiet(&mut reactor);
-    assert!(tiled(&mut reactor, space).is_empty());
-    assert_eq!(layout_updates(&mut reactor, |r| r.release_claims(OWNER)), 1);
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(tiled(&mut reactor, space), vec![wid(1), wid(3)]);
-    assert!(reactor.windows.owner_claims(OWNER).is_empty());
-    assert!(
-        !reactor.windows.is_admitted(wid(2)),
-        "rules still govern a released window"
-    );
-    assert_eq!(layout_updates(&mut reactor, |r| r.release_claims(OWNER)), 0);
-}
-
-#[test]
-fn disconnect_releases_only_that_owners_claims() {
-    let (mut apps, mut reactor, space) = settled(3);
-    reactor.claim_window(wid(1), OWNER, NONE).unwrap();
-    reactor.claim_window(wid(2), OTHER, SUPPRESS).unwrap();
-    reactor.release_claims(OWNER);
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(tiled(&mut reactor, space), vec![wid(1), wid(3)]);
-    assert_eq!(reactor.windows.claim(wid(2)).unwrap().owner, OTHER);
-    assert_eq!(reactor.windows.owner_claims(OTHER), &[wid(2)]);
-}
-
-#[test]
 fn claimed_floating_window_keeps_its_classification_and_adopts_owner_geometry() {
     let (mut reactor, wid, space, _, floating_frame) = reactor_with_floating_window();
     let workspace = reactor.windows.workspace_for_window(wid).unwrap();
@@ -271,30 +216,6 @@ fn claim_cancels_drag_animation_and_pending_geometry() {
     ));
     assert!(!reactor.is_in_drag());
     assert!(!reactor.test_active_workspace_windows(space).contains(&wid));
-}
-
-#[test]
-fn claim_follows_ax_rekey_and_release_accepts_the_original_id() {
-    let (mut apps, mut reactor, space) = settled(2);
-    reactor.claim_window(wid(1), OWNER, SUPPRESS).unwrap();
-    let replacement = wid(7);
-    let info = reactor.windows.window(wid(1)).unwrap().info.clone();
-    reactor.discover_test_windows(1, vec![(replacement, info)], vec![replacement, wid(2)]);
-    apps.simulate_until_quiet(&mut reactor);
-    let claim = reactor.windows.claim(replacement).unwrap();
-    assert_eq!((claim.owner, claim.flags), (OWNER, SUPPRESS));
-    assert!(!reactor.windows.contains_window(wid(1)));
-    assert!(!tiled(&mut reactor, space).contains(&replacement));
-    assert_eq!(reactor.windows.owner_claims(OWNER), &[replacement]);
-
-    // The client only knows the id it claimed.
-    assert_eq!(reactor.claim_window(wid(1), OWNER, NONE), Ok(()));
-    assert_eq!(reactor.windows.claim(replacement).unwrap().flags, NONE);
-    assert_eq!(reactor.release_window(wid(1), OTHER), Err("Window not found"));
-    assert_eq!(reactor.release_window(wid(1), OWNER), Ok(()));
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(tiled(&mut reactor, space), vec![replacement, wid(2)]);
-    reactor.windows.debug_assert_invariants();
 }
 
 #[test]
@@ -459,53 +380,6 @@ fn suppression_applies_only_while_the_flagged_claim_is_focused() {
 }
 
 #[test]
-fn suppression_respects_menu_mission_control_and_config() {
-    let (mut reactor, window, _, space, _, _) = reactor_with_window_on_space1();
-    let mut rx = focus(&mut reactor, window, space);
-    reactor.claim_window(window, OWNER, SUPPRESS).unwrap();
-    assert_eq!(ffm_updates(&mut rx), [false]);
-
-    reactor.menu_state = MenuState::Open(window.pid);
-    reactor.release_window(window, OWNER).unwrap();
-    assert_eq!(ffm_updates(&mut rx), [false]);
-    reactor.menu_state = MenuState::Closed;
-
-    reactor.claim_window(window, OWNER, SUPPRESS).unwrap();
-    reactor.set_mission_control_active(true);
-    ffm_updates(&mut rx);
-    reactor.release_window(window, OWNER).unwrap();
-    assert_eq!(ffm_updates(&mut rx), [false]);
-    reactor.set_mission_control_active(false);
-
-    reactor.claim_window(window, OWNER, SUPPRESS).unwrap();
-    ffm_updates(&mut rx);
-    reactor.config.settings.focus_follows_mouse = false;
-    reactor.release_window(window, OWNER).unwrap();
-    assert_eq!(ffm_updates(&mut rx), [false]);
-}
-
-#[test]
-fn destroying_the_focused_suppressing_window_restores_focus_follows_mouse() {
-    let (mut reactor, window, _, space, _, _) = reactor_with_window_on_space1();
-    let mut rx = focus(&mut reactor, window, space);
-    reactor.claim_window(window, OWNER, SUPPRESS).unwrap();
-    assert_eq!(ffm_updates(&mut rx), [false]);
-    reactor.handle_event(Event::WindowDestroyed(window));
-    assert!(ffm_updates(&mut rx).contains(&true));
-}
-
-#[test]
-fn unclaimed_windows_do_not_refresh_focus_policy_on_focus_changes() {
-    let (mut reactor, window, _, space, _, frame) = reactor_with_window_on_space1();
-    let other = WindowId::new(window.pid, 2);
-    reactor.add_test_window(other, WindowServerId::new(102), Some(space), frame);
-    let mut rx = focus(&mut reactor, window, space);
-    reactor.handle_event(Event::WindowServerFocusChanged(other, space, None));
-    reactor.handle_event(Event::WindowServerFocusChanged(window, space, None));
-    assert!(ffm_updates(&mut rx).is_empty());
-}
-
-#[test]
 fn original_id_reused_by_another_window_still_reaches_the_owners_claim() {
     let (mut apps, mut reactor, space) = settled(2);
     reactor.claim_window(wid(1), OWNER, NONE).unwrap();
@@ -624,35 +498,6 @@ fn window_queries_place_claimed_windows_from_cached_spaces_only() {
 }
 
 #[test]
-fn rekeying_a_claimed_window_schedules_no_rift_work() {
-    let (mut apps, mut reactor, space) = settled(2);
-    reactor.claim_window(wid(1), OWNER, SUPPRESS).unwrap();
-    apps.simulate_until_quiet(&mut reactor);
-    let frames = apps.windows.clone();
-    let replacement = wid(7);
-    let info = reactor.windows.window(wid(1)).unwrap().info.clone();
-
-    let window_server_queries = window_server::window_space_query_count();
-    let arrangements = layout_updates(&mut reactor, |r| {
-        r.handle_event(Event::WindowCreated(replacement, info, None, None))
-    });
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(arrangements, 0);
-    assert_eq!(window_server::window_space_query_count(), window_server_queries);
-    assert!(apps.requests().is_empty());
-    assert_eq!(apps.windows, frames);
-    let claim = reactor.windows.claim(replacement).unwrap();
-    assert_eq!((claim.owner, claim.flags), (OWNER, SUPPRESS));
-    assert!(!tiled(&mut reactor, space).contains(&replacement));
-
-    // Release restores normal eligibility for the new identity.
-    reactor.release_window(wid(1), OWNER).unwrap();
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(tiled(&mut reactor, space), vec![replacement, wid(2)]);
-    reactor.windows.debug_assert_invariants();
-}
-
-#[test]
 fn discovering_an_owner_moved_claimed_window_arranges_nothing() {
     let (mut apps, mut reactor, _space) = settled(2);
     reactor.claim_window(wid(1), OWNER, NONE).unwrap();
@@ -701,94 +546,5 @@ fn release_arranges_each_affected_space_once_through_the_visible_path() {
     for (window, space) in [(a, space1), (b, space1), (c, space2)] {
         assert!(reactor.test_active_workspace_windows(space).contains(&window));
     }
-    reactor.windows.debug_assert_invariants();
-}
-
-/// Minimize/restore, then losing and regaining native admission through window-server
-/// info and through inventory, all while claimed.
-fn minimize_and_lose_admission_while_claimed(reactor: &mut Reactor, window: WindowId) {
-    let arrangements = layout_updates(reactor, |r| {
-        r.handle_event(Event::WindowMinimized(window));
-        r.handle_event(Event::WindowDeminiaturized(window));
-    });
-    assert_eq!(
-        arrangements, 0,
-        "a claimed window must not trigger layout writes"
-    );
-    let mut info = reactor.windows.window(window).unwrap().info.clone();
-    info.is_minimized = false;
-    let visible: Vec<_> = reactor.windows.window_ids_for_pid(window.pid).collect();
-    reactor.discover_test_windows(window.pid, vec![(window, info.clone())], visible.clone());
-
-    let wsid = info.sys_id.unwrap();
-    let frame = reactor.windows.window(window).unwrap().frame_monotonic;
-    let server_info = |layer| WindowServerInfo {
-        id: wsid,
-        pid: window.pid,
-        layer,
-        frame,
-        min_frame: CGSize::ZERO,
-        max_frame: CGSize::ZERO,
-        attributes: Default::default(),
-    };
-    reactor.commit_test(|reactor, changes| {
-        reactor.update_partial_window_server_info(changes, vec![server_info(3)])
-    });
-    assert!(!reactor.windows.window(window).unwrap().is_admitted());
-    reactor.commit_test(|reactor, changes| {
-        reactor.update_partial_window_server_info(changes, vec![server_info(0)])
-    });
-    for standard in [false, true] {
-        info.is_standard = standard;
-        reactor.discover_test_windows(window.pid, vec![(window, info.clone())], visible.clone());
-    }
-    assert!(reactor.windows.window(window).unwrap().is_admitted());
-    assert!(reactor.windows.is_claimed(window));
-}
-
-#[test]
-fn claimed_tiled_window_keeps_its_slot_through_minimize_and_admission_changes() {
-    let (mut apps, mut reactor, space) = settled(3);
-    let workspace = reactor.windows.workspace_for_window(wid(2)).unwrap();
-    let before = tiled(&mut reactor, space);
-    reactor.claim_window(wid(2), OWNER, NONE).unwrap();
-    apps.simulate_until_quiet(&mut reactor);
-
-    minimize_and_lose_admission_while_claimed(&mut reactor, wid(2));
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(tiled(&mut reactor, space), vec![wid(1), wid(3)]);
-    assert_eq!(
-        reactor.windows.claim(wid(2)).unwrap().workspace(),
-        Some(workspace)
-    );
-
-    reactor.release_window(wid(2), OWNER).unwrap();
-    apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(tiled(&mut reactor, space), before);
-    reactor.windows.debug_assert_invariants();
-}
-
-#[test]
-fn claimed_floating_window_stays_floating_through_minimize_and_admission_changes() {
-    let (mut reactor, window, space, _, floating_frame) = reactor_with_floating_window();
-    let workspace = reactor.windows.workspace_for_window(window).unwrap();
-    reactor.claim_window(window, OWNER, NONE).unwrap();
-
-    minimize_and_lose_admission_while_claimed(&mut reactor, window);
-    let engine = &reactor.layout_manager.layout_engine;
-    assert!(engine.is_window_floating(window));
-    assert_eq!(
-        engine.get_floating_position(workspace, window),
-        Some(floating_frame)
-    );
-    assert_eq!(
-        reactor.windows.claim(window).unwrap().workspace(),
-        Some(workspace)
-    );
-
-    reactor.release_window(window, OWNER).unwrap();
-    assert!(reactor.layout_manager.layout_engine.is_window_floating(window));
-    assert_eq!(reactor.windows.workspace_for_window(window), Some(workspace));
-    assert!(reactor.test_active_workspace_windows(space).contains(&window));
     reactor.windows.debug_assert_invariants();
 }

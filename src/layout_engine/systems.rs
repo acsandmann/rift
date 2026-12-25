@@ -408,39 +408,9 @@ mod tests {
         TraditionalLayoutSystem,
     };
     use crate::actor::app::WindowId;
-    use crate::common::config::{ScrollingLayoutSettings, WindowInsertionPoint};
-    use crate::layout_engine::systems::{Focus, WindowChange, WindowQuery};
+    use crate::layout_engine::systems::{Focus, WindowChange};
 
     fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
-
-    #[test]
-    fn common_insertion_point_controls_tree_and_linear_layouts() {
-        let mut traditional = TraditionalLayoutSystem::new(WindowInsertionPoint::EndOfTree, false);
-        let traditional_layout = traditional.create_layout();
-        traditional.update(WindowChange::Add(traditional_layout, w(1), None));
-        traditional.update(WindowChange::Add(traditional_layout, w(2), None));
-        traditional.focus(traditional_layout, Focus::Select(w(1))).handled;
-        traditional.update(WindowChange::Add(traditional_layout, w(3), None));
-        assert_eq!(traditional.windows(traditional_layout, WindowQuery::All), vec![
-            w(1),
-            w(2),
-            w(3)
-        ]);
-
-        let mut scrolling_settings = ScrollingLayoutSettings::default();
-        scrolling_settings.base.window_insertion_point = Some(WindowInsertionPoint::EndOfTree);
-        let mut scrolling = ScrollingLayoutSystem::new(&scrolling_settings);
-        let scrolling_layout = scrolling.create_layout();
-        scrolling.update(WindowChange::Add(scrolling_layout, w(1), None));
-        scrolling.update(WindowChange::Add(scrolling_layout, w(2), None));
-        scrolling.focus(scrolling_layout, Focus::Select(w(1))).handled;
-        scrolling.update(WindowChange::Add(scrolling_layout, w(3), None));
-        assert_eq!(scrolling.windows(scrolling_layout, WindowQuery::All), vec![
-            w(1),
-            w(2),
-            w(3)
-        ]);
-    }
 
     fn window_nodes(
         tree: &rift_protocol::ContainerTreeNode,

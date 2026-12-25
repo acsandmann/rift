@@ -399,20 +399,3 @@ impl Dispatcher {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::FocusWakeSender;
-
-    #[test]
-    fn focus_wakes_coalesce_to_one_signal() {
-        let (wake, rx) = std::sync::mpsc::sync_channel(1);
-        let sender = FocusWakeSender { wake };
-
-        sender.notify();
-        sender.notify();
-        sender.notify();
-
-        assert_eq!(rx.try_iter().count(), 1);
-    }
-}

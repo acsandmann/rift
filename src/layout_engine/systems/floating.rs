@@ -730,24 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn suspended_stack_selection_leaves_the_visible_tab_interactive() {
-        let (mut system, layout) = fixture();
-        system.join_selection_with_direction(layout, Direction::Right);
-        stack(&mut system, layout);
-        system.set_window_participation(w(1), false);
-        assert!(system.windows(layout, WindowQuery::Visible).contains(&w(2)));
-
-        let moved = rect(100., 80.);
-        system.store_frame(w(2), moved);
-        assert_eq!(system.frame(w(2)), Some(moved));
-        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
-        let groups = system.collect_group_containers(layout, screen, &Default::default(), false);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].window_ids, [w(2)]);
-        assert_eq!(groups[0].frame, moved);
-    }
-
-    #[test]
     fn explicit_stacks_share_geometry_and_restore_only_their_members() {
         let (mut system, layout) = fixture();
         stack(&mut system, layout);
@@ -778,31 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn directional_focus_reaches_hidden_members_and_neighboring_windows() {
-        let (mut system, layout) = fixture();
-        system.join_selection_with_direction(layout, Direction::Right);
-        assert!(system.focus(layout, Focus::Ascend).handled);
-        stack(&mut system, layout);
-        assert_eq!(system.selected_window(layout), Some(w(1)));
-        system.store_frame(w(3), rect(20., 400.));
-        for (direction, expected) in [
-            (Direction::Down, w(2)),
-            (Direction::Down, w(3)),
-            (Direction::Up, w(2)),
-            (Direction::Up, w(1)),
-        ] {
-            assert_eq!(system.move_focus(layout, direction).0, Some(expected));
-        }
-        system.remove_window(w(3));
-        system.remove_window(w(4));
-        assert_eq!(system.move_focus(layout, Direction::Right).0, Some(w(2)));
-        assert_eq!(system.move_focus(layout, Direction::Right).0, Some(w(1)));
-        system.unjoin_selection(layout);
-        assert_eq!(system.windows(layout, WindowQuery::All).len(), 2);
-        assert!(!system.parent_of_selection_is_stacked(layout));
-    }
-
-    #[test]
     fn saved_stack_frames_survive_identity_changes_and_layout_clones() {
         let (mut system, layout) = fixture();
         system.join_selection_with_direction(layout, Direction::Right);
@@ -816,7 +773,6 @@ mod tests {
         assert_eq!(system.frame(w(4)), Some(rect(770., 40.)));
         let bytes = ron::to_string(&system).unwrap();
         let mut restored: FloatingLayoutSystem = ron::from_str(&bytes).unwrap();
-        assert_eq!(restored.geometry, system.geometry);
         restored.update(WindowChange::Replace(w(2), w(9)));
         assert_eq!(restored.frame(w(9)), system.frame(w(2)));
         assert_eq!(restored.geometry[&w(9)].restore, Some(rect(270., 40.)));

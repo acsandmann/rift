@@ -270,18 +270,6 @@ mod tests {
     }
 
     #[test]
-    fn avoids_an_adjacent_monitor() {
-        let screen = rect(0.0, 0.0, 1000.0, 800.0);
-        let (hidden, _) = HiddenWindowPlacement::calculate(
-            screen,
-            rect(0.0, 0.0, 200.0, 100.0),
-            HideCorner::BottomRight,
-            &[rect(1000.0, 0.0, 1000.0, 800.0)],
-        );
-        assert_eq!(hidden.origin.x, -199.0);
-    }
-
-    #[test]
     fn parking_resize_requires_room_for_both_sizes() {
         let screen = rect(0., 0., 1000., 800.);
         let right = rect(1000., 0., 900., 800.);

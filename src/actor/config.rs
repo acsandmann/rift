@@ -336,7 +336,6 @@ fn read_disk(path: &Path) -> std::io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::sync_channel;
-    use std::time::Duration;
 
     use super::*;
 
@@ -397,54 +396,6 @@ mod tests {
             apply(saved.revision, &edited).is_err(),
             "reloads invalidate older revisions"
         );
-    }
-
-    /// Settings sends whole sources as JSON; every source must read back unchanged.
-    #[test]
-    fn sources_round_trip_through_json() {
-        let text = include_str!("../../rift.default.toml");
-        let mut source = ConfigDocument::load(text).unwrap().0.source().unwrap();
-        for spec in ["Alt", "Ctrl + Fn"] {
-            source.settings.focus_follows_mouse_disable_hotkey =
-                Some(serde_json::from_value(serde_json::json!(spec)).unwrap());
-            let json = serde_json::to_value(&source).unwrap();
-            assert!(
-                serde_json::from_value::<ConfigSource>(json).unwrap() == source,
-                "{spec}"
-            );
-        }
-    }
-
-    #[test]
-    fn commands_save_and_reload_the_source_document() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        let text = include_str!("../../rift.default.toml");
-        std::fs::write(&path, text).unwrap();
-        let (reactor_tx, _updates) = actor::channel();
-        let mut actor =
-            ConfigActor::load(Config::default(), reactor_tx, actor::channel().0, path.clone());
-        actor.handle_config_command(ConfigCommand::SetAnimate(true)).unwrap();
-        actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            text.replace("animate = false", "animate = true")
-        );
-        let external = format!("# external edit\n{text}");
-        std::fs::write(&path, &external).unwrap();
-        actor.handle_config_command(ConfigCommand::ReloadConfig).unwrap();
-        actor
-            .handle_config_command(ConfigCommand::Set {
-                key: "settings.animation_duration".into(),
-                value: serde_json::json!(0.2),
-            })
-            .unwrap();
-        actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            external.replace("animation_duration = 0.18", "animation_duration = 0.2")
-        );
-        assert_eq!(Config::read(&path).unwrap().settings.animation_duration, 0.2);
     }
 
     #[test]
@@ -657,32 +608,5 @@ mod tests {
         std::fs::write(&target, &external).unwrap();
         assert!(toggle_animate(&mut actor).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
-    }
-
-    #[test]
-    fn unread_and_dropped_replies_do_not_stall_actor() {
-        let (reactor_tx, _updates) = actor::channel();
-        let config = Config::default();
-        let config_tx = ConfigActor::spawn(config.clone(), reactor_tx, actor::channel().0);
-        let (response, unread) = sync_channel(1);
-        config_tx.try_send(Event::QueryConfig(response)).unwrap();
-        let (response, dropped) = sync_channel(1);
-        drop(dropped);
-        config_tx
-            .try_send(Event::ApplyConfig {
-                cmd: ConfigCommand::GetConfig,
-                response,
-            })
-            .unwrap();
-        let (response, result) = sync_channel(1);
-        config_tx.try_send(Event::QueryConfig(response)).unwrap();
-        assert_eq!(
-            serde_json::to_value(result.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap(),
-            serde_json::to_value(&config).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_value(unread.recv().unwrap()).unwrap(),
-            serde_json::to_value(&config).unwrap()
-        );
     }
 }

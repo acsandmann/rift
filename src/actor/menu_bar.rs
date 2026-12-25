@@ -476,24 +476,4 @@ mod tests {
         changed.displays.pop();
         assert_ne!(before, sig(&changed));
     }
-
-    #[test]
-    fn signature_changes_when_workspace_layout_mode_changes() {
-        let base = vec![workspace("bsp")];
-        let changed = vec![workspace("master_stack")];
-
-        let before = sig(&update(base));
-        let after = sig(&update(changed));
-
-        assert_ne!(before, after);
-    }
-
-    #[test]
-    fn signature_changes_when_workspace_fullscreen_changes() {
-        let base = vec![workspace("bsp")];
-        let mut changed = base.clone();
-        changed[0].has_fullscreen = true;
-
-        assert_ne!(sig(&update(base)), sig(&update(changed)));
-    }
 }

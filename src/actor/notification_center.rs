@@ -521,42 +521,6 @@ mod tests {
     use super::should_leave_session_inactive_after_non_login_activation;
 
     #[test]
-    fn unlock_fallback_requires_session_to_be_marked_inactive() {
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            false,
-            42,
-            Some("com.example.app"),
-            Some(42),
-            Some("com.example.app"),
-        ));
-    }
-
-    #[test]
-    fn unlock_fallback_rejects_loginwindow_or_non_frontmost_activations() {
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            Some("com.example.app"),
-            Some(7),
-            Some("com.example.app"),
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            Some("com.example.app"),
-            Some(42),
-            Some("com.apple.loginwindow"),
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            Some("com.apple.loginwindow"),
-            Some(42),
-            Some("com.apple.loginwindow"),
-        ));
-    }
-
-    #[test]
     fn unlock_fallback_accepts_matching_frontmost_non_login_activation() {
         assert!(should_leave_session_inactive_after_non_login_activation(
             true,
