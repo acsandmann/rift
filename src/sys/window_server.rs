@@ -901,6 +901,24 @@ pub fn window_under_cursor() -> Option<WindowServerId> {
     get_window_at_point(point)
 }
 
+/// The process owning the window a click at `point` lands on.
+pub fn window_owner_at_point(point: CGPoint) -> Option<pid_t> {
+    get_window(get_window_at_point(point)?).map(|window| window.pid)
+}
+
+/// The process that receives key presses, which can be a panel (Spotlight, a
+/// launcher) while another application stays frontmost.
+#[cfg(not(test))]
+pub fn key_focus_pid() -> Option<pid_t> {
+    let mut psn = ProcessSerialNumber::default();
+    let mut fallback = 0u8;
+    cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).ok()?;
+    psn.pid()
+}
+
+#[cfg(test)]
+pub fn key_focus_pid() -> Option<pid_t> { None }
+
 #[cfg(test)]
 pub fn window_level(_wid: u32) -> Option<NSWindowLevel> { Some(0) }
 

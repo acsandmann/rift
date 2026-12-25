@@ -6261,6 +6261,117 @@ fn same_app_native_focus_respects_auto_switch_guards() {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct ActivationOutcome {
+    active_workspace: Option<u64>,
+    focused: Option<WindowId>,
+}
+
+/// Window 1-1 is focused on the visible workspace and window 2-1, app 2's
+/// only window, is on the hidden one. After user input delivered to `input`,
+/// macOS activates app 2, as it does for the browser when a URL is opened.
+fn activate_app_on_hidden_workspace(
+    auto_switch: bool,
+    input: impl IntoIterator<Item = InputTarget>,
+) -> ActivationOutcome {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let visible = WindowId::new(1, 1);
+    let hidden = WindowId::new(2, 1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 2, make_windows(1));
+    let workspace = reactor.test_workspace(space, 1);
+    assert!(reactor.assign_test_window_to_workspace(space, hidden, workspace));
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    reactor.handle_event(Event::WindowServerFocusChanged(visible, space, None));
+    reactor.handle_event(Event::ApplicationActivated(1, Quiet::No));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(visible)
+    );
+    reactor.config.settings.auto_switch_workspace_on_activation = auto_switch;
+    let (focus_tx, mut focus_rx) = actor::channel();
+    reactor.focus_plans = Some(focus_tx);
+
+    for target in input {
+        reactor.handle_event(Event::InputDelivered(target));
+    }
+    reactor.handle_event(Event::ApplicationGloballyActivated(2));
+    reactor.handle_event(Event::WindowServerFocusChanged(hidden, space, None));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(2, Some(hidden), Quiet::No));
+    reactor.handle_event(Event::ApplicationActivated(2, Quiet::No));
+
+    ActivationOutcome {
+        active_workspace: reactor
+            .layout_manager
+            .layout_engine
+            .workspaces()
+            .active_workspace_idx(space),
+        focused: next_raise(&mut focus_rx).focus_window.map(|(wid, _)| wid),
+    }
+}
+
+/// The hidden workspace became active and its window took focus.
+fn followed() -> ActivationOutcome {
+    ActivationOutcome {
+        active_workspace: Some(1),
+        focused: Some(WindowId::new(2, 1)),
+    }
+}
+
+/// The visible workspace stayed active and its window got focus back.
+fn stayed() -> ActivationOutcome {
+    ActivationOutcome {
+        active_workspace: Some(0),
+        focused: Some(WindowId::new(1, 1)),
+    }
+}
+
+/// App 1 owns the focused window; the Dock, a launcher or a notification is
+/// any process without one.
+const FOCUSED_APP: InputTarget = InputTarget::Process(1);
+const SYSTEM_UI: InputTarget = InputTarget::Process(99);
+
+#[test]
+fn activation_follows_the_window_when_auto_switch_is_on() {
+    assert_eq!(activate_app_on_hidden_workspace(true, [FOCUSED_APP]), followed());
+}
+
+#[test]
+fn activation_without_input_returns_focus_to_the_visible_workspace() {
+    assert_eq!(activate_app_on_hidden_workspace(false, []), stayed());
+}
+
+#[test]
+fn activation_after_input_into_the_focused_app_returns_focus() {
+    // A click on a link or Enter in a terminal opens the URL in a browser.
+    assert_eq!(activate_app_on_hidden_workspace(false, [FOCUSED_APP]), stayed());
+}
+
+#[test]
+fn cmd_tab_activation_follows_the_window() {
+    assert_eq!(
+        activate_app_on_hidden_workspace(false, [InputTarget::AppSwitcher]),
+        followed()
+    );
+}
+
+#[test]
+fn activation_from_the_dock_or_a_launcher_follows_the_window() {
+    assert_eq!(activate_app_on_hidden_workspace(false, [SYSTEM_UI]), followed());
+}
+
+#[test]
+fn abandoned_cmd_tab_does_not_make_the_next_activation_a_switch() {
+    // Escape closes the switcher and goes to the focused app.
+    assert_eq!(
+        activate_app_on_hidden_workspace(false, [InputTarget::AppSwitcher, FOCUSED_APP]),
+        stayed()
+    );
+}
+
 #[test]
 fn successor_of_a_gone_window_does_not_switch_workspace() {
     for invalidated in [true, false] {
