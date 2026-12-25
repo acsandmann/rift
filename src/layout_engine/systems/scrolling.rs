@@ -601,15 +601,6 @@ impl Geometry {
         if column.width >= self.tiling.size.width {
             return column.world_x;
         }
-        // Preserve Rift's anchored first/last-column policy.
-        if self.columns.len() > 1 {
-            if index == 0 {
-                return column.world_x;
-            }
-            if index + 1 == self.columns.len() {
-                return column.world_x + column.width - self.tiling.size.width;
-            }
-        }
         match alignment {
             ScrollingAlignment::Left => column.world_x,
             ScrollingAlignment::Center => centered_offset(self.tiling.size.width, column),
@@ -1332,9 +1323,16 @@ impl ScrollingLayoutSystem {
         if self.settings == settings {
             return;
         }
+        let realign = settings.focus_navigation_style == ScrollingFocusNavigationStyle::Anchored
+            && (self.settings.focus_navigation_style != settings.focus_navigation_style
+                || self.settings.alignment != settings.alignment
+                || self.settings.column_width_ratio != settings.column_width_ratio);
         self.settings = settings;
         for state in self.layouts.values_mut() {
             state.mutate(&self.settings, &self.inactive, |_| {});
+            if realign && !matches!(state.camera.viewport, Viewport::Gesture(_)) {
+                state.reveal(&self.settings);
+            }
         }
     }
 
@@ -2993,5 +2991,57 @@ pub(crate) mod tests {
         let frame = f.frame(2);
         assert_eq!(frame.size.width, 750.0);
         assert_eq!(frame.max().x, f.screen.max().x);
+    }
+
+    #[test]
+    fn anchored_alignment_applies_to_first_and_last_columns() {
+        for (alignment, expected_x) in [
+            (ScrollingAlignment::Left, 0.0),
+            (ScrollingAlignment::Center, 150.0),
+            (ScrollingAlignment::Right, 300.0),
+        ] {
+            let mut f = Fixture::new(3);
+            let mut settings = f.system.settings.clone();
+            settings.column_width_ratio = 0.7;
+            settings.focus_navigation_style = ScrollingFocusNavigationStyle::Anchored;
+            settings.alignment = alignment;
+            f.system.update_settings(&settings);
+            f.prepare();
+
+            for n in [1, 2, 3] {
+                f.select(n);
+                f.system.finish_viewport(f.layout);
+                assert_eq!(
+                    f.frame(n).origin.x,
+                    expected_x,
+                    "column {n} with alignment {alignment:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anchored_center_two_columns_centers_both_ends_and_snaps_gestures() {
+        let mut f = Fixture::new(2);
+        let mut settings = f.system.settings.clone();
+        settings.column_width_ratio = 0.7;
+        settings.focus_navigation_style = ScrollingFocusNavigationStyle::Anchored;
+        settings.alignment = ScrollingAlignment::Center;
+        f.system.update_settings(&settings);
+        f.prepare();
+
+        f.select(1);
+        f.system.finish_viewport(f.layout);
+        assert_eq!(f.frame(1).origin.x, 150.0);
+
+        // Swiping right snaps to column 2 centered, not flush against the right edge.
+        f.system.begin_viewport_gesture(f.layout, Instant::now());
+        f.system.update_viewport_gesture(f.layout, 500.0, Duration::from_millis(10));
+        let release = f
+            .system
+            .end_viewport_gesture(f.layout, Duration::from_millis(210), false)
+            .unwrap();
+        assert_eq!(release.window, wid(2));
+        assert_eq!(f.frame(2).origin.x, 150.0);
     }
 }

@@ -46,6 +46,17 @@ enum NodeKind {
     },
 }
 
+impl NodeKind {
+    fn leaf(members: LeafMembers) -> Self {
+        Self::Leaf {
+            members,
+            fullscreen: false,
+            fullscreen_within_gaps: false,
+            preselected: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 enum LeafMembers {
     #[default]
@@ -120,17 +131,6 @@ impl LeafMembers {
             if windows.len() == 1 {
                 *self = Self::Single(windows[0]);
             }
-        }
-    }
-
-    fn take_stack(&mut self) -> Option<Vec<WindowId>> {
-        match self {
-            Self::Stack { windows, .. } => {
-                let windows = std::mem::take(windows);
-                *self = Self::Empty;
-                Some(windows)
-            }
-            _ => None,
         }
     }
 
@@ -532,6 +532,10 @@ impl BspLayoutSystem {
         }
     }
 
+    fn participating_leaves(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.preorder(root).filter(|&node| self.participating_window(node).is_some())
+    }
+
     fn participating_window(&self, node: NodeId) -> Option<WindowId> {
         self.participating_member(self.members(node)?)
     }
@@ -617,33 +621,13 @@ impl BspLayoutSystem {
             .find_map(|child| self.window_in_direction_from(child, direction))
     }
 
-    fn smart_insert_window(&mut self, layout: LayoutId, window: WindowId) -> bool {
-        let Some(selection) = self.selection_of_layout(layout) else {
-            return false;
-        };
-        let leaf = self.descend_to_leaf(selection);
-        let &NodeKind::Leaf {
-            preselected: Some(direction), ..
-        } = self.kind(leaf)
-        else {
-            return false;
-        };
-        self.split_leaf(
-            leaf,
-            direction.orientation(),
-            Some(window),
-            matches!(direction, Direction::Left | Direction::Up),
-        );
-        true
-    }
-
     fn split_leaf(
         &mut self,
         leaf: NodeId,
         orientation: Orientation,
         new_window: Option<WindowId>,
         new_first: bool,
-    ) {
+    ) -> NodeId {
         let members = std::mem::take(self.leaf_members_mut(leaf));
         let existing = self.make_leaf_with_members(members);
         let new = self.make_leaf(new_window);
@@ -654,6 +638,7 @@ impl BspLayoutSystem {
         };
         self.set_split(leaf, orientation, children);
         self.select(new);
+        new
     }
 }
 
@@ -727,36 +712,55 @@ impl BspLayoutSystem {
         if self.contains_window(layout, wid) {
             return;
         }
-        if self.layouts.get(layout).is_some() {
-            if self.window_insertion_point == WindowInsertionPoint::EndOfTree {
-                let mut leaf = self.layouts[layout].root;
-                while let Some([_, right]) = self.children(leaf) {
-                    leaf = right;
+        let Some(&state) = self.layouts.get(layout) else {
+            return;
+        };
+        let leaf = match self.window_insertion_point {
+            WindowInsertionPoint::EndOfTree => {
+                let mut last = state.root;
+                while let Some([_, right]) = self.children(last) {
+                    last = right;
                 }
-                self.select(leaf);
-                self.insert_window_at_selection(layout, wid, constraints);
-                return;
+                // An empty split slot is intentional. Only skip occupied, inactive leaves.
+                if self.members(last).and_then(LeafMembers::active).is_some()
+                    && self.participating_window(last).is_none()
+                {
+                    last = self.participating_leaves(state.root).last().unwrap_or(last);
+                }
+                last
             }
-            // Try smart insertion first (with preselection support)
-            if !self.smart_insert_window(layout, wid) {
-                // Fall back to default insertion
-                self.insert_window_at_selection(layout, wid, constraints);
+            WindowInsertionPoint::NextToSelection => {
+                let selection = self
+                    .selection_of_layout(layout)
+                    .unwrap_or_else(|| self.current_selection(state.root));
+                self.descend_to_leaf(selection)
             }
+        };
+        let NodeKind::Leaf { members, preselected, .. } = self.kind(leaf) else {
+            unreachable!("descent ends at a leaf");
+        };
+        if let Some(direction) = *preselected
+            && self.window_insertion_point == WindowInsertionPoint::NextToSelection
+        {
+            self.split_leaf(
+                leaf,
+                direction.orientation(),
+                Some(wid),
+                matches!(direction, Direction::Left | Direction::Up),
+            );
+        } else if matches!(members, LeafMembers::Empty) {
+            *self.kind_mut(leaf) = NodeKind::leaf(LeafMembers::Single(wid));
+            self.select(leaf);
+        } else {
+            let orientation = self.orientation_for_leaf(state, leaf, constraints);
+            self.split_leaf(leaf, orientation, Some(wid), false);
         }
     }
 
     fn node_for_window_in_layout(&self, layout: LayoutId, wid: WindowId) -> Option<NodeId> {
-        fn find(arena: &SlotMap<NodeId, Node>, node: NodeId, window: WindowId) -> Option<NodeId> {
-            match &arena[node].kind {
-                NodeKind::Split { children: [first, second], .. } => {
-                    find(arena, *first, window).or_else(|| find(arena, *second, window))
-                }
-                NodeKind::Leaf { members, .. } => {
-                    members.windows().contains(&window).then_some(node)
-                }
-            }
-        }
-        find(&self.nodes, self.layouts.get(layout)?.root, wid)
+        self.preorder(self.layouts.get(layout)?.root).find(|&node| {
+            self.members(node).is_some_and(|members| members.windows().contains(&wid))
+        })
     }
 
     fn make_leaf(&mut self, window: Option<WindowId>) -> NodeId {
@@ -764,19 +768,12 @@ impl BspLayoutSystem {
     }
 
     fn make_leaf_with_members(&mut self, members: LeafMembers) -> NodeId {
-        self.make_node(NodeKind::Leaf {
-            members,
-            fullscreen: false,
-            fullscreen_within_gaps: false,
-            preselected: None,
-        })
+        self.make_node(NodeKind::leaf(members))
     }
 
     fn descend_to_leaf(&self, mut node: NodeId) -> NodeId {
         if !self.inactive.is_empty()
-            && let Some(active) = self
-                .preorder(node)
-                .find(|&candidate| self.participating_window(candidate).is_some())
+            && let Some(active) = self.participating_leaves(node).next()
         {
             return active;
         }
@@ -813,7 +810,7 @@ impl BspLayoutSystem {
                 self.parent(child).and_then(|parent| self.children(parent)).is_some_and(
                     |[first, second]| {
                         let sibling = if first == child { second } else { first };
-                        self.preorder(sibling).any(|node| self.participating_window(node).is_some())
+                        self.participating_leaves(sibling).next().is_some()
                     },
                 )
             })
@@ -895,46 +892,11 @@ impl BspLayoutSystem {
         if self.inactive.is_empty() || self.participating_window(selected).is_some() {
             return Some(selected);
         }
-        let first_active =
-            self.preorder(root).find(|&node| self.participating_window(node).is_some())?;
+        let first_active = self.participating_leaves(root).next()?;
         if self.members(selected).and_then(LeafMembers::active).is_some() {
             Some(first_active)
         } else {
             Some(selected)
-        }
-    }
-
-    fn insert_window_at_selection(
-        &mut self,
-        layout: crate::layout_engine::LayoutId,
-        wid: WindowId,
-        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
-    ) {
-        let Some(state) = self.layouts.get(layout).copied() else {
-            return;
-        };
-        let sel = self
-            .selection_of_layout(layout)
-            .unwrap_or_else(|| self.current_selection(state.root));
-        let leaf = self.descend_to_leaf(sel);
-        if leaf != sel {
-            self.select(leaf);
-        }
-        match self.kind_mut(leaf) {
-            NodeKind::Leaf {
-                members,
-                fullscreen,
-                fullscreen_within_gaps,
-                ..
-            } if matches!(members, LeafMembers::Empty) => {
-                (*members, *fullscreen, *fullscreen_within_gaps) =
-                    (LeafMembers::Single(wid), false, false);
-            }
-            NodeKind::Leaf { .. } => {
-                let orientation = self.orientation_for_leaf(state, leaf, constraints);
-                self.split_leaf(leaf, orientation, Some(wid), false);
-            }
-            NodeKind::Split { .. } => unreachable!("descent ends at a leaf"),
         }
     }
 
@@ -954,18 +916,11 @@ impl BspLayoutSystem {
             self.select(node);
             return;
         }
-        if let NodeKind::Leaf {
-            fullscreen,
-            fullscreen_within_gaps,
-            ..
-        } = self.kind_mut(node)
-        {
-            *fullscreen = false;
-            *fullscreen_within_gaps = false;
-        }
-        if self.nodes[node].parent.is_some() {
+        if self.parent(node).is_some() {
             self.detach_child(node);
             self.nodes.remove(node);
+        } else {
+            *self.kind_mut(node) = NodeKind::leaf(LeafMembers::Empty);
         }
         let selection = self.current_selection(self.layouts[layout].root);
         let leaf = self.descend_to_leaf(selection);
@@ -1201,6 +1156,102 @@ mod tests {
             )
             .into_iter()
             .collect()
+    }
+
+    #[test]
+    fn end_of_tree_splits_the_last_participating_tile_regardless_of_focus() {
+        let (mut system, layout) = tiled(&[1, 2, 3, 4]);
+        system.set_window_insertion_point(WindowInsertionPoint::EndOfTree);
+        let size = CGSize::new(3440.0, 1440.0);
+        let original = calculate_frames(&system, layout, size, &Default::default());
+        for id in [3, 4] {
+            system.set_window_participation(w(id), false);
+        }
+        let before = calculate_frames(&system, layout, size, &Default::default());
+        for focus in [2, 1] {
+            assert!(system.focus(layout, Focus::Select(w(focus))).handled);
+            system.add_window_after_selection(layout, w(5));
+            let frames = calculate_frames(&system, layout, size, &Default::default());
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[&w(1)], before[&w(1)]);
+            for (id, y) in [(2, 0.0), (5, 720.0)] {
+                assert_eq!(
+                    frames[&w(id)],
+                    CGRect::new(CGPoint::new(1720.0, y), CGSize::new(1720.0, 720.0))
+                );
+            }
+            assert_eq!(system.selected_window(layout), Some(w(5)));
+            system.remove_window(w(5));
+        }
+        for id in [3, 4] {
+            system.set_window_participation(w(id), true);
+        }
+        assert_eq!(
+            calculate_frames(&system, layout, size, &Default::default()),
+            original
+        );
+    }
+
+    #[test]
+    fn insertion_respects_focus_or_tree_order_for_every_participation_mask() {
+        use WindowInsertionPoint::*;
+        for mask in 0..16 {
+            for mode in [NextToSelection, EndOfTree] {
+                let (mut system, layout) = tiled(&[1, 2, 3, 4]);
+                system.set_window_insertion_point(mode);
+                for id in 1..=4 {
+                    system.set_window_participation(w(id), mask & (1 << (id - 1)) != 0);
+                }
+                let visible = system.visible_windows_in_layout(layout);
+                let first = visible.first().copied().unwrap_or(w(4));
+                if mask != 0 {
+                    assert!(system.focus(layout, Focus::Select(first)).handled);
+                }
+                let after = match mode {
+                    NextToSelection => first,
+                    EndOfTree => visible.last().copied().unwrap_or(w(4)),
+                };
+                system.add_window_after_selection(layout, w(5));
+                let mut expected = vec![w(1), w(2), w(3), w(4)];
+                expected.insert(expected.iter().position(|&id| id == after).unwrap() + 1, w(5));
+                assert_eq!(system.all_windows_in_layout(layout), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unjoining_a_stack_keeps_hidden_members_in_place_and_focus_on_the_visible_member() {
+        let (mut system, layout) = tiled(&[1, 2, 3, 4]);
+        system.set_window_insertion_point(WindowInsertionPoint::EndOfTree);
+        for id in [3, 4] {
+            assert!(system.apply_target_drop(
+                layout,
+                w(id),
+                w(2),
+                crate::layout_engine::WindowDropAction::Stack
+            ));
+            system.set_window_participation(w(id), false);
+        }
+        assert!(system.unjoin_selection(layout));
+        assert_eq!(system.all_windows_in_layout(layout), vec![
+            w(1),
+            w(2),
+            w(3),
+            w(4)
+        ]);
+        assert_eq!(system.selected_window(layout), Some(w(2)));
+    }
+
+    #[test]
+    fn end_of_tree_fills_an_explicit_split_slot() {
+        let (mut system, layout) = tiled(&[1, 2]);
+        system.set_window_insertion_point(WindowInsertionPoint::EndOfTree);
+        system.edit(layout, LayoutEdit::Split(LayoutKind::Horizontal)).discard();
+        let slot = system.current_selection(system.layouts[layout].root);
+        assert!(system.focus(layout, Focus::Select(w(1))).handled);
+        system.add_window_after_selection(layout, w(3));
+        assert_eq!(system.participating_window(slot), Some(w(3)));
+        assert_eq!(system.selected_window(layout), Some(w(3)));
     }
 
     #[test]
@@ -2106,6 +2157,9 @@ impl BspLayoutSystem {
         };
 
         let leaf = self.descend_to_leaf(sel);
+        let Some(visible) = self.participating_window(leaf) else {
+            return false;
+        };
         let NodeKind::Leaf {
             members,
             fullscreen,
@@ -2115,24 +2169,27 @@ impl BspLayoutSystem {
         else {
             unreachable!("descent ends at a BSP leaf");
         };
-        let Some(windows) = members.take_stack() else {
+        let LeafMembers::Stack { windows, .. } = members else {
             return false;
         };
         let flags = (*fullscreen, *fullscreen_within_gaps);
+        let mut windows = std::mem::take(windows).into_iter();
+        *members = LeafMembers::Single(windows.next().expect("nonempty stack"));
 
-        self.select(leaf);
-
+        // Rebuild in place even when a member is inactive or insertion is set to end_of_tree.
+        let state = self.layouts[layout];
+        let mut target = leaf;
         for member in windows {
-            self.insert_window_at_selection(layout, member, &HashMap::default());
+            let orientation = self.orientation_for_leaf(state, target, &HashMap::default());
+            target = self.split_leaf(target, orientation, Some(member), false);
         }
-
-        // Insertion rebuilds leaves without fullscreen, so hand it back to the visible member.
-        if let Some(visible) = self.selection_of_layout(layout)
-            && let NodeKind::Leaf {
-                fullscreen,
-                fullscreen_within_gaps,
-                ..
-            } = self.kind_mut(visible)
+        let target = self.node_for_window_in_layout(layout, visible).expect("unjoined member");
+        self.select(target);
+        if let NodeKind::Leaf {
+            fullscreen,
+            fullscreen_within_gaps,
+            ..
+        } = self.kind_mut(target)
         {
             (*fullscreen, *fullscreen_within_gaps) = flags;
         }
