@@ -492,6 +492,20 @@ mod tests {
     use super::*;
     #[test]
     fn search_finds_settings_and_their_layouts() {
+        let mut seen = std::collections::HashSet::new();
+        for entry in catalog() {
+            assert!(
+                seen.insert((
+                    entry.title,
+                    &entry.location,
+                    entry.page,
+                    entry.layout.map(|layout| layout.config_choice_index())
+                )),
+                "duplicate destination {} in {}",
+                entry.title,
+                entry.location
+            );
+        }
         for (query, title, page, layout) in [
             (
                 "column width",
@@ -520,23 +534,5 @@ mod tests {
             "match every query word"
         );
         assert!(results("   ").is_empty());
-    }
-
-    #[test]
-    fn catalog_lists_each_destination_once() {
-        let mut seen = std::collections::HashSet::new();
-        for entry in catalog() {
-            assert!(
-                seen.insert((
-                    entry.title,
-                    &entry.location,
-                    entry.page,
-                    entry.layout.map(|layout| layout.config_choice_index())
-                )),
-                "duplicate destination {} in {}",
-                entry.title,
-                entry.location
-            );
-        }
     }
 }

@@ -349,146 +349,22 @@ impl Drop for Timer {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
-    use crate::sys::executor::Executor;
-
-    #[test]
-    fn timer_fires_after_delay() {
-        let start = Instant::now();
-        let delay = Duration::from_millis(50);
-
-        Executor::run(async move {
-            Timer::sleep(delay).await;
-        });
-
-        let elapsed = start.elapsed();
-        // Allow some tolerance; documentation allows sub-millisecond tweaks.
-        assert!(elapsed >= delay - Duration::from_millis(1));
-        // Useful for verifying units, but shouldn't run in CI:
-        // assert!(elapsed < delay + Duration::from_millis(20));
-    }
-
-    #[test]
-    fn timer_can_be_cancelled() {
-        let timer = Timer::sleep(Duration::from_secs(100));
-        timer.cancel();
-
-        let start = Instant::now();
-        Executor::run(async move {
-            timer.await;
-        });
-
-        // Should complete immediately since timer was cancelled
-        assert!(start.elapsed() < Duration::from_secs(45));
-    }
-
-    #[test]
-    fn multiple_timers_work() {
-        let start = Instant::now();
-
-        Executor::run(async move {
-            let timer1 = Timer::sleep(Duration::from_millis(30));
-            let timer2 = Timer::sleep(Duration::from_millis(60));
-
-            timer1.await;
-            let mid = start.elapsed();
-
-            timer2.await;
-            let end = start.elapsed();
-
-            assert!(mid >= Duration::from_millis(25));
-            assert!(end >= Duration::from_millis(55));
-            // Useful for verifying units, but shouldn't run in CI:
-            // assert!(mid < Duration::from_millis(50));
-            // assert!(end < Duration::from_millis(80));
-        });
-    }
-
-    #[test]
-    fn timer_thread_safety() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::thread;
-
-        // This test validates that our Arc<Mutex<TimerState>> approach is thread-safe
-        // by ensuring multiple threads can safely interact with timers
-
-        let timer_fired = Arc::new(AtomicBool::new(false));
-        let timer_fired_clone = Arc::clone(&timer_fired);
-
-        let handle = thread::spawn(move || {
-            Executor::run(async move {
-                let timer = Timer::sleep(Duration::from_millis(50));
-                timer.await;
-                timer_fired_clone.store(true, Ordering::Relaxed);
-            });
-        });
-
-        // Wait for completion
-        handle.join().unwrap();
-
-        // Timer should have fired
-        assert!(timer_fired.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn repeating_timer_works() {
-        Executor::run(async {
-            let start = Instant::now();
-            let mut timer = Timer::repeating(
-                Duration::from_millis(20), // initial delay
-                Duration::from_millis(10), // repeat interval
-            );
-
-            timer.next().await; // First fire (after initial delay)
-            let elapsed1 = start.elapsed();
-
-            timer.next().await; // Second fire (after repeat interval)
-            let elapsed2 = start.elapsed();
-
-            timer.next().await; // Third fire
-            let elapsed3 = start.elapsed();
-
-            // Verify timing
-            assert!(elapsed1 >= Duration::from_millis(20 - 1));
-            assert!(elapsed2 >= Duration::from_millis(30 - 1));
-            assert!(elapsed3 >= Duration::from_millis(40 - 1));
-        });
-    }
 
     #[test]
     fn manual_timer_rearms_parks_and_cancels() {
-        Executor::run(async {
-            let mut timer = Timer::manual().with_tolerance(Duration::from_millis(5));
-            timer.set_next_fire(Duration::ZERO);
-            Timer::sleep(Duration::from_millis(10)).await; // stale, unconsumed fire
-            for ms in [30, 10] {
-                let start = Instant::now();
-                timer.set_next_fire(Duration::from_millis(ms));
-                timer.next().await;
-                assert!(start.elapsed() >= Duration::from_millis(ms - 1));
-            }
-            timer.set_next_fire(Duration::MAX);
-            tokio::select! {
-                _ = timer.next() => panic!("parked timer fired"),
-                _ = Timer::sleep(Duration::from_millis(30)) => {}
-            }
-            timer.cancel();
-            assert_eq!(timer.next().await, None);
-        });
-    }
+        let mut timer = Timer::manual();
+        let mut cx = Context::from_waker(Waker::noop());
+        timer.inner.lock().status = TimerStatus::Fired;
+        timer.set_next_fire(Duration::from_secs(60));
+        assert_eq!(Pin::new(&mut timer).poll_next(&mut cx), Poll::Pending);
 
-    #[test]
-    fn repeating_timer_with_tolerance_never_fires_early() {
-        Executor::run(async {
-            let start = Instant::now();
-            let mut timer = Timer::repeating(Duration::from_millis(20), Duration::from_millis(10))
-                .with_tolerance(Duration::from_millis(2));
-            for n in 0..3 {
-                timer.next().await;
-                assert!(start.elapsed() >= Duration::from_millis(20 + 10 * n - 1));
-            }
-        });
+        timer.inner.lock().status = TimerStatus::Fired;
+        assert_eq!(Pin::new(&mut timer).poll_next(&mut cx), Poll::Ready(Some(())));
+        timer.inner.lock().status = TimerStatus::Fired;
+        timer.set_next_fire(Duration::MAX);
+        assert_eq!(Pin::new(&mut timer).poll_next(&mut cx), Poll::Pending);
+        timer.cancel();
+        assert_eq!(Pin::new(&mut timer).poll_next(&mut cx), Poll::Ready(None));
     }
 }

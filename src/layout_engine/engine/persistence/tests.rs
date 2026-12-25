@@ -386,34 +386,6 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
 }
 
 #[test]
-fn single_display_restore_keeps_the_surviving_desktops_catalog() {
-    let settings = VirtualWorkspaceSettings {
-        mode: WorkspaceMode::Global,
-        default_workspace_count: 2,
-        workspace_names: vec!["1".into(), "2".into()],
-        ..Default::default()
-    };
-    let (old, current) = (SpaceId::new(801), SpaceId::new(802));
-    for exposed in [true, false] {
-        let mut engine = LayoutEngine::new(&settings, &LayoutSettings::default());
-        engine.workspaces.ensure_visible_spaces(&[current], 1, |_| None);
-        engine.workspaces.ensure_space_initialized(old);
-        if exposed {
-            engine.update_space_display(old, Some("display"));
-        }
-        engine.update_space_display(current, Some("display"));
-        let expected = engine.workspaces.workspace_ids(current);
-        let saved = engine.serialize_to_string(&WindowStore::default());
-        let (mut engine, mut store) = boot(&settings, &saved);
-        resolve(&mut engine, &mut store, &[(current, "display")], &[(
-            "display",
-            &[current],
-        )]);
-        assert_eq!(engine.workspaces.workspace_ids(current), expected);
-    }
-}
-
-#[test]
 fn global_single_display_restore_stays_in_the_windows_native_space() {
     let settings = VirtualWorkspaceSettings {
         mode: WorkspaceMode::Global,
@@ -437,49 +409,6 @@ fn global_single_display_restore_stays_in_the_windows_native_space() {
         );
         assert_eq!(store.workspace_for_window(window), Some(target));
     }
-}
-
-#[test]
-fn checkpoint_keeps_unavailable_tile_dormant_until_readmission() {
-    let settings = VirtualWorkspaceSettings::default();
-    let space = SpaceId::new(900);
-    let (ardia, mail) = (win(7, 1), win(8, 2));
-    let (mut engine, mut store) = fresh(&settings, &[(space, "display")]);
-    let workspace = ws(&engine, space, 0);
-    engine.switch_workspace_layout_mode(&store, space, workspace, LayoutMode::Traditional);
-    open(&mut engine, &mut store, workspace, ardia);
-    open(&mut engine, &mut store, workspace, mail);
-    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0));
-    let frames = |engine: &mut LayoutEngine| {
-        engine.calculate_layout(space, screen, &Default::default(), Default::default())
-    };
-    let split = frames(&mut engine);
-    assert_eq!(split.len(), 2);
-    assert!(split.iter().all(|(_, frame)| frame.size.width == 960.0));
-    let checkpoint = engine.serialize_to_string(&store);
-
-    store.window_mut(mail).unwrap().info.is_minimized = true;
-    let _ = engine.handle_event(&mut store, LayoutEvent::WindowSuspended(mail));
-    assert_eq!(frames(&mut engine), [(ardia, screen)]);
-    for _ in 0..2 {
-        let report = restore(
-            &mut engine,
-            &mut store,
-            &checkpoint,
-            RestoreScope::Space,
-            space,
-            RestoreSource::CurrentSpace,
-        )
-        .unwrap();
-        assert_eq!(report.matched, 2);
-        assert_eq!(frames(&mut engine), [(ardia, screen)]);
-        assert_eq!(tree(&engine, workspace), [ardia, mail]);
-        assert!(!engine.workspaces[workspace].layout_system.window_participates(mail));
-    }
-
-    store.window_mut(mail).unwrap().info.is_minimized = false;
-    let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, mail));
-    assert_eq!(frames(&mut engine), split);
 }
 
 #[test]

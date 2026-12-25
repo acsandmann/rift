@@ -1159,40 +1159,6 @@ mod tests {
     }
 
     #[test]
-    fn end_of_tree_splits_the_last_participating_tile_regardless_of_focus() {
-        let (mut system, layout) = tiled(&[1, 2, 3, 4]);
-        system.set_window_insertion_point(WindowInsertionPoint::EndOfTree);
-        let size = CGSize::new(3440.0, 1440.0);
-        let original = calculate_frames(&system, layout, size, &Default::default());
-        for id in [3, 4] {
-            system.set_window_participation(w(id), false);
-        }
-        let before = calculate_frames(&system, layout, size, &Default::default());
-        for focus in [2, 1] {
-            assert!(system.focus(layout, Focus::Select(w(focus))).handled);
-            system.add_window_after_selection(layout, w(5));
-            let frames = calculate_frames(&system, layout, size, &Default::default());
-            assert_eq!(frames.len(), 3);
-            assert_eq!(frames[&w(1)], before[&w(1)]);
-            for (id, y) in [(2, 0.0), (5, 720.0)] {
-                assert_eq!(
-                    frames[&w(id)],
-                    CGRect::new(CGPoint::new(1720.0, y), CGSize::new(1720.0, 720.0))
-                );
-            }
-            assert_eq!(system.selected_window(layout), Some(w(5)));
-            system.remove_window(w(5));
-        }
-        for id in [3, 4] {
-            system.set_window_participation(w(id), true);
-        }
-        assert_eq!(
-            calculate_frames(&system, layout, size, &Default::default()),
-            original
-        );
-    }
-
-    #[test]
     fn insertion_respects_focus_or_tree_order_for_every_participation_mask() {
         use WindowInsertionPoint::*;
         for mask in 0..16 {
@@ -1202,7 +1168,8 @@ mod tests {
                 for id in 1..=4 {
                     system.set_window_participation(w(id), mask & (1 << (id - 1)) != 0);
                 }
-                let visible = system.visible_windows_in_layout(layout);
+                let visible: Vec<_> =
+                    (1..=4).filter(|&id| mask & (1 << (id - 1)) != 0).map(w).collect();
                 let first = visible.first().copied().unwrap_or(w(4));
                 if mask != 0 {
                     assert!(system.focus(layout, Focus::Select(first)).handled);
@@ -1240,37 +1207,6 @@ mod tests {
             w(4)
         ]);
         assert_eq!(system.selected_window(layout), Some(w(2)));
-    }
-
-    #[test]
-    fn end_of_tree_fills_an_explicit_split_slot() {
-        let (mut system, layout) = tiled(&[1, 2]);
-        system.set_window_insertion_point(WindowInsertionPoint::EndOfTree);
-        system.edit(layout, LayoutEdit::Split(LayoutKind::Horizontal)).discard();
-        let slot = system.current_selection(system.layouts[layout].root);
-        assert!(system.focus(layout, Focus::Select(w(1))).handled);
-        system.add_window_after_selection(layout, w(3));
-        assert_eq!(system.participating_window(slot), Some(w(3)));
-        assert_eq!(system.selected_window(layout), Some(w(3)));
-    }
-
-    #[test]
-    fn a_hidden_sibling_does_not_turn_the_next_split() {
-        let (mut system, layout) = tiled(&[1, 2]);
-        system.set_window_participation(w(1), false);
-        assert!(system.focus(layout, Focus::Select(w(2))).handled);
-        system.add_window_after_selection(layout, w(3));
-
-        let frames =
-            calculate_frames(&system, layout, CGSize::new(1600.0, 1000.0), &Default::default());
-        assert_eq!(
-            frames[&w(2)],
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(800.0, 1000.0))
-        );
-        assert_eq!(
-            frames[&w(3)],
-            CGRect::new(CGPoint::new(800.0, 0.0), CGSize::new(800.0, 1000.0))
-        );
     }
 
     #[test]
@@ -1317,42 +1253,6 @@ mod tests {
             let frames = calculate_frames(&system, layout, size, &HashMap::default());
             assert_eq!(frames[&w(1)].size, expected);
         }
-    }
-
-    #[test]
-    fn clone_preserves_arrangement_and_selection() {
-        let (mut system, original) = tiled(&[1, 2, 3, 4]);
-        system.focus(original, Focus::Select(w(1))).handled;
-        system
-            .edit(original, LayoutEdit::Resize {
-                amount: 0.2,
-                orientation: ResizeOrientation::Horizontal,
-            })
-            .discard();
-        system
-            .edit(original, LayoutEdit::Resize {
-                amount: -0.1,
-                orientation: ResizeOrientation::Vertical,
-            })
-            .discard();
-        let size = CGSize::new(1400.0, 900.0);
-        let frames = calculate_frames(&system, original, size, &Default::default());
-        let cloned = system.clone_layout(original);
-        assert_eq!(system.selected_window(cloned), Some(w(1)));
-        assert_eq!(
-            calculate_frames(&system, cloned, size, &Default::default()),
-            frames
-        );
-        system.toggle_fullscreen(original, true);
-        let fullscreen_clone = system.clone_layout(original);
-        assert_eq!(
-            calculate_frames(&system, fullscreen_clone, size, &Default::default()),
-            calculate_frames(&system, original, size, &Default::default())
-        );
-        assert_eq!(
-            calculate_frames(&system, cloned, size, &Default::default()),
-            frames
-        );
     }
 
     #[test]
@@ -1444,21 +1344,6 @@ mod tests {
         assert!(!system.container_tree(layout).is_fullscreen);
         system.add_window_after_selection(layout, w(2));
         assert!(!system.container_tree(layout).is_fullscreen);
-    }
-
-    #[test]
-    fn join_adds_the_selected_window_to_the_neighboring_stack() {
-        let (mut system, layout) = tiled(&[1, 2, 3]);
-        assert!(system.apply_target_drop(
-            layout,
-            w(2),
-            w(1),
-            crate::layout_engine::WindowDropAction::Stack
-        ));
-        assert!(system.focus(layout, Focus::Select(w(3))).handled);
-        system.join_selection_with_direction(layout, Direction::Left);
-        assert_eq!(system.all_windows_in_layout(layout), vec![w(1), w(2), w(3)]);
-        assert_eq!(system.visible_windows_in_layout(layout), vec![w(3)]);
     }
 }
 

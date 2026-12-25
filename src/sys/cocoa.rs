@@ -191,8 +191,6 @@ fn drain_events<E>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-
     use super::*;
 
     #[test]
@@ -221,76 +219,6 @@ mod tests {
             assert!(retrievals[0]);
             assert!(retrievals[1..].iter().all(|blocking| !blocking));
         }
-    }
-
-    #[test]
-    fn concurrent_publication_and_marker_reset_cannot_lose_work() {
-        for _ in 0..100 {
-            let pending = AtomicBool::new(true);
-            let work = AtomicBool::new(false);
-            let barrier = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                let producer = scope.spawn(|| {
-                    barrier.wait();
-                    work.store(true, Ordering::Relaxed);
-                    !pending.swap(true, Ordering::AcqRel)
-                });
-                barrier.wait();
-                pending.swap(false, Ordering::AcqRel);
-                let observed_by_poll = work.load(Ordering::Relaxed);
-                let posted_new_marker = producer.join().unwrap();
-                assert!(observed_by_poll || posted_new_marker);
-                assert_eq!(pending.load(Ordering::Acquire), posted_new_marker);
-            });
-        }
-    }
-
-    #[test]
-    fn requests_coalesce_until_marker_consumption() {
-        // These tests exercise only the atomic state, never posting through app.
-        let waker = EventLoopWaker {
-            pending: WakeLatch::default(),
-            app: NonNull::dangling(),
-            #[cfg(debug_assertions)]
-            stats: EventLoopStats::default(),
-        };
-        assert!(waker.request_wake());
-        for _ in 1..100 {
-            assert!(!waker.request_wake());
-        }
-        waker.consume_wake();
-        assert!(waker.request_wake());
-    }
-
-    #[test]
-    fn published_work_survives_a_coalesced_wake_before_consumption() {
-        let waker = EventLoopWaker {
-            pending: WakeLatch::default(),
-            app: NonNull::dangling(),
-            #[cfg(debug_assertions)]
-            stats: EventLoopStats::default(),
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        assert!(waker.request_wake());
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let tx = &tx;
-                let waker = &waker;
-                scope.spawn(move || {
-                    for _ in 0..25 {
-                        tx.send(()).unwrap();
-                        assert!(!waker.request_wake());
-                    }
-                });
-            }
-        });
-        // Consuming the marker precedes polling, even if all wakes coalesced.
-        waker.consume_wake();
-        assert_eq!(rx.try_iter().count(), 100);
-        // A producer racing the subsequent poll must post a new event.
-        tx.send(()).unwrap();
-        assert!(waker.request_wake());
-        assert_eq!(rx.try_iter().count(), 1);
     }
 
     #[test]

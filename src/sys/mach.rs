@@ -1768,7 +1768,11 @@ mod tests {
             let mut buffer = [0u64; 128];
             let header = buffer.as_mut_ptr().cast::<mach_msg_header_t>();
             let options = MACH_RCV_MSG | MACH_RCV_TIMEOUT;
-            while mach_msg(header, options, 0, 1024, server_port, 10, 0) == MACH_MSG_SUCCESS {
+            for _ in 0..3 {
+                assert_eq!(
+                    mach_msg(header, options, 0, 1024, server_port, 0, 0),
+                    MACH_MSG_SUCCESS
+                );
                 mach_message_callback(null(), header.cast(), 0, (&raw mut server).cast());
             }
 

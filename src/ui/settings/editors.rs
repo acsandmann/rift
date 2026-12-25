@@ -2525,9 +2525,11 @@ workspace_rules = [
         )
         .unwrap();
         repeated.update(|s| set_workspace_layout(s, 0, None)).unwrap();
-        assert!(repeated.to_string().contains("# first\n    {workspace="));
-        assert!(repeated.to_string().contains("# second\n    { workspace ="));
-        assert!(repeated.to_string().find("# first") < repeated.to_string().find("# second"));
+        let formatted = repeated.to_string();
+        assert!(formatted.contains("# first\n    {workspace="));
+        assert!(formatted.contains("# second\n    { workspace ="));
+        assert!(formatted.find("# first") < formatted.find("# second"));
+
         let mut document = ConfigDocument::parse(
             r#"[settings]
 [keys]
@@ -2553,10 +2555,11 @@ workspace_rules = [
         assert_eq!(rules[1].layout, Some(LayoutMode::Bsp));
         assert_eq!(rules[1].display, Some(vec!["right".into()]));
         assert_eq!(rules[2].display, Some(vec!["laptop".into()]));
-        assert!(document.to_string().contains("\n    { workspace = \"d\""));
-        assert_eq!(document.to_string().matches("# pinned").count(), 1);
-        assert_eq!(document.to_string().matches("# layout").count(), 1);
         let unchanged = document.to_string();
+        assert!(unchanged.contains("\n    { workspace = \"d\""));
+        assert_eq!(unchanged.matches("# pinned").count(), 1);
+        assert_eq!(unchanged.matches("# layout").count(), 1);
+
         document.update(|s| set_workspace_display(s, 3, vec!["laptop".into()])).unwrap();
         assert_eq!(document.to_string(), unchanged);
         document.update(|s| set_workspace_layout(s, 3, None)).unwrap();

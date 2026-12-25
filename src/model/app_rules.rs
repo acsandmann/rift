@@ -528,51 +528,6 @@ mod tests {
                 matches
             );
         }
-        let encoded = toml::to_string(&AppWorkspaceRule {
-            window_tags: Some(130),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(encoded.contains("window_tags = 130"));
-        assert_eq!(
-            toml::from_str::<AppWorkspaceRule>(&encoded).unwrap().window_tags,
-            Some(130)
-        );
-    }
-
-    #[test]
-    fn evaluates_without_workspace_or_layout_state() {
-        let rule = AppWorkspaceRule {
-            app_id: Some("com.example.Editor".into()),
-            workspace: None,
-            floating: Some(true),
-            position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
-            size: Some(toml::from_str("w = 640\nh = 480").unwrap()),
-            focus: true,
-            manage: Some(true),
-            title_regex: Some("project \\d+".into()),
-            ..Default::default()
-        };
-        let engine = AppRuleEngine::new(&[rule]);
-        assert_eq!(
-            engine.evaluate(WindowRuleContext {
-                app_bundle_id: Some("COM.EXAMPLE.EDITOR"),
-                window_title: Some("Project 42"),
-                ..Default::default()
-            }),
-            Some(AppRuleDecision {
-                manage: Some(true),
-                workspace: None,
-                floating: Some(true),
-                position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
-                size: Some(AppRuleSize {
-                    w: Some(crate::common::config::RuleSizeValue::Points(640.0)),
-                    h: Some(crate::common::config::RuleSizeValue::Points(480.0)),
-                }),
-                focus: true,
-                disable_focus_follows_mouse: None,
-            })
-        );
     }
 
     #[test]

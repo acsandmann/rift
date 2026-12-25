@@ -389,20 +389,8 @@ mod tests {
         assert!(!state.holds_lease(client, PortLease::Claims));
         assert!(freed(client));
 
-        // A full receive queue is not a disconnect: the dispatch worker keeps both leases.
         let client = subscribed(true);
-        let event = CString::new("{}").unwrap();
-        while unsafe { mach_try_send_message(client, event.as_ptr(), 3) } {}
-        let (batches, worker) = bounded(1);
-        let batch = DispatchBatch {
-            event_json: "{}".into(),
-            targets: vec![client],
-        };
-        batches.send(batch).unwrap();
-        drop(batches);
-        ServerState::run_event_dispatch_worker(worker);
-        assert!(state.subscriptions_by_client.contains_key(&client));
-        assert_eq!(state.leases.lock()[&client], 3);
+        check_full_queue(&state, client);
         assert!(notices().is_empty());
         state.remove_client(client);
         state.set_lease(client, PortLease::Claims, false);
@@ -419,5 +407,21 @@ mod tests {
         assert!(state.leases.lock().is_empty());
         assert!(freed(client));
         test_support::set_notify_port(0);
+    }
+
+    fn check_full_queue(state: &ServerState, client: ClientPort) {
+        let event = CString::new("{}").unwrap();
+        while unsafe { mach_try_send_message(client, event.as_ptr(), 3) } {}
+        let (batches, worker) = bounded(1);
+        let batch = DispatchBatch {
+            event_json: "{}".into(),
+            targets: vec![client],
+        };
+        batches.send(batch).unwrap();
+        drop(batches);
+        ServerState::run_event_dispatch_worker(worker);
+        assert!(state.subscriptions_by_client.contains_key(&client));
+        assert!(state.holds_lease(client, PortLease::Subscriptions));
+        assert!(state.holds_lease(client, PortLease::Claims));
     }
 }

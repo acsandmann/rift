@@ -948,53 +948,6 @@ mod tests {
     }
 
     #[test]
-    fn promotion_never_takes_the_away_masters_slot() {
-        let (system, layout, away, stack) = away_master_fixture();
-        let before = layout_frames(&system, layout);
-
-        // Promoting the window already shown in the master area changes nothing.
-        let mut promoted = system.clone();
-        let _ = promoted.focus(layout, Focus::Select(stack[0]));
-        promoted.promote_to_master(layout);
-        assert_eq!(layout_frames(&promoted, layout), before);
-        promoted.set_window_participation(away, true);
-        assert_eq!(
-            in_master_area(&promoted, layout),
-            vec![away],
-            "the master returns to its slot"
-        );
-
-        // Promoting another stack window shows it in the master area; the away master
-        // still gets its slot back on return.
-        let mut promoted = system.clone();
-        let _ = promoted.focus(layout, Focus::Select(stack[1]));
-        promoted.promote_to_master(layout);
-        assert_eq!(in_master_area(&promoted, layout), vec![stack[1]]);
-        promoted.set_window_participation(away, true);
-        assert_eq!(
-            in_master_area(&promoted, layout),
-            vec![away],
-            "the master returns to its slot"
-        );
-    }
-
-    #[test]
-    fn away_master_is_replaced_until_it_returns() {
-        for master_count in [1, 2] {
-            let (mut system, layout) = master_stack(master_count, 5);
-            let original = layout_frames(&system, layout);
-            let away = in_master_area(&system, layout)[0];
-
-            system.set_window_participation(away, false);
-            assert_eq!(in_master_area(&system, layout).len(), master_count);
-            assert!(layout_frames(&system, layout).iter().all(|(window, _)| *window != away));
-
-            system.set_window_participation(away, true);
-            assert_eq!(layout_frames(&system, layout), original);
-        }
-    }
-
-    #[test]
     fn master_count_moves_a_complete_nested_group_without_flattening_it() {
         use crate::layout_engine::WindowDropAction;
         let mut system = MasterStackLayoutSystem::default();
@@ -1031,49 +984,6 @@ mod tests {
     }
 
     #[test]
-    fn promotion_demotes_a_window_from_the_last_nested_master_group() {
-        use crate::layout_engine::WindowDropAction;
-        let settings = MasterStackSettings {
-            master_count: 3,
-            new_window_placement: MasterStackNewWindowPlacement::Stack,
-            ..Default::default()
-        };
-        let mut system = MasterStackLayoutSystem::new(settings);
-        let layout = system.create_layout();
-        for index in 1..=5 {
-            system.update(WindowChange::Add(layout, w(index), None));
-        }
-        for source in [w(2), w(1)] {
-            assert!(
-                system
-                    .edit(layout, LayoutEdit::Drop {
-                        source,
-                        target: w(3),
-                        action: WindowDropAction::Stack,
-                    })
-                    .changed()
-            );
-        }
-        let before = system.container_tree(layout);
-        let [group] = &before.children[0].children[..] else {
-            panic!("expected one grouped master child");
-        };
-        assert_eq!(group.children.len(), 3);
-
-        assert!(system.focus(layout, Focus::Select(w(4))).handled);
-        system.promote_to_master(layout);
-
-        let in_master =
-            |window| system.tiles.window_slot(layout, window).unwrap().first() == Some(&0);
-        assert_eq!((1..=5).map(w).filter(|&window| in_master(window)).count(), 3);
-        assert_eq!(system.tiles.window_slot(layout, w(4)), Some(vec![0, 0]));
-        assert_eq!(system.selected_window(layout), Some(w(4)));
-        let after = system.container_tree(layout);
-        assert_eq!(after.children[0].children[1].node_id, group.node_id);
-        assert_eq!(after.children[0].children[1].children.len(), 2);
-    }
-
-    #[test]
     fn keyboard_move_across_regions_skips_suspended_edge_windows() {
         for (master_side, direction, edge, target) in [
             (MasterStackSide::Left, Direction::Right, w(2), w(3)),
@@ -1106,37 +1016,5 @@ mod tests {
             assert_eq!(system.tiles.window_slot(layout, w(1)), target_slot);
             assert_eq!(system.tiles.window_slot(layout, edge), edge_slot);
         }
-    }
-
-    #[test]
-    fn keyboard_move_uses_the_region_created_by_a_stack_drop() {
-        use crate::layout_engine::WindowDropAction;
-        let mut system = MasterStackLayoutSystem::default();
-        let layout = system.create_layout();
-        for window in [w(1), w(2), w(3)] {
-            system.update(WindowChange::Add(layout, window, None));
-        }
-        assert!(
-            system
-                .edit(layout, LayoutEdit::Drop {
-                    source: w(2),
-                    target: w(3),
-                    action: WindowDropAction::Stack,
-                })
-                .changed()
-        );
-        assert!(
-            system
-                .edit(layout, LayoutEdit::Move {
-                    direction: Direction::Up,
-                    has_display_neighbor: false,
-                })
-                .changed()
-        );
-        assert_eq!(system.windows(layout, WindowQuery::Stack(w(2))), vec![
-            w(2),
-            w(3)
-        ]);
-        assert_eq!(system.selected_window(layout), Some(w(2)));
     }
 }

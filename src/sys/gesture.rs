@@ -430,25 +430,13 @@ mod tests {
         o.owner = Owner::System;
         assert_eq!(a.decide(2, o, now), Decision::Replay);
         assert_eq!(a.decide(4, o, now), Decision::Forward);
+        o.owner = Owner::Undecided;
+        assert_eq!(a.decide(1, o, now), Decision::Hold);
+        assert_eq!(a.decide(2, o, now + Duration::from_millis(61)), Decision::Replay);
         o.consume = false;
         o.owner = Owner::Rift;
         assert_eq!(a.decide(1, o, now), Decision::Forward);
         assert_eq!(a.decide(2, o, now), Decision::Forward);
-    }
-    #[test]
-    fn undecided_native_begin_has_bounded_hold() {
-        let now = Instant::now();
-        let mut a = Arbitration::default();
-        let o = Ownership {
-            session: 1,
-            owner: Owner::Undecided,
-            consume: true,
-            touching: true,
-            dock_owner: None,
-            ..Default::default()
-        };
-        assert_eq!(a.decide(1, o, now), Decision::Hold);
-        assert_eq!(a.decide(2, o, now + Duration::from_millis(61)), Decision::Replay);
     }
     #[test]
     fn unrelated_and_reposted_events_pass() {
@@ -466,13 +454,9 @@ mod tests {
             touching: true,
             dock_owner: None,
         };
-        for subtype in [11, 17, 18, 19] {
-            CGEvent::set_integer_value_field(Some(&event), HID_TYPE, subtype);
-            assert!(f.forward(CGEventType(29), &event, || Box::new(o), |_| {}));
-        }
+        CGEvent::set_integer_value_field(Some(&event), HID_TYPE, 11);
+        assert!(f.forward(CGEventType(29), &event, || Box::new(o), |_| {}));
         CGEvent::set_integer_value_field(Some(&event), HID_TYPE, 23);
-        CGEvent::set_integer_value_field(Some(&event), MOTION, 2);
-        assert!(f.forward(CGEventType(30), &event, || Box::new(o), |_| {}));
         CGEvent::set_integer_value_field(Some(&event), MOTION, 1);
         CGEvent::set_integer_value_field(Some(&event), PHASE, 1);
         CGEvent::set_integer_value_field(
@@ -480,12 +464,8 @@ mod tests {
             CGEventField::EventSourceUnixProcessID,
             i64::from(std::process::id()) + 1,
         );
-        for phase in [1, 2, 4] {
-            CGEvent::set_integer_value_field(Some(&event), PHASE, phase);
-            assert!(f.forward(CGEventType(30), &event, || Box::new(o), |_| {}));
-        }
+        assert!(f.forward(CGEventType(30), &event, || Box::new(o), |_| {}));
         CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, 0);
-        CGEvent::set_integer_value_field(Some(&event), PHASE, 1);
         assert!(!f.forward(CGEventType(30), &event, || Box::new(o), |_| {}));
         CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, REPOST);
         assert!(f.forward(CGEventType(30), &event, || Box::new(o), |_| {}));

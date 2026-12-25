@@ -798,51 +798,13 @@ mod tests {
     }
 
     #[test]
-    fn iterator() {
-        let t = TestTree::new();
-        assert_eq!([t.child1, t.child2, t.child3], *t.get_children(t.root));
-        assert!(t.get_children(t.child1).is_empty());
-        assert_eq!([t.gc1], *t.get_children(t.child2));
-        assert!(t.get_children(t.gc1).is_empty());
-        assert!(t.get_children(t.child3).is_empty());
-        assert!(t.get_children(t.other_root).is_empty());
-    }
-
-    #[test]
-    fn rev_iterator() {
-        let t = TestTree::new();
-        assert_eq!([t.child3, t.child2, t.child1], *t.get_children_rev(t.root));
-        assert!(t.get_children_rev(t.child1).is_empty());
-        assert_eq!([t.gc1], *t.get_children_rev(t.child2));
-        assert!(t.get_children_rev(t.gc1).is_empty());
-        assert!(t.get_children_rev(t.child3).is_empty());
-        assert!(t.get_children_rev(t.other_root).is_empty());
-    }
-
-    #[test]
-    fn ancestors() {
-        let t = TestTree::new();
-        let ancestors = |node: NodeId| node.ancestors(&t.tree.map).collect::<Vec<_>>();
-        assert_eq!([t.child1, t.root], *ancestors(t.child1));
-        assert_eq!([t.gc1, t.child2, t.root], *ancestors(t.gc1));
-        assert_eq!([t.child2, t.root], *ancestors(t.child2));
-        assert_eq!([t.root], *ancestors(t.root));
-        assert_eq!([t.other_root], *ancestors(t.other_root));
-    }
-
-    #[test]
     fn traverse_postorder() {
         let t = TestTree::new();
+        assert_eq!(t.root.traverse_preorder(&t.tree.map).collect::<Vec<_>>(), [
+            t.root, t.child1, t.child2, t.gc1, t.child3
+        ]);
         let traverse = |node: NodeId| node.traverse_postorder(&t.tree.map).collect::<Vec<_>>();
         assert_eq!([t.child1, t.gc1, t.child2, t.child3, t.root], *traverse(t.root));
-        assert_eq!([t.child1], *traverse(t.child1));
-    }
-
-    #[test]
-    fn traverse_preorder() {
-        let t = TestTree::new();
-        let traverse = |node: NodeId| node.traverse_preorder(&t.tree.map).collect::<Vec<_>>();
-        assert_eq!([t.root, t.child1, t.child2, t.gc1, t.child3], *traverse(t.root));
         assert_eq!([t.child1], *traverse(t.child1));
     }
 
@@ -877,20 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn push_back() {
-        let mut t = TestTree::new();
-        let child4 = t.tree.insert(Placement::Back(t.root));
-        let gc0 = t.tree.insert(Placement::Back(t.child1));
-        let gc2 = t.tree.insert(Placement::Back(t.child2));
-        t.assert_children_are([t.child1, t.child2, t.child3, child4], t.root);
-        t.assert_children_are([gc0], t.child1);
-        t.assert_children_are([t.gc1, gc2], t.child2);
-        t.assert_children_are([], gc2);
-        t.assert_children_are([], t.child3);
-        t.assert_children_are([], t.other_root);
-    }
-
-    #[test]
     fn insert_before() {
         let mut t = TestTree::new();
         let child0 = t.tree.insert(Placement::Before(t.child1));
@@ -901,33 +849,10 @@ mod tests {
             [child0, t.child1, child1_5, t.child2, child2_5, t.child3],
             t.root,
         );
-        t.assert_children_are([], child0);
-        t.assert_children_are([], t.child1);
-        t.assert_children_are([], child1_5);
-        t.assert_children_are([gc0, t.gc1], t.child2);
-        t.assert_children_are([], child2_5);
-        t.assert_children_are([], t.child3);
-        t.assert_children_are([], t.other_root);
-    }
-
-    #[test]
-    fn insert_after() {
-        let mut t = TestTree::new();
-        let child1_5 = t.tree.insert(Placement::After(t.child1));
-        let child2_5 = t.tree.insert(Placement::After(t.child2));
-        let child4 = t.tree.insert(Placement::After(t.child3));
-        let gc2 = t.tree.insert(Placement::After(t.gc1));
-        t.assert_children_are(
-            [t.child1, child1_5, t.child2, child2_5, t.child3, child4],
-            t.root,
-        );
-        t.assert_children_are([], t.child1);
-        t.assert_children_are([], child1_5);
-        t.assert_children_are([t.gc1, gc2], t.child2);
-        t.assert_children_are([], child2_5);
-        t.assert_children_are([], t.child3);
-        t.assert_children_are([], child4);
-        t.assert_children_are([], t.other_root);
+        let tail = t.tree.insert(Placement::Back(t.child2));
+        let middle = t.tree.insert(Placement::After(t.gc1));
+        t.assert_children_are([gc0, t.gc1, middle, tail], t.child2);
+        t.assert_children_are([], middle);
     }
 
     #[test]

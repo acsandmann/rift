@@ -271,40 +271,14 @@ mod tests {
                 expected,
             );
         }
-    }
-
-    #[test]
-    fn scales_non_fixed_minima_after_reserving_fixed_segments() {
-        let solved = solve_axis_lengths(
-            [
-                AxisConstraints {
-                    min: 0.0,
-                    fixed: Some(600.0),
-                    max: None,
-                    weight: 1.0,
-                    can_grow: false,
-                },
-                AxisConstraints {
-                    min: 300.0,
-                    fixed: None,
-                    max: None,
-                    weight: 1.0,
-                    can_grow: true,
-                },
-                AxisConstraints {
-                    min: 300.0,
-                    fixed: None,
-                    max: None,
-                    weight: 1.0,
-                    can_grow: true,
-                },
-            ],
-            1000.0,
-        );
-
-        assert_eq!(solved.len(), 3);
-        assert!((solved[0] - 600.0).abs() < 0.001);
-        assert!((solved[1] - 200.0).abs() < 0.001);
-        assert!((solved[2] - 200.0).abs() < 0.001);
+        let fixed = AxisConstraints {
+            fixed: Some(600.0),
+            can_grow: false,
+            ..flexible
+        };
+        let bounded = AxisConstraints { min: 300.0, ..flexible };
+        assert_eq!(solve_axis_lengths([fixed, bounded, bounded], 1000.0), [
+            600.0, 200.0, 200.0
+        ]);
     }
 }

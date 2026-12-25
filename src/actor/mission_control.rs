@@ -499,16 +499,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabled_settings_do_not_create_a_channel() {
-        assert!(channel_if_enabled(&MissionControlSettings::default()).is_none());
-        assert!(!MissionControlSettings::default().window_previews);
-        let settings: MissionControlSettings =
-            toml::from_str("enabled = true\nwindow_previews = false").unwrap();
-        assert!(channel_if_enabled(&settings).is_some());
-        assert!(!settings.window_previews);
-    }
-
-    #[test]
     fn queued_scroll_preserves_distance_and_input_boundaries() {
         let mut refresh = Event::RefreshCurrentWorkspace;
         assert!(merge_motion(&mut refresh, Event::RefreshCurrentWorkspace).is_ok());

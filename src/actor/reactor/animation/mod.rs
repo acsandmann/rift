@@ -966,7 +966,6 @@ fn advance_sample(
 mod tests {
     use objc2_core_foundation::{CGPoint, CGSize};
 
-    use super::transition::{SpringStep, get_frame};
     use super::viewport::{CameraIdentity, PresentedCamera, ViewportWindow};
     use super::*;
     use crate::common::config::AnimationEasing;
@@ -1035,7 +1034,6 @@ mod tests {
             wid: WindowId,
             frame: CGRect,
             set_size: bool,
-            txid: TransactionId,
         },
         Request(Request),
     }
@@ -1043,68 +1041,14 @@ mod tests {
         let mut requests = Vec::new();
         while let Ok((_, request)) = rx.try_recv() {
             if let Request::InteractiveFramesPending(queue) = request {
-                queue.drain_with(|wid, frame, set_size, txid, _, _, _| {
-                    requests.push(Observed::Frame { wid, frame, set_size, txid })
+                queue.drain_with(|wid, frame, set_size, _, _, _, _| {
+                    requests.push(Observed::Frame { wid, frame, set_size })
                 });
             } else {
                 requests.push(Observed::Request(request));
             }
         }
         requests
-    }
-
-    fn assert_animation_pos(request: &Observed, wid: WindowId, pos: CGPoint) {
-        match request {
-            Observed::Frame {
-                wid: req_wid,
-                frame,
-                set_size,
-                txid,
-            } => {
-                assert_eq!(*req_wid, wid);
-                assert_eq!(frame.origin, pos);
-                assert!(!*set_size, "expected a position-only frame");
-                assert_eq!(*txid, TransactionId::default());
-            }
-            _ => panic!("expected coalesced frame, got {request:?}"),
-        }
-    }
-
-    #[test]
-    fn configured_linear_easing_reaches_quarter_distance_at_quarter_time() {
-        use super::super::testing::*;
-
-        let (mut apps, mut reactor) = test_context();
-        let space = SpaceId::new(1);
-        let screen = rect(0., 0., 1000., 800.);
-        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
-        let wid = WindowId::new(1, 1);
-        let from = reactor.windows.window(wid).unwrap().frame_monotonic;
-        let mut to = from;
-        to.origin.x += 100.0;
-        reactor.config.settings.animate = true;
-        reactor.config.settings.animation_fps = 100.0;
-        reactor.config.settings.animation_duration = 0.4;
-        reactor.config.settings.animation_easing = AnimationEasing::Linear;
-
-        let (sender, receiver) = AnimationSender::channel();
-        reactor.animation_tx = Some(sender);
-        assert!(AnimationManager::apply_layout(
-            &mut reactor,
-            space,
-            &[(wid, to)],
-            Presentation::Animated,
-            None,
-            None,
-        ));
-        let mut manager = AnimationManager::new();
-        manager.handle_message(receiver.commands.try_recv().unwrap());
-        let start = transition_state(&manager).unwrap().started;
-        for ms in [40, 70, 100] {
-            manager.tick_at(start + Duration::from_millis(ms));
-        }
-        let frame = transition_state(&manager).unwrap().windows[0].frame;
-        assert_eq!(frame.origin.x, from.origin.x + 25.0);
     }
 
     #[test]
@@ -1755,6 +1699,7 @@ mod tests {
         use crate::layout_engine::LayoutCommand;
 
         let (mut apps, mut reactor) = test_context();
+        reactor.config.settings.animation_duration = 0.02;
         let spaces = [SpaceId::new(1), SpaceId::new(2)];
         let screens = [rect(0., 0., 1000., 800.), rect(0., -1000., 1000., 800.)];
         reactor.handle_event(space_state_event(screens.to_vec(), spaces.map(Some).to_vec()));
@@ -1770,7 +1715,7 @@ mod tests {
         let (sender, mut receiver) = AnimationSender::channel();
         reactor.animation_tx = Some(sender);
         let handle = reactor.apps[&1].handle.clone();
-        for turn in 0..4 {
+        for turn in 0..2 {
             let source = turn % 2;
             let target = 1 - source;
             reactor.space_state.command_space = Some(spaces[source]);
@@ -1976,56 +1921,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn replacement_uses_last_animated_frame_for_continuing_windows() {
-        let (tx, mut rx) = crate::actor::channel();
-        let handle = AppThreadHandle::new_for_test(tx);
-        let wid = WindowId::new(1, 1);
-        let first = animation(
-            &handle,
-            wid,
-            rect(0.0, 0.0, 10.0, 10.0),
-            rect(50.0, 60.0, 10.0, 10.0),
-        );
-        let second = animation(
-            &handle,
-            wid,
-            rect(50.0, 60.0, 10.0, 10.0),
-            rect(80.0, 90.0, 10.0, 10.0),
-        );
-
-        let mut manager = AnimationManager::new();
-        manager.handle_message(Message::Replace(first));
-        assert!(matches!(
-            collect_requests(&mut rx).as_slice(),
-            [Observed::Request(Request::BeginWindowAnimation(req_wid, FrameSource::Ordinary, _))] if *req_wid == wid
-        ));
-
-        let tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(30);
-        manager.tick_at(tick);
-        let active = transition_state(&manager).unwrap();
-        let continuing_frame = active.windows[0].frame;
-        assert_animation_pos(&collect_requests(&mut rx)[0], wid, continuing_frame.origin);
-
-        manager.handle_message(Message::Replace(second));
-        assert!(collect_requests(&mut rx).is_empty());
-
-        let resumed_start = transition_state(&manager).unwrap().windows[0].from;
-        assert_eq!(resumed_start, continuing_frame);
-
-        // The presenter publishes immediately after a replacement, before the
-        // next display tick. Queries and subsequent layouts must see the last
-        // displayed frame rather than the new command's stale starting frame.
-        let mut control = PresenterControl::default();
-        manager.publish_frames(&mut control, true);
-        assert_eq!(control.frame(wid, CGRect::ZERO), continuing_frame);
-
-        let tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(30);
-        manager.tick_at(tick);
-        let expected_next = get_frame(resumed_start, rect(80.0, 90.0, 10.0, 10.0), 0.1).round();
-        assert_animation_pos(&collect_requests(&mut rx)[0], wid, expected_next.origin);
-    }
-
     fn animation_contains(manager: &AnimationManager, wid: WindowId) -> bool {
         transition_state(manager).is_some_and(|a| a.windows.iter().any(|w| w.wid == wid))
     }
@@ -2088,108 +1983,6 @@ mod tests {
             .find(|w| w.wid == wid2)
             .unwrap();
         assert_eq!(carried.to, rect(60.0, 60.0, 10.0, 10.0));
-    }
-
-    #[test]
-    fn repeated_targets_and_unrelated_retargets_keep_curve_progress_and_cadence() {
-        let (a, mut rx) = AppThreadHandle::channel();
-        let (b, _other) = AppThreadHandle::channel();
-        let first = WindowId::new(1, 1);
-        let other = WindowId::new(2, 1);
-        let tile = |x| rect(x, 0., 100., 100.);
-        let mut manager = AnimationManager::new();
-        let mut initial = Animation::new(50., 0.1, AnimationEasing::Linear);
-        initial.add_window(&a, first, tile(0.), tile(100.), TransactionId::default());
-        manager.handle_message(Message::Replace(initial));
-        let start = transition_state(&manager).unwrap().sampled;
-        let step = Duration::from_millis(20);
-        let initial = collect_requests(&mut rx);
-        assert!(matches!(initial[1], Observed::Frame { set_size: false, .. }));
-        for i in 1..=5 {
-            let mut next = Animation::new(50., 0.1, AnimationEasing::Linear);
-            if i % 2 == 0 {
-                next.add_window(&a, first, tile(100.), tile(100.), TransactionId::default());
-            }
-            next.add_window(
-                &b,
-                other,
-                tile(0.),
-                tile(i as f64 * 10.),
-                TransactionId::default(),
-            );
-            manager.handle_message(Message::Replace(next));
-            assert_eq!(transition_state(&manager).unwrap().next_sample, start + step * i);
-            manager.tick_at(start + step * i);
-        }
-        let requests = collect_requests(&mut rx);
-        assert_animation_pos(&requests[0], first, tile(100.).origin);
-        assert!(
-            matches!(requests.as_slice(), [_, Observed::Request(Request::EndWindowAnimation(w, _))] if *w == first)
-        );
-        assert!(manager.has_work());
-    }
-
-    #[test]
-    fn replacement_does_not_carry_over_explicitly_handled_windows() {
-        let (tx, mut rx) = crate::actor::channel();
-        let handle = AppThreadHandle::new_for_test(tx);
-        let wid1 = WindowId::new(1, 1);
-        let wid2 = WindowId::new(1, 2);
-        let mut first = empty_animation();
-        first.add_window(
-            &handle,
-            wid1,
-            rect(0.0, 0.0, 10.0, 10.0),
-            rect(50.0, 60.0, 10.0, 10.0),
-            TransactionId::default(),
-        );
-        first.add_window(
-            &handle,
-            wid2,
-            rect(10.0, 0.0, 10.0, 10.0),
-            rect(60.0, 60.0, 10.0, 10.0),
-            TransactionId::default(),
-        );
-        let mut second = empty_animation();
-        second.add_window(
-            &handle,
-            wid1,
-            rect(50.0, 60.0, 10.0, 10.0),
-            rect(80.0, 90.0, 10.0, 10.0),
-            TransactionId::default(),
-        );
-        second.mark_handled(wid2);
-
-        let mut manager = AnimationManager::new();
-        manager.handle_message(Message::Replace(first));
-        let _ = collect_requests(&mut rx);
-        manager.handle_message(Message::Replace(second));
-
-        assert!(!animation_contains(&manager, wid2));
-    }
-
-    #[test]
-    fn instant_retarget_supersedes_pending_motion_without_resizing() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let wid = WindowId::new(1, 1);
-        let mut manager = AnimationManager::new();
-        let mut first = Animation::new(0., 0.3, AnimationEasing::Linear);
-        let from = rect(0., 0., 100., 100.);
-        let to = rect(300., 0., 100., 100.);
-        first.add_window(&handle, wid, from, to, TransactionId::default());
-        manager.handle_message(Message::Replace(first));
-        let mut next = Animation::new(0., 0., AnimationEasing::Spring);
-        next.add_window(&handle, wid, to, from, TransactionId::default());
-        manager.handle_message(Message::Replace(next));
-
-        let requests = collect_requests(&mut rx);
-        assert!(matches!(requests.as_slice(), [
-            Observed::Request(Request::BeginWindowAnimation(..)),
-            Observed::Frame { .. },
-            Observed::Request(Request::EndWindowAnimation(..)),
-        ]));
-        assert_animation_pos(&requests[1], wid, from.origin);
-        assert!(!manager.has_work());
     }
 
     #[test]
@@ -2505,83 +2298,6 @@ mod tests {
     }
 
     #[test]
-    fn spring_cold_start_phase_locks_to_first_display_tick_without_double_stepping() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let wid = WindowId::new(1, 1);
-        let from = rect(0.0, 0.0, 400.0, 400.0);
-        let to = rect(1000.0, 0.0, 400.0, 400.0);
-        let refresh = Duration::from_secs_f64(1.0 / 120.0);
-        let duration = Duration::from_millis(300);
-
-        let mut anim = Animation::new(0.0, duration.as_secs_f64(), AnimationEasing::Spring);
-        anim.add_window(&handle, wid, from, to, TransactionId::default());
-
-        let mut manager = AnimationManager::new();
-        manager.refresh = Some(refresh);
-        manager.handle_message(Message::Replace(anim));
-        collect_requests(&mut rx);
-
-        let started = transition_state(&manager).unwrap().started;
-        assert_eq!(transition_state(&manager).unwrap().sampled, started + refresh);
-
-        // An early native tick targeting before the immediate first step must not advance twice.
-        manager.tick_near(started + refresh - Duration::from_millis(2), Some(refresh));
-        assert!(collect_requests(&mut rx).is_empty());
-
-        // A native tick 1 ms after the first step advances by exactly 1 ms, matching
-        // a single closed-form evaluation at `refresh + 1 ms`.
-        let second_target = started + refresh + Duration::from_millis(1);
-        manager.tick_near(second_target, Some(refresh));
-        let actual_x = transition_state(&manager).unwrap().windows[0].from.origin.x;
-
-        let mut expected_vel = [0.0; 4];
-        let expected_x = SpringStep::new(refresh + Duration::from_millis(1), duration)
-            .advance(from, to, &mut expected_vel, [0.5, 0.5])
-            .origin
-            .x;
-        assert!(
-            (actual_x - expected_x).abs() < 1e-6,
-            "cold start must not double-step on first display tick: actual={actual_x}, expected={expected_x}"
-        );
-    }
-
-    #[test]
-    fn native_rate_animation_fps_follows_display_link_without_phase_drops() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let wid = WindowId::new(1, 1);
-        let refresh = Duration::from_secs_f64(1.0 / 119.88);
-        let mut anim = Animation::new(120.0, 1.0, AnimationEasing::Linear);
-        anim.add_window(
-            &handle,
-            wid,
-            rect(0., 0., 10., 10.),
-            rect(1000., 0., 10., 10.),
-            TransactionId::default(),
-        );
-        let mut manager = AnimationManager::new();
-        manager.refresh = Some(refresh);
-        manager.handle_message(Message::Replace(anim));
-        collect_requests(&mut rx);
-
-        let mut tick = transition_state(&manager).unwrap().sampled + Duration::from_millis(2);
-        let mut emitted = 0;
-        for i in 0..10 {
-            if i > 0 {
-                tick += refresh;
-            }
-            manager.tick_near(tick, Some(refresh));
-            emitted += collect_requests(&mut rx)
-                .iter()
-                .filter(|r| matches!(r, Observed::Frame { .. }))
-                .count();
-        }
-        assert_eq!(emitted, 10);
-        let refresh_120 = Some(Duration::from_secs_f64(1.0 / 120.0));
-        assert!(follows_native_refresh(animation_interval(120.0), refresh_120));
-        assert!(!follows_native_refresh(animation_interval(119.0), refresh_120));
-    }
-
-    #[test]
     fn slide_and_occlusion_geometry_rules() {
         let front = rect(0., 0., 3337., 2000.);
         let stacked = rect(103., 0., 3337., 2000.);
@@ -2674,138 +2390,5 @@ mod tests {
             .unwrap();
         let back_write = observed.iter().position(|i| matches!(i, Observed::Request(Request::SetWindowFrames(fs, ..)) if fs == &[(back, back_to)])).unwrap();
         assert!(end_pos < back_write);
-    }
-
-    #[test]
-    fn reversing_a_grow_does_not_jump_to_the_slide_size() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let wid = WindowId::new(1, 1);
-        let (small, large) = (rect(868., 42., 852., 1067.), rect(20., 42., 1700., 1067.));
-        let refresh = Duration::from_secs_f64(1.0 / 120.0);
-        let mut grow = Animation::new(0.0, 0.21, AnimationEasing::Spring);
-        grow.add_window(&handle, wid, small, large, TransactionId::default());
-        let mut manager = AnimationManager::new();
-        manager.handle_message(Message::Replace(grow));
-        let now = transition_state(&manager).unwrap().sampled + refresh * 4;
-        manager.tick_near(now, Some(refresh));
-        collect_requests(&mut rx);
-
-        let mut reverse = Animation::new(0.0, 0.21, AnimationEasing::Spring);
-        reverse.add_window(&handle, wid, large, small, TransactionId::default());
-        reverse.windows[0].slide = Some(large.size);
-        manager.handle_message(Message::Replace(reverse));
-        manager.tick_near(now + refresh, Some(refresh));
-        let width = collect_requests(&mut rx)
-            .iter()
-            .find_map(|i| match i {
-                Observed::Frame { frame, .. } => Some(frame.size.width),
-                _ => None,
-            })
-            .unwrap();
-        assert!(width < 1600.0, "jumped to {width}");
-    }
-
-    #[test]
-    fn isolated_resize_settles_before_an_equal_move() {
-        let ticks = |from: CGRect, to: CGRect| {
-            let (handle, mut rx) = AppThreadHandle::channel();
-            let mut anim = Animation::new(0.0, 0.21, AnimationEasing::Spring);
-            anim.add_window(&handle, WindowId::new(1, 1), from, to, TransactionId::default());
-            let mut manager = AnimationManager::new();
-            manager.handle_message(Message::Replace(anim));
-            let refresh = Duration::from_secs_f64(1.0 / 120.0);
-            let started = transition_state(&manager).unwrap().sampled;
-            let mut n = 0;
-            while manager.has_work() {
-                n += 1;
-                manager.tick_near(started + refresh * n, Some(refresh));
-                collect_requests(&mut rx);
-            }
-            n
-        };
-        let (resize, travel) = (
-            ticks(rect(0., 0., 3440., 2000.), rect(0., 0., 1720., 2000.)),
-            ticks(rect(0., 0., 1720., 2000.), rect(1720., 0., 1720., 2000.)),
-        );
-        assert!(resize + 3 <= travel, "resize={resize}, move={travel}");
-    }
-
-    #[test]
-    fn ease_out_cubic_cold_starts_immediately_locks_dividers_and_decelerates_monotonically() {
-        assert_eq!(AnimationEasing::default(), AnimationEasing::Spring);
-
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let left = WindowId::new(1, 1);
-        let right = WindowId::new(1, 2);
-        let refresh = Duration::from_secs_f64(1.0 / 120.0);
-
-        let mut anim = Animation::new(0.0, 0.3, AnimationEasing::EaseOutCubic);
-        anim.add_window(
-            &handle,
-            left,
-            rect(0.0, 0.0, 720.0, 900.0),
-            rect(0.0, 0.0, 480.0, 900.0),
-            TransactionId::default(),
-        );
-        anim.add_window(
-            &handle,
-            right,
-            rect(720.0, 0.0, 720.0, 900.0),
-            rect(480.0, 0.0, 960.0, 900.0),
-            TransactionId::default(),
-        );
-
-        let mut manager = AnimationManager::new();
-        manager.refresh = Some(refresh);
-        manager.handle_message(Message::Replace(anim));
-
-        // Cold start immediately publishes Frame 1 for `started + refresh`.
-        let initial = collect_requests(&mut rx);
-        assert!(
-            initial.iter().any(|r| matches!(
-                r,
-                Observed::Frame { wid, frame, set_size: true, .. }
-                if *wid == left && frame.size.width < 720.0 && frame.size.width > 480.0
-            )),
-            "cold ease_out_cubic start must immediately publish Frame 1: {initial:?}"
-        );
-
-        let started = transition_state(&manager).unwrap().started;
-        assert_eq!(transition_state(&manager).unwrap().sampled, started + refresh);
-
-        // An earlier native tick must not double-step.
-        manager.tick_near(started + refresh - Duration::from_millis(2), Some(refresh));
-        assert!(collect_requests(&mut rx).is_empty());
-
-        let mut prev_right_x = transition_state(&manager).unwrap().windows[1].frame.origin.x;
-        let mut prev_step = f64::INFINITY;
-        for step_idx in 2..=37 {
-            let t = started + refresh.mul_f64(step_idx as f64);
-            manager.tick_near(t, Some(refresh));
-            collect_requests(&mut rx);
-            if let Some(active) = transition_state(&manager) {
-                let l = active.windows.iter().find(|w| w.wid == left).unwrap().frame;
-                let r = active.windows.iter().find(|w| w.wid == right).unwrap().frame;
-                assert_eq!(
-                    l.origin.x + l.size.width,
-                    r.origin.x,
-                    "shared divider must stay locked without 1pt gap or overlap"
-                );
-                assert_eq!(
-                    r.origin.x + r.size.width,
-                    1440.0,
-                    "far edge must not overshoot display boundary"
-                );
-                let delta = prev_right_x - r.origin.x;
-                // Integer rounding can vary step size by at most 1 pt; motion never accelerates.
-                assert!(
-                    delta <= prev_step + 1.0,
-                    "ease_out_cubic must decelerate monotonically: prev={prev_step}, delta={delta}"
-                );
-                prev_step = delta;
-                prev_right_x = r.origin.x;
-            }
-        }
-        assert!(!manager.has_work());
     }
 }

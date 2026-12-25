@@ -1398,7 +1398,9 @@ fn fallback_keycode_from_char(ch: &str) -> Option<KeyCode> {
     Some(code)
 }
 
+#[cfg(test)]
 mod tests {
+    use super::*;
 
     /// Every KeyCode must survive Display -> FromStr.
     ///
@@ -1409,64 +1411,16 @@ mod tests {
     /// binding using them.
     #[test]
     fn every_key_code_survives_a_display_round_trip() {
-        let mut broken = Vec::new();
         for &key in KeyCode::ALL {
-            let rendered = key.to_string();
-            match KeyCode::from_str(&rendered) {
-                Ok(parsed) if parsed == key => {}
-                Ok(parsed) => broken.push(format!("{key:?} -> {rendered:?} -> {parsed:?}")),
-                Err(_) => broken.push(format!("{key:?} -> {rendered:?} -> parse error")),
-            }
+            assert_eq!(KeyCode::from_str(&key.to_string()).ok(), Some(key), "{key:?}");
         }
-        assert!(
-            broken.is_empty(),
-            "key codes that do not round-trip: {broken:#?}"
-        );
-    }
-
-    #[test]
-    fn letter_hotkeys_round_trip_through_their_spec_string() {
-        // How a binding actually reaches the event tap: parsed from the config,
-        // rendered to a spec string, parsed again.
-        for spec in [
-            "Alt + N",
-            "Alt + P",
-            "Alt + Shift + J",
-            "Ctrl + Alt + Backspace",
-        ] {
-            let hotkey = Hotkey::from_str(spec).expect("config spec should parse");
-            let reparsed =
-                Hotkey::from_str(&hotkey.to_string()).expect("spec string should parse back");
-            assert_eq!(hotkey, reparsed, "{spec} did not survive the round trip");
-        }
-    }
-
-    #[test]
-    fn parser_names_the_keys_that_have_no_character() {
-        // Backspace in particular had no token at all, which made
-        // "Ctrl + Alt + Backspace" unbindable.
-        assert_eq!(KeyCode::from_str("Backspace").unwrap(), KeyCode::Backspace);
         assert_eq!(KeyCode::from_str("backspace").unwrap(), KeyCode::Backspace);
-        assert_eq!(KeyCode::from_str("Numpad5").unwrap(), KeyCode::Numpad5);
-        assert_eq!(KeyCode::from_str("CapsLock").unwrap(), KeyCode::CapsLock);
-        assert_eq!(KeyCode::from_str("Delete").unwrap(), KeyCode::Delete);
-        for (name, key) in [
-            ("ArrowLeft", KeyCode::ArrowLeft),
-            ("F1", KeyCode::F1),
-            ("IntlYen", KeyCode::IntlYen),
-            ("Lang1", KeyCode::Lang1),
-            ("Comma", KeyCode::Comma),
-            ("Slash", KeyCode::Slash),
-            ("Equal", KeyCode::Equal),
-            ("Minus", KeyCode::Minus),
-        ] {
-            assert_eq!(KeyCode::from_str(name).unwrap(), key);
-        }
+        assert_eq!(KeyCode::from_str("ArrowLeft").unwrap(), KeyCode::ArrowLeft);
+        assert_eq!(fallback_keycode_from_char("1"), Some(KeyCode::Digit1));
+        assert_eq!(fallback_keycode_from_char("Z"), Some(KeyCode::KeyZ));
 
-        let hotkey = Hotkey::from_str("Ctrl + Alt + Backspace").unwrap();
-        assert_eq!(hotkey.key_code, KeyCode::Backspace);
-        assert!(hotkey.modifiers.contains(Modifiers::CONTROL));
-        assert!(hotkey.modifiers.contains(Modifiers::ALT));
+        let binding = Hotkey::from_str("Ctrl + Alt + Backspace").unwrap();
+        assert_eq!(Hotkey::from_str(&binding.to_string()).unwrap(), binding);
     }
 
     #[test]
@@ -1477,69 +1431,29 @@ mod tests {
         assert!(modifiers_from_str("").is_err());
     }
 
-    #[allow(unused)]
-    use super::*;
-
     #[test]
     fn cached_layout_remaps_worker_parsing_and_retains_last_good_map() {
         // Use a character absent from other fixtures so parallel parser tests
         // keep their fallback mappings. No test calls the native generator.
-        let original = VIRTUAL_KEYMAP.read().clone();
+        struct RestoreMap(StdHashMap<String, KeyCode>);
+        impl Drop for RestoreMap {
+            fn drop(&mut self) { *VIRTUAL_KEYMAP.write() = std::mem::take(&mut self.0); }
+        }
+        let base = VIRTUAL_KEYMAP.read().clone();
+        let _restore = RestoreMap(base.clone());
         for key in [KeyCode::KeyH, KeyCode::KeyJ] {
-            replace_virtual_keymap(StdHashMap::from([("§".into(), key)]));
+            let mut map = base.clone();
+            map.insert("§".into(), key);
+            replace_virtual_keymap(map);
             std::thread::spawn(move || {
                 let hotkey = Hotkey::from_str("Alt + §").unwrap();
                 assert_eq!(hotkey.key_code, key);
-                assert_eq!(hotkey.modifiers.expand_to_specific(), vec![
-                    Modifiers::ALT_LEFT,
-                    Modifiers::ALT_RIGHT,
-                    Modifiers::ALT,
-                ]);
-                let config = crate::common::config::Config::parse(
-                    "[settings]\n[keys]\n\"Alt + §\" = { move_focus = \"left\" }\n\"Ctrl + Shift + J\" = { move_focus = \"right\" }",
-                ).unwrap();
-                assert!(config.keys.iter().any(|(binding, _)| binding.key_code == key
-                    && binding.modifiers == Modifiers::ALT));
-                let variants = Hotkey::from_str("Ctrl + Shift + J").unwrap()
-                    .modifiers.expand_to_specific();
-                assert_eq!(variants.len(), 9);
-                assert!(variants.contains(&Modifiers(Modifiers::CONTROL_LEFT.0 | Modifiers::SHIFT_RIGHT.0)));
             })
             .join()
             .unwrap();
         }
         replace_virtual_keymap(StdHashMap::new());
         assert_eq!(Hotkey::from_str("Alt + §").unwrap().key_code, KeyCode::KeyJ);
-        *VIRTUAL_KEYMAP.write() = original;
-    }
-
-    #[test]
-    fn test_fallback_keycode_from_char_basic() {
-        assert_eq!(fallback_keycode_from_char("h"), Some(KeyCode::KeyH));
-        assert_eq!(fallback_keycode_from_char("1"), Some(KeyCode::Digit1));
-        assert_eq!(fallback_keycode_from_char("Z"), Some(KeyCode::KeyZ));
-    }
-
-    #[test]
-    fn test_from_str_uses_virtual_keymap() {
-        let result = KeyCode::from_str("h");
-        assert!(result.is_ok(), "Should parse single character 'h'");
-    }
-
-    #[test]
-    fn test_named_punctuation_uses_layout_map() {
-        assert_eq!(
-            KeyCode::from_str("comma").unwrap(),
-            keycode_from_char(",").unwrap_or(KeyCode::Comma)
-        );
-        assert_eq!(
-            KeyCode::from_str("period").unwrap(),
-            keycode_from_char(".").unwrap_or(KeyCode::Period)
-        );
-        assert_eq!(
-            KeyCode::from_str("slash").unwrap(),
-            keycode_from_char("/").unwrap_or(KeyCode::Slash)
-        );
     }
 
     #[test]
@@ -1555,18 +1469,10 @@ mod tests {
         assert!(!modifier_key_is_active(left_alt, KeyCode::AltRight));
         assert!(modifier_key_is_active(right_alt, KeyCode::AltRight));
         assert!(!modifier_key_is_active(right_alt, KeyCode::AltLeft));
-    }
 
-    #[test]
-    fn modifier_recovery_preserves_right_alt_from_flags() {
-        let right_alt = CGEventFlags::from_bits_retain(
-            CGEventFlags::MaskAlternate.bits() | MOD_FAMILIES[1].right_mask,
-        );
-        let pressed_keys = std::collections::HashSet::new();
-
-        let modifiers = modifiers_from_flags_with_keys(right_alt, &pressed_keys);
-
-        assert!(modifiers.contains(Modifiers::ALT_RIGHT));
-        assert!(!modifiers.contains(Modifiers::ALT_LEFT));
+        let recovered =
+            modifiers_from_flags_with_keys(right_alt, &std::collections::HashSet::new());
+        assert!(recovered.contains(Modifiers::ALT_RIGHT));
+        assert!(!recovered.contains(Modifiers::ALT_LEFT));
     }
 }

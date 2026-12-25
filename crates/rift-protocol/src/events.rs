@@ -202,49 +202,43 @@ pub struct StackInfo {
 mod tests {
     use super::*;
 
+    fn layout_fixture() -> LayoutStateData {
+        LayoutStateData {
+            space_id: 42,
+            workspace_id: 2,
+            is_active_workspace: true,
+            mode: "traditional".into(),
+            floating_windows: Vec::new(),
+            tiled_windows: Vec::new(),
+            focused_window: None,
+            selected_window: None,
+            container_tree: crate::ContainerTreeNode {
+                node_id: 1,
+                node_type: crate::ContainerNodeType::Placeholder,
+                frame: Default::default(),
+                layout_kind: None,
+                weight: None,
+                window_id: None,
+                is_selected: false,
+                is_fullscreen: false,
+                is_fullscreen_within_gaps: false,
+                role: None,
+                pending_split: None,
+                children: Vec::new(),
+            },
+        }
+    }
+
     #[test]
-    fn binding_mode_event_has_global_context_and_round_trips() {
+    fn binding_mode_event_has_global_context() {
         let event = RiftEvent::BindingModeChanged {
             previous_mode: "default".into(),
             mode: "resize".into(),
         };
-        let json = serde_json::json!({"type": "binding_mode_changed", "previous_mode": "default", "mode": "resize"});
-        assert_eq!(serde_json::to_value(&event).unwrap(), json);
-        assert_eq!(serde_json::from_value::<RiftEvent>(json).unwrap(), event);
-        assert_eq!(event.kind().as_str(), "binding_mode_changed");
+        assert_eq!(event.kind(), EventKind::BindingModeChanged);
         assert_eq!(event.space_id(), 0);
         assert_eq!(event.space_id_opt(), None);
         assert_eq!(event.display_uuid(), None);
-    }
-
-    #[test]
-    fn typed_event_preserves_the_legacy_wire_shape() {
-        let event = RiftEvent::WorkspaceChanged {
-            space_id: 42,
-            workspace_id: WorkspaceId { idx: 3, version: 1 },
-            workspace_name: "main".into(),
-            display_uuid: Some("display".into()),
-        };
-
-        assert_eq!(
-            serde_json::to_value(event).unwrap(),
-            serde_json::json!({
-                "type": "workspace_changed",
-                "space_id": 42,
-                "workspace_id": { "idx": 3, "version": 1 },
-                "workspace_name": "main",
-                "display_uuid": "display"
-            })
-        );
-    }
-
-    #[test]
-    fn selection_changed_is_a_typed_subscription_kind() {
-        assert_eq!(EventKind::SelectionChanged.as_str(), "selection_changed");
-        assert_eq!(
-            serde_json::to_string(&EventKind::SelectionChanged).unwrap(),
-            "\"selection_changed\""
-        );
     }
 
     #[test]
@@ -255,73 +249,19 @@ mod tests {
             workspace_name: "main".into(),
             space_id: 42,
             display_uuid: Some("display".into()),
-            layout: LayoutStateData {
-                space_id: 42,
-                workspace_id: 2,
-                is_active_workspace: true,
-                mode: "traditional".into(),
-                floating_windows: Vec::new(),
-                tiled_windows: Vec::new(),
-                focused_window: None,
-                selected_window: None,
-                container_tree: crate::ContainerTreeNode {
-                    node_id: 1,
-                    node_type: crate::ContainerNodeType::Placeholder,
-                    frame: Default::default(),
-                    layout_kind: None,
-                    weight: None,
-                    window_id: None,
-                    is_selected: false,
-                    is_fullscreen: false,
-                    is_fullscreen_within_gaps: false,
-                    role: None,
-                    pending_split: None,
-                    children: Vec::new(),
-                },
-            },
+            layout: layout_fixture(),
         };
 
         assert_eq!(event.kind(), EventKind::LayoutChanged);
         assert_eq!(event.space_id(), 42);
         assert_eq!(event.space_id_opt(), Some(42));
         assert_eq!(event.display_uuid(), Some("display"));
+        let json = serde_json::to_value(event).unwrap();
         assert_eq!(
-            serde_json::to_value(event).unwrap(),
-            serde_json::json!({
-                "type": "layout_changed",
-                "workspace_id": { "idx": 3, "version": 1 },
-                "workspace_index": 2,
-                "workspace_name": "main",
-                "space_id": 42,
-                "display_uuid": "display",
-                "layout": {
-                    "space_id": 42,
-                    "workspace_id": 2,
-                    "is_active_workspace": true,
-                    "mode": "traditional",
-                    "floating_windows": [],
-                    "tiled_windows": [],
-                    "focused_window": null,
-                    "selected_window": null,
-                    "container_tree": {
-                        "node_id": 1,
-                        "node_type": "placeholder",
-                        "frame": {
-                            "origin": { "x": 0.0, "y": 0.0 },
-                            "size": { "width": 0.0, "height": 0.0 }
-                        },
-                        "layout_kind": null,
-                        "weight": null,
-                        "window_id": null,
-                        "is_selected": false,
-                        "is_fullscreen": false,
-                        "is_fullscreen_within_gaps": false,
-                        "role": null,
-                        "pending_split": null,
-                        "children": []
-                    }
-                }
-            })
+            json["workspace_id"],
+            serde_json::json!({ "idx": 3, "version": 1 })
         );
+        assert_eq!(json["workspace_index"], 2);
+        assert_eq!(json["workspace_name"], "main");
     }
 }

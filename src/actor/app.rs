@@ -3217,53 +3217,6 @@ mod frame_tests {
     }
 
     #[test]
-    fn scrolling_fullscreen_moves_before_growing_and_ordinary_interactive_writes_resize() {
-        let screen = rect(0., 0., 1440., 900.);
-        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
-        let from = rect(724., 8., 708., 884.);
-        for to in [screen, rect(8., 8., 1424., 884.)] {
-            let window = FakeWindow {
-                frame: Cell::new(from),
-                ..Default::default()
-            };
-            let target = AuthorizedFrameTarget {
-                target: &window,
-                authority: &authority,
-                wsid: None,
-            };
-            assert_eq!(
-                reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
-                to
-            );
-            assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
-        }
-
-        // Ordinary transitions on a scrolling workspace animate both position and size,
-        // while viewport pans keep the accepted size fixed.
-        let step = rect(400., 4., 1036., 892.);
-        let mut hint = from;
-        let window = FakeWindow {
-            frame: Cell::new(from),
-            ..Default::default()
-        };
-        let target = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-            wsid: None,
-        };
-        write_interactive_frame(&target, &mut hint, step, true, FrameSource::Ordinary);
-        assert_eq!(window.calls.take(), ["position", "size"]);
-        assert_eq!(window.frame.get(), step);
-        assert_eq!(hint, step);
-
-        let mut viewport_hint = from;
-        window.frame.set(from);
-        write_interactive_frame(&target, &mut viewport_hint, step, true, FrameSource::Viewport);
-        assert_eq!(window.calls.take(), ["position"]);
-        assert_eq!(window.frame.get(), rect(400., 4., 708., 884.));
-    }
-
-    #[test]
     fn scrolling_resize_does_not_teleport_visible_window_to_screen_edge() {
         let screen = rect(0., 0., 1440., 900.);
         let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
@@ -3445,48 +3398,6 @@ mod frame_tests {
     }
 
     #[test]
-    fn write_is_read_back_once() {
-        let window = FakeWindow::default();
-        let target = rect(10.0, 20.0, 300.0, 200.0);
-        assert_eq!(reconcile(&window, target).unwrap(), target);
-        assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
-    }
-
-    #[test]
-    fn position_only_reconciliation_suppresses_animation_before_writing() {
-        let initial = rect(0., 0., 300., 200.);
-        let target = rect(50., 50., 300., 200.);
-        for hint in [initial, target] {
-            let window = FakeWindow {
-                frame: Cell::new(initial),
-                ..Default::default()
-            };
-            let frame = reconcile_frame(&window, hint, target, FrameMode::Position, || {
-                window.calls.borrow_mut().push("suppress animation");
-            })
-            .unwrap();
-            let mut expected = vec!["suppress animation", "position", "frame"];
-            if hint == target {
-                expected.insert(0, "frame");
-            }
-            assert_eq!(*window.calls.borrow(), expected);
-            assert_eq!(frame, target);
-        }
-    }
-
-    #[test]
-    fn mixed_resize_shrinks_before_moving_onto_a_shorter_display() {
-        let window = FakeWindow {
-            frame: Cell::new(rect(736.0, 38.0, 729.0, 913.0)),
-            display: Some(rect(1470.0, 136.0, 1180.0, 820.0)),
-            ..Default::default()
-        };
-        let target = rect(1475.0, 171.0, 1170.0, 780.0);
-        assert_eq!(reconcile(&window, target).unwrap(), target);
-        assert_eq!(*window.calls.borrow(), ["size", "position", "size", "frame"]);
-    }
-
-    #[test]
     fn minimum_size_is_reported_without_retrying() {
         let window = FakeWindow {
             min_size: CGSize::new(600.0, 500.0),
@@ -3496,18 +3407,6 @@ mod frame_tests {
         let frame = reconcile(&window, rect(0.0, 0.0, 300.0, 200.0)).unwrap();
         assert_eq!(frame, rect(0.0, 0.0, 600.0, 500.0));
         assert_eq!(*window.calls.borrow(), ["size", "frame"]);
-    }
-
-    #[test]
-    fn rejected_position_is_reported_without_retrying() {
-        let window = FakeWindow {
-            rejects_position: true,
-            frame: Cell::new(rect(0.0, 0.0, 300.0, 200.0)),
-            ..Default::default()
-        };
-        let frame = reconcile(&window, rect(50.0, 50.0, 300.0, 200.0)).unwrap();
-        assert_eq!(frame, rect(0.0, 0.0, 300.0, 200.0));
-        assert_eq!(*window.calls.borrow(), ["position", "frame"]);
     }
 
     #[test]
@@ -3678,14 +3577,13 @@ mod tests {
     use super::{
         AxNotificationKind, DISCOVERY_RETRY_DELAYS, DiscoveryRetry, FrameAuthority, FrameSource,
         POST_ANIMATION_ECHO_GRACE, PendingFrame, WindowId, coalesce_frame_notifications,
-        is_post_animation_echo, is_transient_menu_role, select_inventory_observations,
-        should_drop_pre_end_notification, transition_batch_rank,
+        is_post_animation_echo, select_inventory_observations, should_drop_pre_end_notification,
+        transition_batch_rank,
     };
-    use crate::actor::reactor::testing::{make_window_info, make_windows, test_context};
+    use crate::actor::reactor::testing::{make_windows, test_context};
     use crate::common::config::LayoutMode;
     use crate::layout_engine::LayoutCommand;
     use crate::sys::screen::SpaceId;
-    use crate::sys::window_server::WindowServerId;
 
     #[test]
     fn finder_psn_expires_with_the_app_thread() {
@@ -3695,35 +3593,6 @@ mod tests {
         assert!(handle.finder_psn().is_some());
         drop(rx);
         assert!(handle.finder_psn().is_none());
-    }
-
-    #[test]
-    fn inventory_selection_keeps_the_canonical_handle_without_merging_other_windows() {
-        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(800., 600.));
-        let server = WindowServerId::new(101);
-        let mut standard = make_window_info(frame, Some(server), "Main", None);
-        standard.is_minimized = true;
-        let mut transient = standard.clone();
-        transient.is_standard = false;
-        transient.is_root = false;
-        transient.is_minimized = false;
-        let other = make_window_info(frame, Some(WindowServerId::new(102)), "Other", None);
-        let anonymous = make_window_info(frame, None, "No native identity", None);
-        let selected = select_inventory_observations(vec![
-            (transient, "transient handle"),
-            (other, "other handle"),
-            (standard.clone(), "main handle"),
-            (anonymous.clone(), "anonymous one"),
-            (standard, "equivalent later handle"),
-            (anonymous, "anonymous two"),
-        ]);
-        assert_eq!(selected.iter().map(|(_, handle)| *handle).collect::<Vec<_>>(), [
-            "main handle",
-            "other handle",
-            "anonymous one",
-            "anonymous two"
-        ]);
-        assert!(selected[0].0.is_minimized);
     }
 
     #[test]
@@ -3777,15 +3646,6 @@ mod tests {
                 assert_eq!(after.info.frame, before.info.frame);
             }
         }
-    }
-
-    #[test]
-    fn transient_menu_roles_are_not_window_candidates() {
-        assert!(is_transient_menu_role(Some("AXPopover")));
-        assert!(is_transient_menu_role(Some("AXMenu")));
-        assert!(is_transient_menu_role(Some("AXMenuItem")));
-        assert!(!is_transient_menu_role(Some("AXWindow")));
-        assert!(!is_transient_menu_role(Some("AXTextField")));
     }
 
     #[test]

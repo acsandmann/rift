@@ -528,11 +528,6 @@ impl Animation {
     }
 }
 
-#[cfg(test)]
-pub(super) fn get_frame(a: CGRect, b: CGRect, t: f64) -> CGRect {
-    interpolate_frame(a, b, ease(AnimationEasing::EaseInOut, t))
-}
-
 fn interpolate_frame(a: CGRect, b: CGRect, s: f64) -> CGRect {
     let blend = |x: f64, y: f64| if x == y { x } else { x + (y - x) * s };
     CGRect::new(

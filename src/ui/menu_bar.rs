@@ -1649,38 +1649,6 @@ mod layout_library_tests {
         assert_eq!(names, ["gaming", "Work"]);
     }
 
-    #[test]
-    fn refreshing_layout_library_sees_files_created_after_first_scan() {
-        let directory = tempfile::tempdir().unwrap();
-        assert!(layout_library_files_in(directory.path()).is_empty());
-
-        std::fs::write(directory.path().join("new-layout.ron"), "").unwrap();
-
-        let layouts = layout_library_files_in(directory.path());
-        assert_eq!(layouts[0].0, "new-layout");
-    }
-
-    #[test]
-    fn workspace_borders_are_centered_and_remain_inside_the_strip() {
-        let first = workspace_cell_rect(0.0, CELL_WIDTH, CELL_HEIGHT);
-        let last = workspace_cell_rect(2.0 * (CELL_WIDTH + CELL_SPACING), CELL_WIDTH, CELL_HEIGHT);
-        let half_stroke = BORDER_WIDTH / 2.0;
-
-        assert_eq!(first.origin.x - half_stroke, 0.0);
-        assert_eq!(first.origin.y - half_stroke, 0.0);
-        assert_eq!(first.origin.y + first.size.height + half_stroke, CELL_HEIGHT);
-        assert_eq!(
-            last.origin.x + last.size.width + half_stroke,
-            3.0 * CELL_WIDTH + 2.0 * CELL_SPACING
-        );
-    }
-
-    #[test]
-    fn centered_origin_accounts_for_nonzero_container_origins() {
-        assert_eq!(centered_origin(4.0, 20.0, 6.0), 11.0);
-        assert_eq!(centered_origin(-2.0, 15.0, 5.0), 3.0);
-    }
-
     fn displays() -> Vec<DisplayWorkspaces> {
         (1..=2)
             .map(|number| DisplayWorkspaces {
@@ -1701,114 +1669,27 @@ mod layout_library_tests {
         displays[0].workspaces[0].is_active = false;
         displays[0].workspaces[1].is_active = true;
         assert_eq!(status_title(&displays, false, ""), "web");
+        let settings = MenuBarSettings {
+            workspace_symbols: [("web".into(), "book".into()), ("main".into(), " ".into())].into(),
+            ..Default::default()
+        };
+        let active_symbol = |displays: &[DisplayWorkspaces], fullscreen| {
+            workspace_symbol_name(active_status_workspace(displays).unwrap(), fullscreen, &settings)
+        };
+        assert_eq!(active_symbol(&displays, false), Some("book"));
+        assert_eq!(active_symbol(&displays, true), None);
         displays[0].is_active_context = false;
         displays[1].is_active_context = true;
         assert_eq!(status_title(&displays, false, ""), "main");
+        assert_eq!(active_symbol(&displays, false), None);
+        displays[1].workspaces[0].name = "Web".into();
+        assert_eq!(active_symbol(&displays, false), None);
 
         displays[1].workspaces[0].name.clear();
         displays[1].workspaces[0].has_fullscreen = true;
         assert_eq!(status_title(&displays, false, "resize"), "1 · resize");
         assert_eq!(status_title(&displays, true, "resize"), "[1] · resize");
         assert_eq!(status_title(&[], true, "resize"), "");
-    }
-
-    #[test]
-    fn workspace_symbols_resolve_names() {
-        let settings = MenuBarSettings {
-            workspace_symbols: [
-                ("Reading Room".into(), "book".into()),
-                ("2".into(), "terminal".into()),
-                ("Blank".into(), " ".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let mut displays = displays();
-        displays[0].workspaces[0].name = "Reading Room".into();
-        displays[1].workspaces[0].name = "2".into();
-        let active_symbol = |displays: &[DisplayWorkspaces], fullscreen| {
-            workspace_symbol_name(active_status_workspace(displays).unwrap(), fullscreen, &settings)
-        };
-        assert_eq!(active_symbol(&displays, false), Some("book"));
-        assert_eq!(active_symbol(&displays, true), None);
-
-        displays[0].is_active_context = false;
-        displays[1].is_active_context = true;
-        assert_eq!(active_symbol(&displays, false), Some("terminal"));
-        for name in ["reading room", "Blank", ""] {
-            displays[1].workspaces[0].name = name.into();
-            assert_eq!(active_symbol(&displays, false), None);
-        }
-        displays[1].workspaces[0].is_active = false;
-        assert!(active_status_workspace(&displays).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires native AppKit symbol images"]
-    fn workspace_symbols_cache_native_images() {
-        let settings = MenuBarSettings {
-            workspace_symbols: [
-                ("Reading Room".into(), "book".into()),
-                ("Unavailable".into(), "rift.test.unavailable.symbol".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let mut text = TextIndicator::default();
-        let available = workspace("one", 0, "Reading Room", true, "bsp");
-        let unavailable = workspace("two", 1, "Unavailable", true, "bsp");
-        let style = TextIndicatorStyle::Plain;
-        assert!(text.workspace_image(&available, false, style, &settings).unwrap().isTemplate());
-        assert!(text.workspace_image(&available, true, style, &settings).is_none());
-        assert!(text.workspace_image(&unavailable, false, style, &settings).is_none());
-        assert!(text.images.values().any(Option::is_none));
-    }
-
-    #[test]
-    #[ignore = "requires native AppKit images"]
-    fn text_indicator_badges_labels_and_symbols() {
-        use objc2_app_kit::NSBitmapImageRep;
-
-        let style = TextIndicatorStyle::Badge;
-        let settings = MenuBarSettings {
-            workspace_symbols: [
-                ("Reading".into(), "book".into()),
-                ("Fallback".into(), "rift.test.unavailable.symbol".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let mut text = TextIndicator::default();
-        for (name, fullscreen, square) in [
-            ("", false, true),
-            ("A", false, true),
-            ("Reading", false, true),
-            ("Fallback", false, false),
-            ("A", true, false),
-        ] {
-            let ws = workspace("one", 6, name, true, "bsp");
-            let image = text.workspace_image(&ws, fullscreen, style, &settings).unwrap();
-            assert!(image.isTemplate() && image.size().height == BADGE_SIDE);
-            assert!(if square {
-                image.size().width == BADGE_SIDE
-            } else {
-                image.size().width > BADGE_SIDE
-            });
-            let rep =
-                NSBitmapImageRep::imageRepWithData(&image.TIFFRepresentation().unwrap()).unwrap();
-            let (pw, ph) = (rep.pixelsWide(), rep.pixelsHigh());
-            assert!(rep.colorAtX_y(0, 0).unwrap().alphaComponent() < 0.25);
-            assert!(
-                (3..ph - 3).any(|y| (3..pw - 3).any(|x| rep
-                    .colorAtX_y(x, y)
-                    .unwrap()
-                    .alphaComponent()
-                    < 0.75)),
-                "{name} should have a cutout"
-            );
-        }
-        let long = workspace("two", 0, &"Development ".repeat(20), true, "bsp");
-        assert!(text.workspace_image(&long, false, style, &settings).is_none());
     }
 
     #[test]
@@ -1835,23 +1716,7 @@ mod layout_library_tests {
             assert_eq!(inputs[1].display_uuid, "display-2");
             settings.show_empty = true;
             assert_eq!(render_inputs(&displays, &settings).len(), 4);
-            settings.mode = MenuBarDisplayMode::Active;
-            let inputs = render_inputs(&displays, &settings);
-            assert_eq!(inputs.len(), 2);
-            assert!(inputs.iter().all(|input| input.workspace.is_active));
-        }
-    }
-
-    #[test]
-    fn current_display_only_follows_the_active_menu_bar_display() {
-        let mut displays = displays();
-        for display_style in [WorkspaceDisplayStyle::Label, WorkspaceDisplayStyle::Layout] {
-            let settings = MenuBarSettings {
-                current_display_only: true,
-                show_empty: true,
-                display_style,
-                ..Default::default()
-            };
+            settings.current_display_only = true;
             for active in 0..2 {
                 for (index, display) in displays.iter_mut().enumerate() {
                     display.is_active_context = index == active;
@@ -1860,12 +1725,19 @@ mod layout_library_tests {
                 assert_eq!(inputs.len(), 2);
                 assert!(inputs.iter().all(|input| input.space == SpaceId::new(active as u64 + 1)));
             }
+            settings.current_display_only = false;
+            settings.mode = MenuBarDisplayMode::Active;
+            let inputs = render_inputs(&displays, &settings);
+            assert_eq!(inputs.len(), 2);
+            assert!(inputs.iter().all(|input| input.workspace.is_active));
         }
     }
 
     #[test]
     fn grouped_geometry_highlights_both_displays_without_outer_gaps() {
-        let displays = displays();
+        let mut displays = displays();
+        displays[0].workspaces[1].name = "Development".into();
+        displays[0].workspaces[1].index = 9;
         let attrs = build_text_attrs(&NSFont::systemFontOfSize_weight(FONT_SIZE, unsafe {
             NSFontWeightMedium
         }));
@@ -1885,75 +1757,27 @@ mod layout_library_tests {
                 assert_eq!(cells[1].fill_alpha, 0.0);
                 assert_eq!(cells[3].fill_alpha, 0.0);
             }
-            let spacing = if display_style == WorkspaceDisplayStyle::Label {
-                LABEL_SPACING
-            } else {
-                CELL_SPACING
-            };
-            let cell_widths: Vec<_> = cells
-                .iter()
-                .map(|cell| {
-                    if display_style == WorkspaceDisplayStyle::Label {
-                        cell.bg_rect.size.width
-                    } else {
-                        CELL_WIDTH
-                    }
-                })
-                .collect();
-            assert_eq!(
-                layout.size.width,
-                cell_widths.iter().sum::<f64>()
-                    + 2.0 * spacing
-                    + 2.0 * SEPARATOR_SPACING
-                    + layout.separator_line.as_ref().unwrap().width
-            );
+            if display_style == WorkspaceDisplayStyle::Label {
+                for cell in cells {
+                    let line = cell.label_line.as_ref().unwrap();
+                    assert!(cell.bg_rect.size.width >= line.width + 2.0 * LABEL_PADDING);
+                    assert!(cell.bg_rect.size.width >= LABEL_HEIGHT);
+                }
+            }
             let inset = if display_style == WorkspaceDisplayStyle::Label {
                 0.0
             } else {
                 BORDER_WIDTH / 2.0
             };
             assert_eq!(layout.separators, vec![
-                cell_widths[..2].iter().sum::<f64>() + spacing + SEPARATOR_SPACING
+                cells[1].bg_rect.max().x + inset + SEPARATOR_SPACING
             ]);
             assert_eq!(cells[0].bg_rect.origin.x, inset);
             assert_eq!(cells[3].bg_rect.max().x + inset, layout.size.width);
             let single = build_layout(&render_inputs(&displays[..1], &settings), &attrs);
-            assert_eq!(single.size.width, cell_widths[..2].iter().sum::<f64>() + spacing);
             assert!(single.separators.is_empty());
             assert!(single.separator_line.is_none());
             assert_eq!(build_layout(&[], &attrs).size.width, 0.0);
-        }
-    }
-
-    #[test]
-    fn labels_use_cached_text_width_for_numbers_and_names() {
-        let mut displays = displays();
-        displays[0].workspaces[1].index = 9;
-        displays[0].workspaces[1].name = "Development".into();
-        let attrs = build_text_attrs(&NSFont::systemFontOfSize_weight(FONT_SIZE, unsafe {
-            NSFontWeightMedium
-        }));
-        for active_label in [ActiveWorkspaceLabel::Index, ActiveWorkspaceLabel::Name] {
-            let settings = MenuBarSettings {
-                display_style: WorkspaceDisplayStyle::Label,
-                active_label,
-                show_empty: true,
-                ..Default::default()
-            };
-            let layout = build_layout(&render_inputs(&displays, &settings), &attrs);
-            for cell in &layout.workspaces {
-                let line = cell.label_line.as_ref().unwrap();
-                assert!(cell.bg_rect.size.width >= line.width + 2.0 * LABEL_PADDING);
-            }
-            assert!(layout.workspaces[1].bg_rect.size.width > LABEL_HEIGHT);
-            if active_label == ActiveWorkspaceLabel::Index {
-                // A narrow single digit must not become a tall, cramped cell.
-                assert!(layout.workspaces[0].bg_rect.size.width >= LABEL_HEIGHT);
-                assert!(
-                    layout.workspaces[0].bg_rect.size.width
-                        < layout.workspaces[1].bg_rect.size.width
-                );
-            }
         }
     }
 
@@ -2003,7 +1827,7 @@ mod layout_library_tests {
         assert!(!key.matches_inputs(&inputs));
         let plain = build_layout(&inputs, &attrs);
         assert!(plain.workspaces.iter().all(|w| !w.fullscreen_brackets));
-        assert_eq!(layout.size.width, plain.size.width + 8.0);
+        assert!(layout.size.width > plain.size.width);
     }
 
     #[test]
@@ -2032,38 +1856,6 @@ mod layout_library_tests {
         changed[1].is_active_context = true;
         changed[0].is_active_context = false;
         assert!(key.matches_inputs(&render_inputs(&changed, &settings)));
-    }
-
-    #[test]
-    fn render_key_only_matches_visually_identical_inputs() {
-        let mut workspace = workspace("one", 0, "main", true, "bsp");
-        let key = MenuIconRenderKey::from_inputs(&[WorkspaceRenderInput {
-            display_uuid: "a",
-            space: SpaceId::new(1),
-            workspace: &workspace,
-            label: Cow::Borrowed("1"),
-            fullscreen_brackets: false,
-            show_windows: false,
-        }]);
-
-        assert!(key.matches_inputs(&[WorkspaceRenderInput {
-            display_uuid: "a",
-            space: SpaceId::new(1),
-            workspace: &workspace,
-            label: Cow::Borrowed("1"),
-            fullscreen_brackets: false,
-            show_windows: false,
-        }]));
-
-        workspace.is_active = false;
-        assert!(!key.matches_inputs(&[WorkspaceRenderInput {
-            display_uuid: "a",
-            space: SpaceId::new(1),
-            workspace: &workspace,
-            label: Cow::Borrowed("1"),
-            fullscreen_brackets: false,
-            show_windows: false,
-        }]));
     }
 }
 

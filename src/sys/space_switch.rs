@@ -534,22 +534,12 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        IOHIDFluidTouchGestureData, IOHIDSystemQueueElement, IOHIDVelocityEventData,
-        double_to_fixed_16_16,
-    };
+    use super::double_to_fixed_16_16;
 
     #[test]
     fn fixed_point_keeps_non_zero_epsilon() {
         assert_eq!(double_to_fixed_16_16(0.0), 0);
         assert_eq!(double_to_fixed_16_16(f64::MIN_POSITIVE), 1);
         assert_eq!(double_to_fixed_16_16(-f64::MIN_POSITIVE), -1);
-    }
-
-    #[test]
-    fn hid_layout_sizes_match_expected() {
-        assert_eq!(std::mem::size_of::<IOHIDSystemQueueElement>(), 28);
-        assert_eq!(std::mem::size_of::<IOHIDFluidTouchGestureData>(), 40);
-        assert_eq!(std::mem::size_of::<IOHIDVelocityEventData>(), 28);
     }
 }

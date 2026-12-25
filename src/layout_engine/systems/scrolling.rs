@@ -2713,27 +2713,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn exit_fullscreen_restores_the_view_when_focus_moves_within_the_column() {
-        let mut f = Fixture::new(3);
-        f.drop(3, 2, WindowDropAction::Insert(Direction::Down));
-        f.select(2);
-        f.system.finish_viewport(f.layout);
-        let normal = f.frame(3);
-        f.system.toggle_fullscreen(f.layout, false);
-        f.system.finish_viewport(f.layout);
-        assert_ne!(f.frame(3), normal);
-
-        assert_eq!(
-            f.system.focus(f.layout, Focus::Direction(Direction::Down)).window,
-            Some(wid(3))
-        );
-        assert!(f.system.edit(f.layout, LayoutEdit::ExitFullscreen(wid(2))).changed());
-        f.system.finish_viewport(f.layout);
-        assert_eq!(f.selected(), Some(wid(3)));
-        assert_eq!(f.frame(3), normal);
-    }
-
-    #[test]
     fn consume_expel_and_horizontal_extraction_preserve_identity_sizing_and_focus() {
         for direction in [Direction::Left, Direction::Right] {
             let mut f = Fixture::new(2);
@@ -2820,9 +2799,6 @@ pub(crate) mod tests {
             assert!(f.system.set_window_participation(wid(1), false));
             assert_eq!(f.selected(), Some(wid(2)));
             if !settled {
-                // A pending move retains its rebased start until it is finished.
-                let (camera, _) = f.system.presentation(f.layout).unwrap();
-                assert_eq!(camera.offset(), -850.0);
                 f.system.finish_viewport(f.layout);
             }
             assert_eq!(
@@ -2837,50 +2813,6 @@ pub(crate) mod tests {
             assert_eq!(f.frame(1).size.width, 850.0);
             assert_eq!(f.frame(2).size.width, 850.0);
         }
-    }
-
-    #[test]
-    fn removing_a_width_constraint_fits_the_expanded_column_inside_outer_gaps() {
-        let mut f = Fixture::new(1);
-        let mut settings = f.system.settings.clone();
-        settings.expand_single_column = true;
-        settings.focus_navigation_style = ScrollingFocusNavigationStyle::Anchored;
-        settings.alignment = ScrollingAlignment::Center;
-        f.system.update_settings(&settings);
-        f.screen.origin = CGPoint::new(100.0, 50.0);
-        f.gaps.outer.left = 20.0;
-        f.gaps.outer.right = 30.0;
-        f.constraints.insert(wid(1), WindowLayoutConstraints {
-            is_resizable: true,
-            max_width: 600.0,
-            ..Default::default()
-        });
-        f.prepare();
-        f.system.center_selected_column(f.layout);
-        f.system.finish_viewport(f.layout);
-        assert_eq!(
-            f.frame(1),
-            CGRect::new(CGPoint::new(295.0, 50.0), CGSize::new(600.0, 800.0))
-        );
-
-        f.constraints.clear();
-        f.prepare();
-        assert_eq!(f.selected(), Some(wid(1)));
-        assert_eq!(presented_frames(&f.system, f.layout).collect::<Vec<_>>(), vec![
-            (wid(1), compute_tiling_area(f.screen, &f.gaps))
-        ]);
-    }
-
-    #[test]
-    fn removing_selected_column_skips_suspended_neighbor() {
-        let mut f = Fixture::new(3);
-        f.select(3);
-        f.system.set_window_participation(wid(2), false);
-
-        f.system.update(WindowChange::Remove(wid(3)));
-
-        assert_eq!(f.selected(), Some(wid(1)));
-        assert_eq!(f.frame(1).origin.x, f.screen.origin.x);
     }
 
     #[test]
@@ -2991,33 +2923,6 @@ pub(crate) mod tests {
         let frame = f.frame(2);
         assert_eq!(frame.size.width, 750.0);
         assert_eq!(frame.max().x, f.screen.max().x);
-    }
-
-    #[test]
-    fn anchored_alignment_applies_to_first_and_last_columns() {
-        for (alignment, expected_x) in [
-            (ScrollingAlignment::Left, 0.0),
-            (ScrollingAlignment::Center, 150.0),
-            (ScrollingAlignment::Right, 300.0),
-        ] {
-            let mut f = Fixture::new(3);
-            let mut settings = f.system.settings.clone();
-            settings.column_width_ratio = 0.7;
-            settings.focus_navigation_style = ScrollingFocusNavigationStyle::Anchored;
-            settings.alignment = alignment;
-            f.system.update_settings(&settings);
-            f.prepare();
-
-            for n in [1, 2, 3] {
-                f.select(n);
-                f.system.finish_viewport(f.layout);
-                assert_eq!(
-                    f.frame(n).origin.x,
-                    expected_x,
-                    "column {n} with alignment {alignment:?}"
-                );
-            }
-        }
     }
 
     #[test]

@@ -136,22 +136,13 @@ mod tests {
         positions.store(workspace(), window, frame());
         positions.store(KeyData::from_ffi(2).into(), window, frame());
 
-        positions.remove_window(window);
+        let replacement = WindowId::new(42, 2);
+        positions.transfer_window_identity(window, replacement);
+        assert_eq!(positions.get(workspace(), window), None);
+        assert_eq!(positions.get(workspace(), replacement), Some(frame()));
+        positions.remove_window(replacement);
 
         assert!(positions.workspace_positions(workspace()).is_empty());
         assert!(positions.workspace_positions(KeyData::from_ffi(2).into()).is_empty());
-    }
-
-    #[test]
-    fn identity_transfer_moves_saved_frames() {
-        let mut positions = FloatingPositionStore::default();
-        let old = WindowId::new(42, 1);
-        let new = WindowId::new(42, 2);
-        positions.store(workspace(), old, frame());
-
-        positions.transfer_window_identity(old, new);
-
-        assert_eq!(positions.get(workspace(), old), None);
-        assert_eq!(positions.get(workspace(), new), Some(frame()));
     }
 }

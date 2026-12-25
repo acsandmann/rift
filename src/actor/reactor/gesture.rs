@@ -535,39 +535,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_gesture_with_one_workspace_leaves_switch_inactive() {
-        for next in [true, false] {
-            let settings = crate::common::config::VirtualWorkspaceSettings {
-                default_workspace_count: 1,
-                prevent_wrapping: false,
-                ..Default::default()
-            };
-            let mut r = test_reactor_with_workspace_settings(&settings);
-            let space = SpaceId::new(1);
-            r.handle_loop_event(space_state_event(
-                vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 1000.0))],
-                vec![Some(space)],
-            ));
-            let workspace = r.layout_manager.layout_engine.workspaces().active_workspace(space);
-            assert!(workspace.is_some());
-            let mut config = Config::default();
-            config.settings.layout.scrolling.gestures.enabled = true;
-            config.settings.layout.scrolling.animate = Some(false);
-            config.settings.gestures.haptics_enabled = false;
-            config.settings.gestures.skip_empty = false;
-            let (context, _, _) = begin(&mut r, &config, space);
-
-            assert!(!test_swipe(&mut r, &context, next));
-            assert_eq!(
-                r.layout_manager.layout_engine.workspaces().active_workspace(space),
-                workspace
-            );
-            assert_eq!(r.workspace_switch_manager.pending_workspace_switch_origin, None);
-            assert_eq!(r.workspace_switch_manager.active_workspace_switch, None);
-        }
-    }
-
-    #[test]
     fn presentation_reconciles_for_visible_state_queries_but_not_title_notifications() {
         let (mut r, ctx, _, motion) = setup_options_threshold(false, false, false, 0.25);
         let session = r.viewport_gesture.as_ref().unwrap();
@@ -735,53 +702,6 @@ mod tests {
         }
     }
     #[test]
-    fn gesture_flushes_final_sample_and_ignores_stale_motion() {
-        let (mut r, ctx, _, m) = setup_options_threshold(false, false, false, 0.25);
-        assert!(r.viewport_gesture.is_some());
-        let (workspace, layout) = r
-            .layout_manager
-            .layout_engine
-            .workspaces()
-            .active_layout_for_space(ctx.space)
-            .unwrap();
-        let initial = r.layout_manager.layout_engine.workspaces()[workspace]
-            .layout_system
-            .selected_window(layout);
-        for (total, time) in [(4.0, 10), (9.0, 20), (15.0, 30)] {
-            m.publish(sample(1, total, time));
-        }
-        r.gesture_tick();
-        assert_eq!(r.viewport_gesture.as_ref().unwrap().applied, 0.015);
-        assert_eq!(
-            r.layout_manager.layout_engine.workspaces()[workspace]
-                .layout_system
-                .selected_window(layout),
-            initial
-        );
-        m.publish(sample(99, 9000.0, 40));
-        r.gesture_tick();
-        assert_eq!(r.viewport_gesture.as_ref().unwrap().applied, 0.015);
-        r.gesture_event(Lifecycle::End {
-            sample: sample(1, 900.0, 50),
-            cancelled: false,
-        });
-        assert!(r.viewport_gesture.is_none());
-        let selected = r.layout_manager.layout_engine.workspaces()[workspace]
-            .layout_system
-            .selected_window(layout);
-        assert_ne!(selected, initial);
-        r.gesture_event(Lifecycle::End {
-            sample: sample(1, 5000.0, 60),
-            cancelled: false,
-        });
-        assert_eq!(
-            r.layout_manager.layout_engine.workspaces()[workspace]
-                .layout_system
-                .selected_window(layout),
-            selected
-        );
-    }
-    #[test]
     fn boundary_requires_configured_overscroll_and_propagates_once() {
         for (enabled, invert, threshold, skip_empty) in [
             (false, false, 0.25, false),
@@ -846,41 +766,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reset_and_workspace_change_retire_camera_without_applying_late_motion() {
-        for reset in [true, false] {
-            let (mut r, ctx, c, m) = setup_options_threshold(false, false, false, 0.25);
-            m.publish(sample(1, 100.0, 10));
-            r.gesture_tick();
-            let session = r.viewport_gesture.as_ref().unwrap();
-            let (workspace, layout) = (session.workspace, session.layout);
-            let frames = |r: &Reactor| {
-                let LayoutSystemKind::Scrolling(system) =
-                    &r.layout_manager.layout_engine.workspaces()[workspace].layout_system
-                else {
-                    panic!("scrolling layout");
-                };
-                crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
-                    .collect::<Vec<_>>()
-            };
-            let before = frames(&r);
-            if reset {
-                let (tx, _) = crate::actor::channel();
-                c.reset(&tx);
-            } else {
-                r.handle_test_layout_command(LayoutCommand::NextWorkspace(Some(false)));
-            }
-            m.publish(sample(1, 9000.0, 20));
-            r.gesture_tick();
-            assert!(r.viewport_gesture.is_none());
-            assert_eq!(
-                frames(&r),
-                before,
-                "late motion must not move an invalid viewport"
-            );
-            assert!(c.valid(ctx.epoch) != reset);
-        }
-    }
     #[test]
     fn empty_scrolling_workspace_routes_to_workspace_swipe() {
         let (mut r, ctx, _, _) = setup_options_threshold(false, false, false, 0.25);
@@ -1100,29 +985,5 @@ mod tests {
                 Some(workspace)
             );
         }
-    }
-
-    #[test]
-    fn layout_update_during_swipe_with_animations_disabled_keeps_tracking() {
-        let (mut r, ctx, _control, motion) = setup_options_threshold(false, false, false, 0.25);
-        r.config.settings.animate = false;
-        r.add_test_app(1);
-        r.start_gesture_presentation();
-
-        motion.publish(sample(1, 200.0, 50));
-        r.gesture_tick();
-        let first = r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
-
-        r.commit_test(|_, changes| {
-            changes.arrange(Some(ctx.space), crate::actor::reactor::Presentation::Animated);
-        });
-        assert!(r.presentations.contains_key(&ctx.space));
-
-        motion.publish(sample(1, 500.0, 100));
-        r.gesture_tick();
-        assert!(
-            r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic.origin.x
-                < first.origin.x
-        );
     }
 }

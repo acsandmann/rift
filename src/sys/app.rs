@@ -349,43 +349,17 @@ mod resize_tests {
     #[test]
     fn either_fixed_dimension_prevents_resizing() {
         let min = CGSize::new(404.0, 88.0);
+        assert!(!has_fixed_axis(CGSize::ZERO, CGSize::ZERO));
+        assert!(!has_fixed_axis(min, CGSize::new(800.0, 600.0)));
         assert!(has_fixed_axis(min, min));
         assert!(has_fixed_axis(min, CGSize::new(404.0, 600.0)));
         assert!(has_fixed_axis(min, CGSize::new(800.0, 88.0)));
-    }
-
-    #[test]
-    fn unknown_or_variable_dimensions_are_not_fixed() {
-        assert!(!has_fixed_axis(CGSize::ZERO, CGSize::ZERO));
-        assert!(!has_fixed_axis(CGSize::new(0.0, 88.0), CGSize::new(0.0, 600.0)));
-        assert!(!has_fixed_axis(
-            CGSize::new(404.0, 88.0),
-            CGSize::new(800.0, 600.0)
-        ));
     }
 }
 
 #[cfg(test)]
 mod native_identity_tests {
     use super::*;
-
-    #[test]
-    fn inventory_identity_queries_success_once_and_new_pass_queries_again() {
-        let mut calls = 0;
-        for _ in 0..2 {
-            let mut identity = NativeWindowIdentity::default();
-            for _ in 0..4 {
-                assert_eq!(
-                    identity.resolve(|| {
-                        calls += 1;
-                        Some(WindowServerId::new(42))
-                    }),
-                    Some(WindowServerId::new(42))
-                );
-            }
-        }
-        assert_eq!(calls, 2);
-    }
 
     #[test]
     fn inventory_identity_retries_failure_and_zero_before_sharing_success() {
@@ -410,6 +384,11 @@ mod native_identity_tests {
             Some(WindowServerId::new(42))
         );
         assert!(responses.next().is_none());
+        let fresh = WindowServerId::new(43);
+        assert_eq!(
+            NativeWindowIdentity::default().resolve(|| Some(fresh)),
+            Some(fresh)
+        );
     }
 }
 
