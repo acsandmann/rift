@@ -9,6 +9,7 @@ use crate::sys::screen::SpaceId;
 pub(crate) struct MainWindowTracker {
     apps: HashMap<pid_t, AppState>,
     global_frontmost: Option<pid_t>,
+    pub(super) frontmost_since: Option<Instant>,
     window_server_focus: Option<WindowId>,
     window_server_focus_authoritative: bool,
     native_space: Option<SpaceId>,
@@ -54,6 +55,9 @@ impl MainWindowTracker {
                 return None;
             }
             &Event::ApplicationGloballyActivated(pid) => {
+                if self.global_frontmost != Some(pid) {
+                    self.frontmost_since = Some(Instant::now());
+                }
                 self.global_frontmost = Some(pid);
                 let Some(app) = self.apps.get_mut(&pid) else {
                     return None;
@@ -141,6 +145,8 @@ impl MainWindowTracker {
     pub fn window_server_focus(&self) -> Option<WindowId> { self.window_server_focus }
 
     pub fn is_globally_frontmost(&self, pid: pid_t) -> bool { self.global_frontmost == Some(pid) }
+
+    pub fn global_frontmost(&self) -> Option<pid_t> { self.global_frontmost }
 
     pub fn app_main_window(&self, pid: pid_t) -> Option<WindowId> {
         self.apps.get(&pid)?.main_window
