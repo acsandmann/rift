@@ -382,6 +382,30 @@ impl GroupLayouts {
         }
     }
 
+    pub(super) fn exit_outside_focus(&mut self, layout: LayoutId, target: WindowId) -> bool {
+        let Some(focus) = self.window_node(layout, target) else {
+            return false;
+        };
+        let map = self.map();
+        let outside: Vec<_> = self
+            .root(layout)
+            .traverse_preorder(map)
+            .filter(|&node| {
+                map.is_effectively_fullscreen(node)
+                    && !focus.ancestors(map).any(|ancestor| ancestor == node)
+                    && self.find_best_focus_target(node).is_some()
+            })
+            .collect();
+        for &node in &outside {
+            let info = &mut self.tree.map[node].layout;
+            super::exit_fullscreen_mode(
+                &mut info.is_fullscreen,
+                &mut info.is_fullscreen_within_gaps,
+            );
+        }
+        !outside.is_empty()
+    }
+
     pub(super) fn exit_fullscreen(&mut self, layout: LayoutId, window: WindowId) -> EditResult {
         let mut next = self.window_node(layout, window);
         let mut exited = false;

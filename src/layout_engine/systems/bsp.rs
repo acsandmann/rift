@@ -373,6 +373,31 @@ impl TryFrom<StoredBspSystem> for BspLayoutSystem {
 }
 
 impl BspLayoutSystem {
+    pub(super) fn exit_outside_focus(&mut self, layout: LayoutId, target: WindowId) -> bool {
+        let Some(focus) = self.node_for_window_in_layout(layout, target) else {
+            return false;
+        };
+        let mut changed = false;
+        let mut pending = vec![self.layouts[layout].root];
+        while let Some(node) = pending.pop() {
+            if node == focus {
+                continue;
+            }
+            if let Some(children) = self.children(node) {
+                pending.extend(children);
+            } else if self.participating_window(node).is_some()
+                && let NodeKind::Leaf {
+                    fullscreen,
+                    fullscreen_within_gaps,
+                    ..
+                } = self.kind_mut(node)
+            {
+                changed |= super::exit_fullscreen_mode(fullscreen, fullscreen_within_gaps);
+            }
+        }
+        changed
+    }
+
     fn kind(&self, node: NodeId) -> &NodeKind { &self.nodes[node].kind }
 
     fn kind_mut(&mut self, node: NodeId) -> &mut NodeKind { &mut self.nodes[node].kind }

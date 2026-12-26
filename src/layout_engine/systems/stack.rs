@@ -209,6 +209,17 @@ impl Default for StackLayoutSystem {
 }
 
 impl StackLayoutSystem {
+    pub(super) fn exit_outside_focus(&mut self, layout: LayoutId, target: WindowId) -> bool {
+        let mut changed = false;
+        for member in &mut self.layouts[layout].members {
+            if member.window != target && !self.inactive.contains(&member.window) {
+                changed |=
+                    super::exit_fullscreen_mode(&mut member.fullscreen, &mut member.within_gaps);
+            }
+        }
+        changed
+    }
+
     pub fn new(orientation: StackDefaultOrientation) -> Self {
         Self::new_with_insertion_point(orientation, WindowInsertionPoint::default())
     }

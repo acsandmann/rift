@@ -2278,6 +2278,20 @@ impl LayoutEngine {
                         }
                     };
                     self.workspaces.set_last_focused_window(space, ws_id, Some(wid));
+                    // External OS focus or newly opened tiles did not come from Rift's
+                    // MoveFocus (which sets focused_window while keeping fullscreen
+                    // when exit_fullscreen_on_move_focus is false).
+                    if !preserve_selection
+                        && self.workspaces[ws_id]
+                            .layout_system
+                            .exit_fullscreen_for_focus(layout, wid)
+                    {
+                        self.native_layouts.remove(&ws_id);
+                        return EventResponse {
+                            changed: true,
+                            ..EventResponse::default()
+                        };
+                    }
                     return EventResponse {
                         changed,
                         ..EventResponse::default()
@@ -3739,6 +3753,18 @@ impl LayoutEngine {
             }
         }
 
+        // A workspace transfer can retain OS focus, so no WindowFocused
+        // notification is guaranteed before the destination is presented.
+        if !suspended
+            && !project_as_floating
+            && !observed
+            && let Some(layout) = target_layout
+        {
+            self.workspaces[destination]
+                .layout_system
+                .exit_fullscreen_for_focus(layout, window);
+        }
+
         if suspended {
             self.suspend_window(windows, window);
         } else if observed {
@@ -4381,5 +4407,96 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(moved.size.width, 919.0);
+    }
+
+    #[test]
+    fn fullscreen_exits_on_external_focus_and_workspace_arrival() {
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::default(), CGSize::new(1800., 1129.));
+        let frames = [(space, screen)].into_iter().collect();
+        for mode in [
+            LayoutMode::Scrolling,
+            LayoutMode::Traditional,
+            LayoutMode::Bsp,
+            LayoutMode::MasterStack,
+            LayoutMode::Stack,
+        ] {
+            let mut settings = LayoutSettings {
+                mode,
+                ..LayoutSettings::default()
+            };
+            settings.scrolling.preserve_window_sizes = false;
+            let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
+            let mut store = WindowStore::default();
+            let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, screen.size));
+            let _ = engine.handle_virtual_workspace_command(
+                &mut store,
+                space,
+                &LayoutCommand::CreateWorkspace,
+            );
+            let [a, full, other, panel, arriving] = [1, 2, 3, 4, 5].map(|i| WindowId::new(i, 1));
+            for w in [a, full, other, panel] {
+                store.insert_window(w, live_window(screen.size));
+                if w == panel {
+                    engine.floating.add_floating(w);
+                }
+                observe(&mut engine, &mut store, space, w);
+            }
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, full));
+            let _ = engine.calculate_layout(space, screen, &Default::default(), Default::default());
+            let _ = engine.handle_command(
+                &mut store,
+                Some(space),
+                &[space],
+                &frames,
+                LayoutCommand::ToggleFullscreen,
+            );
+            if mode == LayoutMode::Scrolling {
+                let moved = engine.handle_command(
+                    &mut store,
+                    Some(space),
+                    &[space],
+                    &frames,
+                    LayoutCommand::MoveFocus(Direction::Left),
+                );
+                assert_eq!(moved.focus_window, Some(other));
+                let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, other));
+                assert!(engine.active_workspace_for_space_has_fullscreen(space));
+            }
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, panel));
+            assert!(engine.active_workspace_for_space_has_fullscreen(space));
+            assert!(engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, a)).changed);
+            assert!(
+                !engine.active_workspace_for_space_has_fullscreen(space),
+                "{mode:?}"
+            );
+
+            let _ = engine.handle_command(
+                &mut store,
+                Some(space),
+                &[space],
+                &frames,
+                LayoutCommand::ToggleFullscreenWithinGaps,
+            );
+            let _ = engine.handle_virtual_workspace_command(
+                &mut store,
+                space,
+                &LayoutCommand::SwitchToWorkspace(1),
+            );
+            store.insert_window(arriving, live_window(screen.size));
+            observe(&mut engine, &mut store, space, arriving);
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, arriving));
+            let _ = engine.handle_virtual_workspace_command(
+                &mut store,
+                space,
+                &LayoutCommand::MoveWindowToWorkspace {
+                    workspace: WorkspaceSelector::Index(0),
+                    follow: false,
+                    window_id: None,
+                },
+            );
+            let dest = engine.workspaces_mut().list_workspaces(space)[0].0;
+            assert!(!engine.workspace_has_fullscreen(space, dest, &[a]), "{mode:?}");
+        }
     }
 }

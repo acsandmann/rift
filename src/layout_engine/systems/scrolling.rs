@@ -1547,6 +1547,41 @@ impl ScrollingLayoutSystem {
         })
     }
 
+    pub(in crate::layout_engine) fn exit_fullscreen_for_focus(
+        &mut self,
+        layout: LayoutId,
+        wid: WindowId,
+    ) -> bool {
+        let Some(state) = self.layouts.get_mut(layout) else {
+            return false;
+        };
+        if state.arrangement.fullscreen.is_empty()
+            || state.arrangement.selected(&self.inactive) != Some(wid)
+        {
+            return false;
+        }
+        let count = state.arrangement.fullscreen.len();
+        state
+            .arrangement
+            .fullscreen
+            .retain(|w, _| *w == wid || self.inactive.contains(w));
+        if state.arrangement.fullscreen.len() == count {
+            return false;
+        }
+
+        // The pre-fullscreen bookmark belongs to the old tile. Project the
+        // new selection immediately, before the presenter stops the old camera.
+        state.camera.fullscreen_transition = true;
+        state.camera.fullscreen_restore = None;
+        state.camera.restored_view = None;
+        state.camera.transient_restore = None;
+        state.reveal(&self.settings);
+        if state.geometry.is_some() {
+            state.camera.viewport.finish();
+        }
+        true
+    }
+
     pub(crate) fn finish_viewport(&mut self, layout: LayoutId) {
         if let Some(state) = self.layouts.get_mut(layout) {
             state.camera.fullscreen_transition = false;
