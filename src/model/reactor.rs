@@ -1,20 +1,12 @@
 use objc2_core_foundation::CGRect;
 pub use rift_protocol::{DisplaySelector, ReactorCommand};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::actor::app::{AppInfo, AppThreadHandle, WindowId, pid_t};
 use crate::common::log::MetricsCommand;
 use crate::layout_engine::{LayoutCommand, WindowLayoutInfo};
-use crate::model::WindowStore;
 use crate::sys::app::WindowInfo;
 use crate::sys::screen::SpaceId;
-
-/// Compatibility container for Rust callers. Reactor owns its `WindowStore` directly.
-#[derive(Debug, Default)]
-pub struct RiftState {
-    pub windows: WindowStore,
-}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Requested(pub bool);
@@ -31,7 +23,6 @@ pub enum Command {
 pub enum MissionControlState {
     Inactive,
     Active,
-    Transitioning,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +51,6 @@ pub enum RefocusState {
 
 #[derive(Debug)]
 pub(crate) struct AppState {
-    #[allow(unused)]
     pub(crate) info: AppInfo,
     pub(crate) handle: AppThreadHandle,
 }
@@ -129,14 +119,4 @@ impl WindowState {
             && (overrides_dialog_veto || !crate::sys::app::is_ax_transient(&self.info))
             && manage_override != Some(false)
     }
-}
-
-#[derive(Debug, Error)]
-pub enum ReactorError {
-    #[error("App communication failed: {0}")]
-    AppCommunicationFailed(#[from] tokio::sync::mpsc::error::SendError<crate::actor::app::Request>),
-    #[error("Stack line communication failed: {0}")]
-    StackLineCommunicationFailed(
-        #[from] tokio::sync::mpsc::error::TrySendError<crate::actor::stack_line::Event>,
-    ),
 }

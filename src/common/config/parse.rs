@@ -44,7 +44,9 @@ impl Config {
         }
         for (mode, bindings) in &self.binding_mode_specs {
             for (key, command) in bindings {
-                if let Err(error) = validate_binding_command(command, key, mode, &mode_names) {
+                if let Err(error) = validate_binding_command(command, key, mode, |target| {
+                    mode_names.contains(target)
+                }) {
                     issues.push(error.to_string());
                 }
             }
@@ -114,7 +116,7 @@ impl Config {
         row[b.len()]
     }
 
-    fn suggest_similar_command(error: &str) -> Option<(&str, Option<&'static str>)> {
+    fn suggest_similar_command(error: &str) -> Option<&str> {
         let rest = error.split_once("unknown variant `")?.1;
         let (unknown, expected) = rest.split_once('`')?;
         let unknown = unknown.to_lowercase();
@@ -132,71 +134,65 @@ impl Config {
                         .min_by_key(|name| rank(name))
                 })?;
         let distance = rank(best);
-        if distance > std::cmp::max(3, best.len() / 2) {
-            return None;
-        }
-        let replacement = DEPRECATED_MAP
-            .iter()
-            .find(|(name, _)| *name == best)
-            .map(|&(_, replacement)| replacement);
-        Some((best, replacement))
+        (distance <= std::cmp::max(3, best.len() / 2)).then_some(best)
     }
 
     pub(crate) fn parse(buf: &str) -> anyhow::Result<Config> {
-        // Attempt to deserialize. If it fails, and the error indicates an unknown enum
-        // variant, attempt to provide a helpful suggestion.
         match parse_config_file(buf) {
             Ok(mut c) => {
                 if c.binding_modes.contains_key("default") {
                     bail!("`default` is reserved and cannot be defined in [binding_modes]");
                 }
 
+                let parse_hotkey =
+                    |key: &str, mode: Option<&str>, assigned: &mut HashSet<Hotkey>| {
+                        let Some((spec, hotkey)) =
+                            Self::binding_hotkey(key, &c.modifier_combinations)
+                        else {
+                            if let Some(mode) = mode {
+                                bail!("Could not parse hotkey `{key}` in binding mode `{mode}`");
+                            }
+                            bail!("Could not parse Overview shortcut `{key}`");
+                        };
+                        for modifiers in hotkey.modifiers.expand_to_specific() {
+                            if !assigned.insert(Hotkey::new(modifiers, hotkey.key_code)) {
+                                if let Some(mode) = mode {
+                                    bail!(
+                                        "Shortcut `{key}` conflicts with another binding in keymap `{mode}`"
+                                    );
+                                }
+                                bail!("Shortcut `{key}` conflicts with another Overview binding");
+                            }
+                        }
+                        Ok((spec, hotkey))
+                    };
+
                 let overview = &mut c.settings.ui.mission_control;
                 if let Some(keys) = &overview.keys {
                     let mut assigned = HashSet::default();
                     let mut normalized = std::collections::BTreeMap::new();
                     for (key, action) in keys {
-                        let Some((spec, hotkey)) =
-                            Self::binding_hotkey(key, &c.modifier_combinations)
-                        else {
-                            bail!("Could not parse Overview shortcut `{key}`");
-                        };
-                        for modifiers in hotkey.modifiers.expand_to_specific() {
-                            if !assigned.insert(Hotkey::new(modifiers, hotkey.key_code)) {
-                                bail!("Shortcut `{key}` conflicts with another Overview binding");
-                            }
-                        }
+                        let (spec, _) = parse_hotkey(key, None, &mut assigned)?;
                         normalized.insert(spec, *action);
                     }
                     overview.keys = Some(normalized);
                 }
 
-                let mut binding_sets: Vec<_> = c.binding_modes.into_iter().collect();
-                binding_sets.sort_by(|a, b| a.0.cmp(&b.0));
-                binding_sets.insert(0, ("default".to_string(), c.keys));
+                let mode_names: HashSet<_> = c.binding_modes.keys().cloned().collect();
+                let binding_sets =
+                    std::iter::once(("default".to_owned(), c.keys)).chain(c.binding_modes);
 
-                let mut binding_mode_specs = Vec::with_capacity(binding_sets.len());
+                let mut binding_mode_specs = Vec::with_capacity(mode_names.len() + 1);
                 let mut keys = Vec::new();
-                let mode_names: HashSet<String> =
-                    binding_sets.iter().map(|(name, _)| name.clone()).collect();
-                let mode_names = mode_names.iter().map(String::as_str).collect();
                 for (mode, bindings) in binding_sets {
                     let mut specs = Vec::with_capacity(bindings.len());
                     let mut assigned = HashSet::default();
                     for (key, cmd) in bindings {
-                        let Some((normalized_key, hotkey)) =
-                            Self::binding_hotkey(&key, &c.modifier_combinations)
-                        else {
-                            bail!("Could not parse hotkey `{key}` in binding mode `{mode}`");
-                        };
-                        for modifiers in hotkey.modifiers.expand_to_specific() {
-                            if !assigned.insert(Hotkey::new(modifiers, hotkey.key_code)) {
-                                bail!(
-                                    "Shortcut `{key}` conflicts with another binding in keymap `{mode}`"
-                                );
-                            }
-                        }
-                        validate_binding_command(&cmd, &key, &mode, &mode_names)?;
+                        let (normalized_key, hotkey) =
+                            parse_hotkey(&key, Some(&mode), &mut assigned)?;
+                        validate_binding_command(&cmd, &key, &mode, |target| {
+                            target == "default" || mode_names.contains(target)
+                        })?;
                         if mode == "default" {
                             keys.push((hotkey, cmd.clone()));
                         }
@@ -213,15 +209,8 @@ impl Config {
             }
             Err(error) => {
                 let message = error.to_string();
-                if let Some((suggestion, replacement)) = Self::suggest_similar_command(&message) {
-                    let note = replacement
-                        .map(|replacement| {
-                            format!(
-                                " Note: `{suggestion}` is deprecated; use `{replacement}` instead."
-                            )
-                        })
-                        .unwrap_or_default();
-                    bail!("{message}\nDid you mean `{suggestion}`?{note}");
+                if let Some(suggestion) = Self::suggest_similar_command(&message) {
+                    bail!("{message}\nDid you mean `{suggestion}`?");
                 }
                 bail!("{message}");
             }
@@ -288,7 +277,7 @@ fn validate_binding_command(
     command: &WmCommand,
     key: &str,
     mode: &str,
-    mode_names: &HashSet<&str>,
+    mode_exists: impl Fn(&str) -> bool,
 ) -> anyhow::Result<()> {
     let mut steps = command.steps().peekable();
     if steps.peek().is_none() {
@@ -296,7 +285,7 @@ fn validate_binding_command(
     }
     for step in steps {
         if let WmCommand::Wm(WmCmd::BindingMode(target)) = step
-            && !mode_names.contains(target.as_str())
+            && !mode_exists(target)
         {
             bail!("Binding mode `{mode}` references nonexistent mode `{target}`");
         }

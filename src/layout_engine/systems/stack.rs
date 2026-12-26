@@ -10,7 +10,6 @@ use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{
     GapSettings, StackDefaultOrientation, StackLineReserve, WindowInsertionPoint,
-    default_stack_orientation,
 };
 use crate::layout_engine::systems::{LayoutSystem, WindowLayoutConstraints};
 use crate::layout_engine::utils::compute_tiling_area;
@@ -178,7 +177,7 @@ impl<'de> Deserialize<'de> for StackLayoutSystem {
             layouts: SlotMap<LayoutId, Stack>,
             #[serde(default = "first_node")]
             next_node: u32,
-            #[serde(default = "default_stack_orientation")]
+            #[serde(default)]
             default_orientation: StackDefaultOrientation,
             #[serde(default, deserialize_with = "super::present")]
             inner: Option<LegacyStackForest>,
@@ -206,7 +205,7 @@ impl<'de> Deserialize<'de> for StackLayoutSystem {
 }
 
 impl Default for StackLayoutSystem {
-    fn default() -> Self { Self::new(default_stack_orientation()) }
+    fn default() -> Self { Self::new(StackDefaultOrientation::default()) }
 }
 
 impl StackLayoutSystem {

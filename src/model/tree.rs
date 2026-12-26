@@ -279,10 +279,6 @@ impl NodeMap {
         true
     }
 
-    pub fn capacity(&self) -> usize { self.map.capacity() }
-
-    pub fn reserve(&mut self, additional: usize) { self.map.reserve(additional) }
-
     pub(crate) fn window(&self, node: NodeId) -> Option<WindowId> { self.map.get(node)?.window() }
 
     pub(crate) fn selection_info(&self, node: NodeId) -> Option<SelectionInfo> {
@@ -308,22 +304,19 @@ slotmap::new_key_type! {
 }
 
 impl NodeId {
-    #[track_caller]
     pub fn parent(self, map: &NodeMap) -> Option<NodeId> {
         map.map.get(self).and_then(|n| n.parent)
     }
 
-    #[track_caller]
     pub fn children(self, map: &NodeMap) -> impl Iterator<Item = NodeId> + '_ {
         std::iter::successors(self.first_child(map), |node| node.next_sibling(map))
     }
 
-    #[track_caller]
+    #[cfg(test)]
     pub fn children_rev(self, map: &NodeMap) -> impl Iterator<Item = NodeId> + '_ {
         std::iter::successors(self.last_child(map), |node| node.prev_sibling(map))
     }
 
-    #[track_caller]
     pub fn traverse_postorder(self, map: &NodeMap) -> impl Iterator<Item = NodeId> + '_ {
         fn leftmost(mut node: NodeId, map: &NodeMap) -> NodeId {
             while let Some(child) = node.first_child(map) {
@@ -342,7 +335,6 @@ impl NodeId {
         })
     }
 
-    #[track_caller]
     pub fn traverse_preorder(self, map: &NodeMap) -> impl Iterator<Item = NodeId> + '_ {
         std::iter::successors(Some(self), move |node| node.next_in_subtree(self, map))
     }
@@ -380,14 +372,8 @@ impl NodeId {
     }
 
     /// Returns an iterator over all ancestors of the current node, including itself.
-    #[track_caller]
     pub fn ancestors(self, map: &NodeMap) -> impl Iterator<Item = NodeId> + '_ {
-        let mut next = Some(self);
-        std::iter::from_fn(move || {
-            let node = next;
-            next = node.and_then(|n| map.map.get(n).and_then(|nd| nd.parent));
-            node
-        })
+        std::iter::successors(Some(self), |node| node.parent(map))
     }
 
     pub fn common_ancestor(self, other: NodeId, map: &NodeMap) -> Option<NodeId> {
@@ -402,8 +388,6 @@ impl NodeId {
             .find_map(|(left, right)| (left == right).then_some(left))
     }
 
-    /// Returns an iterator over all ancestors of the current node, including itself.
-    #[track_caller]
     pub fn ancestors_with_parent(
         self,
         map: &NodeMap,
@@ -416,25 +400,20 @@ impl NodeId {
         })
     }
 
-    #[track_caller]
     pub fn next_sibling(self, map: &NodeMap) -> Option<NodeId> {
         map.map.get(self).and_then(|n| n.next_sibling)
     }
 
-    #[track_caller]
     pub fn prev_sibling(self, map: &NodeMap) -> Option<NodeId> {
         map.map.get(self).and_then(|n| n.prev_sibling)
     }
 
-    #[track_caller]
     pub fn first_child(self, map: &NodeMap) -> Option<NodeId> {
         map.map.get(self)?.children()?.first
     }
 
-    #[track_caller]
     pub fn last_child(self, map: &NodeMap) -> Option<NodeId> { map.map.get(self)?.children()?.last }
 
-    #[track_caller]
     pub fn is_empty(self, map: &NodeMap) -> bool { self.first_child(map).is_none() }
 }
 

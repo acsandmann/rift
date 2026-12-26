@@ -160,8 +160,8 @@ fn pinning_a_dormant_workspace_publishes_the_source_replacement() {
         })
         .collect();
     events.sort_by_key(|&(space, _, _)| space);
-    let destination = protocol_workspace_id(workspaces.active_workspace(a).unwrap());
-    let source = protocol_workspace_id(replacement);
+    let destination = workspaces.active_workspace(a).unwrap().protocol_id();
+    let source = replacement.protocol_id();
     assert_eq!(events, [
         (a.get(), WorkspaceChanged, destination),
         (a.get(), WindowsChanged, destination),

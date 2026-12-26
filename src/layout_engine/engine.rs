@@ -1599,7 +1599,8 @@ impl LayoutEngine {
 
         if !preserve_floating {
             self.floating.remove_floating(wid);
-            self.workspaces.remove_window(window_store, wid);
+            window_store.remove_window_assignment(wid);
+            window_store.clear_rule_floating(wid);
             self.floating_positions.remove_window(wid);
             self.forget_persisted_window(wid);
             self.evicted.remove(&wid);

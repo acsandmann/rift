@@ -18,7 +18,7 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{DragDropSettings, LayoutMode};
 use crate::layout_engine::LayoutEngine;
 use crate::layout_engine::engine::GroupContainerInfo;
-use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
+use crate::model::broadcast::{BroadcastEvent, BroadcastSender};
 use crate::model::virtual_workspace::VirtualWorkspaceId;
 use crate::sys::geometry::Round;
 use crate::sys::screen::SpaceId;
@@ -395,11 +395,10 @@ impl Reactor {
                     },
                 );
                 let engine = &layout.layout_engine;
-                let bounds = (engine.active_layout_mode_at(space) == LayoutMode::Scrolling)
-                    .then(|| {
+                let bounds =
+                    (engine.active_layout_mode_at(space) == LayoutMode::Scrolling).then(|| {
                         ScrollingDisplayBounds::for_screen(frame, screens.iter().map(|s| s.frame))
-                    })
-                    .flatten();
+                    });
                 if let Some(bounds) = bounds
                     && let Some(workspace) = engine.workspaces().active_workspace(space)
                 {
@@ -551,7 +550,7 @@ impl Reactor {
                     .collect();
 
                 let event = BroadcastEvent::StacksChanged {
-                    workspace_id: protocol_workspace_id(workspace_id),
+                    workspace_id: workspace_id.protocol_id(),
                     workspace_index,
                     workspace_name,
                     stacks,

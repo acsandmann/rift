@@ -720,12 +720,7 @@ mod tests {
     }
     fn stack(system: &mut FloatingLayoutSystem, layout: LayoutId) {
         system
-            .edit(
-                layout,
-                LayoutEdit::Group(GroupEdit::Stack(
-                    crate::common::config::default_stack_orientation(),
-                )),
-            )
+            .edit(layout, LayoutEdit::Group(GroupEdit::Stack(Default::default())))
             .into_windows();
     }
 
@@ -751,10 +746,7 @@ mod tests {
         assert_eq!(system.frame(w(2)), Some(rect(270., 40.)));
         assert_eq!(system.frame(w(4)), Some(rect(770., 40.)));
         system.focus(layout, Focus::Select(w(1))).handled;
-        system.unstack_parent_of_selection(
-            layout,
-            crate::common::config::default_stack_orientation(),
-        );
+        system.unstack_parent_of_selection(layout, Default::default());
         assert_eq!(system.frame(w(1)), Some(rect(100., 80.)));
         assert_eq!(system.frame(w(3)), Some(rect(520., 40.)));
     }

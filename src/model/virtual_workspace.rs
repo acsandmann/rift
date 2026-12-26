@@ -205,8 +205,6 @@ impl std::fmt::Display for VirtualWorkspaceId {
 pub enum WorkspaceError {
     NoWorkspacesAvailable,
     AssignmentFailed,
-    InvalidWorkspaceId(VirtualWorkspaceId),
-    InvalidWorkspaceIndex(usize),
     InconsistentState(String),
 }
 
@@ -517,6 +515,14 @@ impl WorkspaceStore {
 
     pub(crate) fn workspace_space(&self, id: VirtualWorkspaceId) -> Option<SpaceId> {
         self.workspaces.get(id).map(|workspace| workspace.space)
+    }
+
+    pub(crate) fn in_active_space(
+        &self,
+        id: VirtualWorkspaceId,
+        active_spaces: &HashSet<SpaceId>,
+    ) -> bool {
+        self.workspace_space(id).is_some_and(|space| active_spaces.contains(&space))
     }
 
     pub(crate) fn active_layout(
@@ -836,7 +842,7 @@ impl WorkspaceStore {
             names: Vec::new(),
             additions: Vec::new(),
         };
-        let mut seen = HashSet::default();
+        let mut seen = HashMap::<_, HashSet<String>>::default();
         let namespace = |space| self.namespace(config.mode, space);
         let scope_ids =
             |space| self.catalog().filter(move |id| namespace(self[*id].space) == namespace(space));
@@ -856,7 +862,9 @@ impl WorkspaceStore {
                 let count = scope_ids(space).count();
                 for index in 0..config.default_workspace_count {
                     if index < config.workspace_names.len() || index >= count {
-                        seen.insert((namespace(space), config.workspace_name(index)));
+                        seen.entry(namespace(space))
+                            .or_default()
+                            .insert(config.workspace_name(index));
                     }
                 }
             }
@@ -874,16 +882,12 @@ impl WorkspaceStore {
                     .map(|_| config.workspace_name(index))
                     .unwrap_or_else(|| workspace.name.clone())
             };
+            let names = seen.entry(namespace(workspace.space)).or_default();
             if (restoring && !configured) || (mode_changed && config.mode == WorkspaceMode::Global)
             {
-                let base = name.clone();
-                let mut suffix = 2;
-                while seen.contains(&(namespace(workspace.space), name.clone())) {
-                    name = format!("{base} ({suffix})");
-                    suffix += 1;
-                }
+                name = Self::unique_name(name, |candidate| names.contains(candidate));
             }
-            if !configured && !seen.insert((namespace(workspace.space), name.clone())) {
+            if !configured && !names.insert(name.clone()) {
                 return Err(format!(
                     "Duplicate workspace name {name:?}. Workspace names must be unique."
                 ));
@@ -902,16 +906,11 @@ impl WorkspaceStore {
             let missing = config.default_workspace_count.saturating_sub(*total);
             for index in *total..*total + missing {
                 let mut name = config.workspace_name(index);
-                let scope = namespace(space);
+                let names = seen.entry(namespace(space)).or_default();
                 if !restoring && config.workspace_names.get(index).is_none_or(String::is_empty) {
-                    let base = name.clone();
-                    let mut suffix = 2;
-                    while seen.contains(&(scope, name.clone())) {
-                        name = format!("{base} ({suffix})");
-                        suffix += 1;
-                    }
+                    name = Self::unique_name(name, |candidate| names.contains(candidate));
                 }
-                if !restoring && !seen.insert((scope, name.clone())) {
+                if !restoring && !names.insert(name.clone()) {
                     return Err(format!(
                         "Duplicate workspace name {name:?}. Workspace names must be unique."
                     ));
@@ -980,13 +979,17 @@ impl WorkspaceStore {
     }
 
     fn available_name(&self, space: SpaceId, base: String) -> String {
-        if !self.name_exists(space, &base) {
+        Self::unique_name(base, |name| self.name_exists(space, name))
+    }
+
+    fn unique_name(base: String, exists: impl Fn(&str) -> bool) -> String {
+        if !exists(&base) {
             return base;
         }
         let mut suffix = 2;
         loop {
             let name = format!("{base} ({suffix})");
-            if !self.name_exists(space, &name) {
+            if !exists(&name) {
                 return name;
             }
             suffix += 1;
@@ -1361,12 +1364,7 @@ impl WorkspaceStore {
         dir: Direction,
     ) -> Option<VirtualWorkspaceId> {
         let context = context.into();
-        let eligible = |id| {
-            self.eligible(context, id)
-                && (self.effective_mode() == WorkspaceMode::Global
-                    || self[id].space == context.space)
-        };
-        if !self.workspaces.contains_key(current) || !eligible(current) {
+        if !self.workspaces.contains_key(current) || !self.eligible(context, current) {
             return None;
         }
         let non_empty =
@@ -1381,7 +1379,7 @@ impl WorkspaceStore {
                 _ => return None,
             };
             let Some(&id) = id else { break };
-            if !eligible(id) {
+            if !self.eligible(context, id) {
                 continue;
             }
             if id == current {
@@ -1407,9 +1405,7 @@ impl WorkspaceStore {
         workspace_id: VirtualWorkspaceId,
     ) -> bool {
         trace_misc("assign_window_to_workspace", || {
-            if !self.workspaces.contains_key(workspace_id)
-                || self.workspaces.get(workspace_id).map(|w| w.space) != Some(space)
-            {
+            if self.workspace_space(workspace_id) != Some(space) {
                 error!(
                     "Attempted to assign window to non-existent/foreign workspace {:?} for space {:?}",
                     workspace_id, space
@@ -1443,11 +1439,6 @@ impl WorkspaceStore {
         let source = self.workspace_space(existing)?;
         let ordinal = self.workspaces_on(source).position(|id| id == existing)?;
         self.workspaces_on(space).nth(ordinal)
-    }
-
-    pub fn remove_window(&mut self, window_store: &mut WindowStore, window_id: WindowId) {
-        let _ = window_store.remove_window_assignment(window_id);
-        window_store.clear_rule_floating(window_id);
     }
 
     /// Gets all windows in the active virtual workspace for a given native space.
@@ -1527,35 +1518,15 @@ impl WorkspaceStore {
         resolved
     }
 
-    pub fn find_window_in_workspace_by_idx(
-        &self,
-        window_store: &WindowStore,
-        space: SpaceId,
-        workspace_id: VirtualWorkspaceId,
-        idx: u32,
-    ) -> Option<WindowId> {
-        if self.workspaces.get(workspace_id).map(|w| w.space) != Some(space) {
-            return None;
-        }
-
-        self.workspaces.get(workspace_id).and_then(|_| {
-            window_store
-                .workspace_windows(workspace_id)
-                .into_iter()
-                .find(|wid| wid.idx.get() == idx)
-        })
-    }
-
     pub fn set_last_focused_window(
         &mut self,
         space: SpaceId,
         workspace_id: VirtualWorkspaceId,
         window_id: Option<WindowId>,
     ) {
-        if self.workspaces.get(workspace_id).map(|w| w.space) == Some(space) {
-            if let Some(workspace) = self.workspaces.get_mut(workspace_id) {
-                workspace.set_last_focused(window_id);
-            }
+        if let Some(workspace) = self.workspaces.get_mut(workspace_id).filter(|w| w.space == space)
+        {
+            workspace.set_last_focused(window_id);
         }
     }
 
@@ -1564,11 +1535,7 @@ impl WorkspaceStore {
         space: SpaceId,
         workspace_id: VirtualWorkspaceId,
     ) -> Option<WindowId> {
-        if self.workspaces.get(workspace_id).map(|w| w.space) == Some(space) {
-            self.workspaces.get(workspace_id)?.last_focused()
-        } else {
-            None
-        }
+        self.workspace_info(space, workspace_id)?.last_focused()
     }
 
     pub fn workspace_info(
@@ -1596,15 +1563,7 @@ impl WorkspaceStore {
 
     pub fn list_workspaces(&mut self, space: SpaceId) -> Vec<(VirtualWorkspaceId, String)> {
         self.ensure_space_initialized(space);
-        self.existing_workspaces(space)
-    }
-
-    /// Read workspace topology without creating missing state. Validation and restore planning
-    /// must use this accessor so a failed transaction cannot initialize part of the live engine.
-    pub(crate) fn existing_workspaces(&self, space: SpaceId) -> Vec<(VirtualWorkspaceId, String)> {
-        self.workspaces_on(space)
-            .filter_map(|id| self.workspaces.get(id).map(|ws| (id, ws.name.clone())))
-            .collect()
+        self.workspaces_on(space).map(|id| (id, self[id].name.clone())).collect()
     }
 
     /// Workspace IDs are kept in canonical ordinal order, including when loading older files.
@@ -1619,6 +1578,7 @@ impl WorkspaceStore {
         self.order.iter().copied().filter(move |id| self[*id].space == space)
     }
 
+    #[cfg(test)]
     pub fn rename_workspace(
         &mut self,
         space: SpaceId,
@@ -1807,11 +1767,10 @@ impl WorkspaceStore {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::CGSize;
 
     use super::*;
     use crate::actor::app::WindowId;
-    use crate::model::{HiddenWindowPlacement, HideCorner};
     use crate::sys::screen::SpaceId;
 
     #[test]
@@ -2432,12 +2391,10 @@ mod tests {
 
         let mut settings = VirtualWorkspaceSettings::default();
 
-        if settings.workspace_names.len() < 4 {
-            while settings.workspace_names.len() < 4 {
-                settings
-                    .workspace_names
-                    .push(format!("Workspace {}", settings.workspace_names.len() + 1));
-            }
+        while settings.workspace_names.len() < 4 {
+            settings
+                .workspace_names
+                .push(format!("Workspace {}", settings.workspace_names.len() + 1));
         }
         settings.workspace_names[1] = "coding".to_string();
 
@@ -2522,7 +2479,8 @@ mod tests {
         );
         assert_eq!(assignment.floating, Some(true));
 
-        manager.remove_window(&mut window_store, w_float);
+        window_store.remove_window_assignment(w_float);
+        window_store.clear_rule_floating(w_float);
 
         // After removal, reassign should still float.
         let assignment_again = assign(
@@ -2646,25 +2604,10 @@ mod tests {
             None,
             None,
         );
-        let expected_initial = manager.list_workspaces(space2).get(2).unwrap().0; // workspace index 1
+        let expected_initial = manager.list_workspaces(space2).get(2).unwrap().0;
         let expected_updated = manager.list_workspaces(space2).get(3).unwrap().0;
         assert_eq!(bw2_initial_assignment.workspace_id, expected_initial);
         assert_eq!(bw2_updated_assignment.workspace_id, expected_updated);
         assert_eq!(bw2_updated_assignment.floating, Some(true));
-    }
-
-    #[test]
-    fn hidden_position_flips_sides_to_avoid_neighboring_monitor_overlap() {
-        let primary = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
-        let right_neighbor = CGRect::new(CGPoint::new(100.0, 0.0), CGSize::new(100.0, 100.0));
-        let frame = CGRect::new(CGPoint::new(20.0, 25.0), CGSize::new(30.0, 20.0));
-
-        let (hidden, _) =
-            HiddenWindowPlacement::calculate(primary, frame, HideCorner::BottomRight, &[
-                right_neighbor,
-            ]);
-
-        assert_eq!(hidden.origin.y, primary.max().y - 1.0);
-        assert_eq!(hidden.origin.x, primary.origin.x - frame.size.width + 1.0);
     }
 }

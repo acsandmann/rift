@@ -64,7 +64,7 @@ pub(crate) use crate::layout_engine::WorkspaceDropRequest as OverviewDrop;
 use crate::layout_engine::{self as layout, Direction, LayoutEngine, LayoutEvent};
 use crate::model::WindowStore;
 use crate::model::app_rules::{AppRuleFrame, AppRulePlacement, AppRuleResize};
-use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
+use crate::model::broadcast::{BroadcastEvent, BroadcastSender};
 use crate::model::space_activation::{SpaceActivationConfig, SpaceActivationPolicy};
 use crate::model::tx_store::{TransactionId, WindowTxStore};
 use crate::model::window_store::NativeFullscreenTransition;
@@ -3376,7 +3376,7 @@ impl Reactor {
             return;
         };
         let workspace_name = &engine.workspaces()[workspace].name;
-        let workspace_id = protocol_workspace_id(workspace);
+        let workspace_id = workspace.protocol_id();
         let display_uuid = self
             .display_uuid_for_space(space)
             .or_else(|| engine.display_uuid_for_space(space).map(str::to_owned));
@@ -3435,7 +3435,7 @@ impl Reactor {
 
             let event = BroadcastEvent::WindowTitleChanged {
                 window_id: window_id.into(),
-                workspace_id: protocol_workspace_id(workspace_id),
+                workspace_id: workspace_id.protocol_id(),
                 workspace_index,
                 workspace_name,
                 previous_title,
@@ -3464,7 +3464,7 @@ impl Reactor {
 
             let event = BroadcastEvent::FocusedWindowChanged {
                 window_id: window_id.into(),
-                workspace_id: protocol_workspace_id(workspace_id),
+                workspace_id: workspace_id.protocol_id(),
                 workspace_index,
                 workspace_name,
                 space_id: space.get(),
@@ -3494,7 +3494,7 @@ impl Reactor {
                 .layout_engine
                 .workspace_name(space, workspace_id)
                 .unwrap_or_else(|| format!("Workspace {:?}", workspace_id));
-            let workspace_id = protocol_workspace_id(workspace_id);
+            let workspace_id = workspace_id.protocol_id();
             let space_id = space.get();
             let display_uuid = self.display_uuid_for_space(space);
             let event = match kind {

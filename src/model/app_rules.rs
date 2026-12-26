@@ -236,10 +236,12 @@ impl AppRuleEngine {
             })
     }
 
+    #[cfg(test)]
     pub fn evaluate(&self, context: WindowRuleContext<'_>) -> Option<AppRuleDecision> {
         self.evaluate_observation(context, false, || None)
     }
 
+    #[cfg(test)]
     pub fn evaluate_for_title_change(
         &self,
         context: WindowRuleContext<'_>,

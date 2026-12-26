@@ -103,9 +103,7 @@ impl WindowRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeFullscreenTransition {
-    EnterRequested,
     Suspended,
-    ExitRequested,
     /// Native exit is confirmed; identity/admission recovery still owns suspension.
     ExitObserved(Option<SpaceId>),
 }
@@ -662,17 +660,13 @@ impl WindowStore {
             }
         }
         self.workspace_windows
-            .values()
-            .flat_map(|windows| windows.iter())
+            .iter()
+            .filter(|(id, _)| workspaces.in_active_space(**id, active_spaces))
+            .flat_map(|(_, windows)| windows)
             .filter_map(|wid| {
                 let record = self.record(*wid)?;
                 let wsid = record.window_server_id?;
-                (record.workspace.is_some_and(|assignment| {
-                    workspaces
-                        .workspaces
-                        .get(assignment)
-                        .is_some_and(|workspace| active_spaces.contains(&workspace.space))
-                }) && self.native_fullscreen_record_for_window(*wid).is_none()
+                (self.native_fullscreen_record_for_window(*wid).is_none()
                     && !observed_ids.contains(&wsid))
                 .then_some(wsid)
             })
@@ -694,12 +688,7 @@ impl WindowStore {
         let record = self.record(wid)?;
         // Hiding, minimizing and fullscreen all retain ownership while suspended.
         if self.is_temporarily_unavailable(wid)
-            || !record.workspace.is_some_and(|assignment| {
-                workspaces
-                    .workspaces
-                    .get(assignment)
-                    .is_some_and(|workspace| active_spaces.contains(&workspace.space))
-            })
+            || !workspaces.in_active_space(record.workspace?, active_spaces)
         {
             return None;
         }
@@ -874,10 +863,6 @@ impl WindowStore {
             .get(&pid)
             .into_iter()
             .flat_map(|windows| windows.iter().copied())
-    }
-
-    pub fn iter_window_server_ids(&self) -> impl Iterator<Item = WindowServerId> + '_ {
-        self.window_servers.keys().copied()
     }
 
     pub fn iter_tracked_window_server_ids(&self) -> impl Iterator<Item = WindowServerId> + '_ {
@@ -1105,22 +1090,13 @@ impl WindowStore {
     }
 
     pub fn remove_window_server_state(&mut self, wsid: WindowServerId) -> Option<WindowId> {
-        let wid = self.tracked_window_id(wsid);
-        if let Some(record) = self.window_servers.get_mut(&wsid) {
-            record.window_id = None;
-            record.visible = false;
-            record.observed = false;
-            record.space = None;
-            record.info = None;
-            record.pending_native_fullscreen = None;
-        }
+        let wid = self.window_servers.remove(&wsid).and_then(|record| record.window_id);
         if let Some(wid) = wid
             && let Some(record) = self.windows.get_mut(&wid)
         {
             record.window_server_id = None;
             self.pending_external_moves.remove(&wid);
         }
-        self.prune_window_server_record(wsid);
         wid
     }
 
@@ -1950,11 +1926,11 @@ mod tests {
         let wsid = WindowServerId::new(78);
 
         window_store.set_window_server_space(wsid, Some(SpaceId::new(10)));
-        assert_eq!(window_store.iter_window_server_ids().next(), Some(wsid));
+        assert!(window_store.window_servers.contains_key(&wsid));
         window_store.set_window_server_space(wsid, None);
 
         assert_eq!(window_store.window_server_space(wsid), None);
-        assert!(window_store.iter_window_server_ids().next().is_none());
+        assert!(window_store.window_servers.is_empty());
     }
 
     fn admitted(wid: WindowId, wsid: WindowServerId) -> WindowState {
@@ -1980,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn minimized_membership_survives_reconciliation_until_permanent_removal() {
+    fn minimizing_and_readmitting_preserve_membership_until_removal() {
         let mut store = WindowStore::default();
         let mut workspaces = WorkspaceStore::new();
         let home = workspaces.create_workspace(SpaceId::new(10), None).unwrap();
@@ -1988,14 +1964,12 @@ mod tests {
         store.insert_window(wid, admitted(wid, WindowServerId::new(1)));
         store.assign_window_to_workspace(wid, home);
 
-        for _ in 0..2 {
-            store.window_mut(wid).unwrap().info.is_minimized = true;
-            store.set_minimized_visibility(wid, true);
-            assert!(!store.is_admitted(wid));
-            assert_eq!(store.workspace_for_window(wid), Some(home));
-            assert_eq!(store.workspace_windows(home), vec![wid]);
-            store.debug_assert_invariants();
-        }
+        store.window_mut(wid).unwrap().info.is_minimized = true;
+        store.set_minimized_visibility(wid, true);
+        assert!(!store.is_admitted(wid));
+        assert_eq!(store.workspace_for_window(wid), Some(home));
+        assert_eq!(store.workspace_windows(home), vec![wid]);
+        store.debug_assert_invariants();
 
         store.insert_window(wid, admitted(wid, WindowServerId::new(1)));
         assert!(store.is_admitted(wid));

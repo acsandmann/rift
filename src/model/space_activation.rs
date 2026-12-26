@@ -16,8 +16,6 @@ pub struct SpaceActivationPolicy {
     enabled_displays: HashSet<String>,
 
     starting_space: Option<SpaceId>,
-
-    pub login_window_active: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -34,8 +32,6 @@ pub struct ToggleSpaceContext {
 
 impl SpaceActivationPolicy {
     pub fn new() -> Self { Self::default() }
-
-    pub fn set_login_window_active(&mut self, active: bool) { self.login_window_active = active; }
 
     /// Note: this emits no events; Reactor should call this and then recompute active spaces.
     pub fn on_spaces_updated(&mut self, cfg: SpaceActivationConfig, screens: &[ScreenInfo]) {
@@ -90,6 +86,7 @@ impl SpaceActivationPolicy {
         }
     }
 
+    #[cfg(test)]
     /// A missing display UUID entry is treated as an unknown display.
     pub fn compute_active_spaces(
         &self,
@@ -127,8 +124,7 @@ impl SpaceActivationPolicy {
         space: SpaceId,
         display_uuid: Option<&str>,
     ) -> bool {
-        if self.login_window_active
-            || (cfg.one_space && Some(space) != self.starting_space)
+        if (cfg.one_space && Some(space) != self.starting_space)
             || self.disabled_spaces.contains(&space)
         {
             return false;
@@ -246,9 +242,6 @@ mod tests {
         let active = policy
             .compute_active_spaces(cfg, &[Some(SpaceId::new(2))], &[Some("display-a".to_string())]);
         assert_eq!(active, vec![Some(SpaceId::new(2))]);
-        policy.set_login_window_active(true);
-        assert_eq!(policy.compute_active_spaces(cfg, &active, &[]), [None]);
-        policy.set_login_window_active(false);
 
         policy.on_spaces_updated(cfg, &[input(1, Some(1), Some("display-a"))]);
         let active = policy
