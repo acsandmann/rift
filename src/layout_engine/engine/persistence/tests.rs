@@ -501,3 +501,45 @@ fn scrolling_checkpoint_preserves_selection_and_viewport_through_readmission() {
         assert_eq!(frames(&mut engine), expected);
     }
 }
+
+#[test]
+fn restore_skips_unused_default_sets_from_missing_native_spaces() {
+    let settings = VirtualWorkspaceSettings {
+        mode: WorkspaceMode::Global,
+        default_workspace_count: 2,
+        workspace_names: vec!["Code".into(), "Web".into()],
+        ..Default::default()
+    };
+    let a = SpaceId::new(1);
+    let b = SpaceId::new(2);
+    let hidden = SpaceId::new(3);
+    let gone = SpaceId::new(4);
+    let other = SpaceId::new(5);
+    let current = [(a, "left"), (b, "right")];
+    let (mut original, windows) = fresh(&settings, &current);
+    let initial: Vec<_> = original.workspaces.catalog().collect();
+    for space in [hidden, gone, other] {
+        original.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
+    }
+    original.workspaces.update_display_count(2);
+    let saved = original.serialize_to_string(&windows);
+    let (mut engine, mut store) = boot(&settings, &saved);
+    // A real customization anywhere in the group protects the entire set.
+    let id = ws(&engine, other, 1);
+    let name = engine.workspaces[id].name.clone();
+    engine.workspaces.workspaces[id].name = "Custom".into();
+    let inventory: Inventory<'_> = &[("left", &[a, hidden]), ("right", &[b])];
+    resolve(&mut engine, &mut store, &current, inventory);
+    assert_eq!(engine.workspaces.catalog().count(), 6);
+    assert_eq!(engine.workspaces[id].name, "Custom");
+
+    let (mut engine, mut store) = boot(&settings, &saved);
+    assert_eq!(engine.workspaces[id].name, name);
+    resolve(&mut engine, &mut store, &current, &[("left", &[a])]);
+    assert_eq!(engine.workspaces.catalog().count(), 8);
+    resolve(&mut engine, &mut store, &current, inventory);
+    assert_eq!(engine.workspaces.workspace_ids(hidden).len(), 2);
+    assert_eq!(engine.workspaces.catalog().count(), 4);
+    assert!(engine.workspaces.catalog().take(2).eq(initial));
+    engine.workspaces.validate_persisted_topology().unwrap();
+}
