@@ -10,7 +10,7 @@ use super::changes::SpaceChange;
 use super::parking_occluders::ParkingOccluders;
 use super::{Changes, Event, Presentation, TransactionId, WorkspaceSwitchOrigin};
 use crate::actor;
-use crate::actor::app::{FrameMode, WindowId, WindowInventoryToken, pid_t};
+use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
 use crate::actor::reactor::Reactor;
 use crate::actor::reactor::animation::AnimationManager;
 use crate::actor::{input, stack_line, wm_controller};
@@ -139,16 +139,15 @@ pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
     pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
     auto_rollback: Option<AutoSwitchRollback>,
-    pub(super) held_parks: HashMap<SpaceId, HeldParks>,
+    pub(super) held_parks: Vec<(SpaceId, HeldParks)>,
 }
 
 /// Writes hiding the workspace a switch left, held until its replacement has
 /// landed so the wallpaper never shows between the two.
-#[derive(Default)]
 pub(super) struct HeldParks {
-    pub(super) reveals: Vec<WindowServerId>,
-    pub(super) parks: Vec<(pid_t, TransactionId, FrameMode, Vec<(WindowId, CGRect)>)>,
-    pub(super) deadline: Option<Instant>,
+    pub(super) reveals: Vec<(WindowServerId, TransactionId)>,
+    pub(super) parks: Vec<(WindowId, CGRect)>,
+    pub(super) deadline: Instant,
 }
 
 impl WorkspaceSwitchManager {

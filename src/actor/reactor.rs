@@ -1055,10 +1055,9 @@ impl Reactor {
         let mut armed_deadline = None;
         loop {
             let deadline = {
-                let reactor = reactor.borrow();
-                let parks = reactor.workspace_switch_manager.held_parks.values();
-                let parks = parks.filter_map(|held| held.deadline);
-                reactor.focus.deadline().into_iter().chain(parks).min()
+                let r = reactor.borrow();
+                let parks = r.workspace_switch_manager.held_parks.iter().map(|(_, h)| h.deadline);
+                r.focus.deadline().into_iter().chain(parks).min()
             };
             if deadline != armed_deadline {
                 timer.set_next_fire(
@@ -1071,9 +1070,10 @@ impl Reactor {
                 biased;
                 _ = &mut timer, if deadline.is_some() => {
                     armed_deadline = None;
+                    let now = Instant::now();
                     let mut reactor = reactor.borrow_mut();
-                    reactor.expire_focus(Instant::now());
-                    reactor.release_parks(Instant::now());
+                    reactor.expire_focus(now);
+                    reactor.release_parks(now);
                     continue;
                 }
                 event = events.recv() => event,
@@ -1440,7 +1440,9 @@ impl Reactor {
         {
             let _ = tx.send(());
         }
-        self.release_parks(Instant::now());
+        if !self.workspace_switch_manager.held_parks.is_empty() {
+            self.release_parks(Instant::now());
+        }
         self.drag_manager.sync_motion_gate();
     }
 
@@ -1480,6 +1482,7 @@ impl Reactor {
                 }
                 let windows = self.windows.iter_windows().map(|(wid, _)| wid).collect();
                 self.cancel_window_presentations(windows);
+                self.workspace_switch_manager.held_parks.clear();
             }
             _ => {}
         }

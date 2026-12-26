@@ -27,8 +27,8 @@ fn app(pid: pid_t) -> WindowId { WindowId::new(pid, 1) }
 /// Switches, then moves the deadline out of reach of a slow machine.
 fn switch(reactor: &mut Reactor, workspace: usize) {
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(workspace));
-    for held in reactor.workspace_switch_manager.held_parks.values_mut() {
-        held.deadline = Some(Instant::now() + Duration::from_secs(3600));
+    for (_, held) in &mut reactor.workspace_switch_manager.held_parks {
+        held.deadline = Instant::now() + Duration::from_secs(3600);
     }
 }
 
@@ -67,7 +67,7 @@ fn a_silent_app_delays_the_parks_only_until_the_deadline() {
     let (mut apps, mut reactor) = one_window_per_workspace(2);
     switch(&mut reactor, 1);
     let _ = writes(&mut apps);
-    let deadline = reactor.workspace_switch_manager.held_parks[&SpaceId::new(1)].deadline.unwrap();
+    let deadline = reactor.workspace_switch_manager.held_parks[0].1.deadline;
     reactor.release_parks(deadline - Duration::from_millis(1));
     assert_eq!(writes(&mut apps), []);
     reactor.release_parks(deadline);
@@ -78,10 +78,12 @@ fn a_silent_app_delays_the_parks_only_until_the_deadline() {
 fn a_new_switch_replaces_the_parks_and_reveals_it_supersedes() {
     let (mut apps, mut reactor) = one_window_per_workspace(3);
     switch(&mut reactor, 1);
+    assert_eq!(writes(&mut apps), [(app(2), true)]);
+    // Returning to workspace 0 before app(2) lands skips rewriting app(1)
+    // (still onscreen) and parks app(2) immediately.
     switch(&mut reactor, 0);
-    assert_eq!(writes(&mut apps), [(app(1), true), (app(2), true)]);
-    ack(&mut reactor, app(1));
     assert_eq!(writes(&mut apps), [(app(2), false)]);
+    assert!(reactor.workspace_switch_manager.held_parks.is_empty());
     ack(&mut reactor, app(2));
 
     switch(&mut reactor, 1);
@@ -89,6 +91,46 @@ fn a_new_switch_replaces_the_parks_and_reveals_it_supersedes() {
     assert_eq!(writes(&mut apps), [(app(2), true), (app(3), true)]);
     ack(&mut reactor, app(3));
     assert_eq!(writes(&mut apps), [(app(1), false), (app(2), false)]);
+}
+
+#[test]
+fn empty_target_mission_control_claims_and_superseded_reveals() {
+    // Switching to an empty workspace parks immediately without holding.
+    let (mut apps, mut reactor) = one_window_per_workspace(1);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    assert_eq!(writes(&mut apps), [(app(1), false)]);
+    assert!(reactor.workspace_switch_manager.held_parks.is_empty());
+
+    // Mission Control drops held parks.
+    let (mut apps, mut reactor) = one_window_per_workspace(2);
+    switch(&mut reactor, 1);
+    let _ = writes(&mut apps);
+    let deadline = reactor.workspace_switch_manager.held_parks[0].1.deadline;
+    reactor.handle_event(Event::MissionControlNativeEntered);
+    reactor.release_parks(deadline);
+    assert_eq!(writes(&mut apps), []);
+
+    // Claimed windows are not parked when reveals land.
+    let (mut apps, mut reactor) = one_window_per_workspace(2);
+    switch(&mut reactor, 1);
+    let _ = writes(&mut apps);
+    let claim = reactor.claim_window(
+        app(1),
+        crate::model::window_store::ClaimOwner(101),
+        rift_protocol::WindowClaimFlags::empty(),
+    );
+    assert_eq!(claim, Ok(()));
+    ack(&mut reactor, app(2));
+    assert_eq!(writes(&mut apps), []);
+
+    // A newer write on a revealed window stops blocking parks.
+    let (mut apps, mut reactor) = one_window_per_workspace(2);
+    switch(&mut reactor, 1);
+    let _ = writes(&mut apps);
+    let id = reactor.test_window_server_id(app(2));
+    reactor.window_tx_store.begin_interactive_resize(id, SCREEN);
+    reactor.release_parks(Instant::now());
+    assert_eq!(writes(&mut apps), [(app(1), false)]);
 }
 
 #[test]
