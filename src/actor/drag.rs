@@ -74,7 +74,8 @@ impl DragMotionPublisher {
         motion
     }
 
-    pub fn wake_queued(&self) -> bool { self.0.wake_queued.load(Ordering::Acquire) }
+    #[cfg(test)]
+    fn wake_queued(&self) -> bool { self.0.wake_queued.load(Ordering::Acquire) }
 }
 
 #[derive(Debug, Clone)]
@@ -167,8 +168,7 @@ impl DragActor {
             return None;
         }
         if let Some(target) = session.target.validated() {
-            return (session.source.tiled || target.intent.action == WindowDropAction::Stack)
-                .then_some(target);
+            return Some(target);
         }
         if !session.source.tiled
             || !matches!(session.target, TargetState::None)
@@ -641,17 +641,6 @@ pub fn resolve_action(zone: DropZone, center: MouseDropAction) -> WindowDropActi
     }
 }
 
-/// Hit-test a cached immutable scene without allocating or sorting.
-pub fn hit_test(
-    scene: &DragScene,
-    point: CGPoint,
-    fraction: f64,
-    center: MouseDropAction,
-    previous: Option<DropIntent>,
-) -> Option<DropIntent> {
-    hit_test_available(scene, point, fraction, center, previous, &[], None, None)
-}
-
 /// Projected scenes include the source for presentation; it is not a relative drop target.
 pub fn hit_test_projected(
     scene: &DragScene,
@@ -753,50 +742,33 @@ fn hit_test_available(
         return None;
     }
 
-    let nearest = scene.targets.iter().enumerate().filter(|(_, target)| {
+    let candidates = scene.targets.iter().filter(|target| {
         Some(target.window) != excluded
             && target.frame.size.width > 0.0
             && target.frame.size.height > 0.0
     });
-    if unavailable.is_empty() {
-        let (_, target) = nearest.min_by(|(a_order, a), (b_order, b)| {
-            distance_to_rect_squared(a.frame, point)
-                .total_cmp(&distance_to_rect_squared(b.frame, point))
-                .then_with(|| a_order.cmp(b_order))
-        })?;
+    let clamped_intent = |target: &DragSceneTarget| {
+        let frame = target.frame;
         let clamped = CGPoint::new(
-            point.x.clamp(
-                target.frame.origin.x,
-                target.frame.origin.x + target.frame.size.width,
-            ),
-            point.y.clamp(
-                target.frame.origin.y,
-                target.frame.origin.y + target.frame.size.height,
-            ),
+            point.x.clamp(frame.origin.x, frame.origin.x + frame.size.width),
+            point.y.clamp(frame.origin.y, frame.origin.y + frame.size.height),
         );
-        return intent_for(target, clamped);
+        intent_for(target, clamped)
+    };
+    let distance = |target: &DragSceneTarget| distance_to_rect_squared(target.frame, point);
+    if unavailable.is_empty() {
+        return candidates
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .and_then(clamped_intent);
     }
-    nearest
-        .filter_map(|(order, target)| {
-            let clamped = CGPoint::new(
-                point.x.clamp(
-                    target.frame.origin.x,
-                    target.frame.origin.x + target.frame.size.width,
-                ),
-                point.y.clamp(
-                    target.frame.origin.y,
-                    target.frame.origin.y + target.frame.size.height,
-                ),
-            );
-            let intent = intent_for(target, clamped)?;
-            (!unavailable.contains(&(intent.window, intent.zone, intent.action))).then_some((
-                distance_to_rect_squared(target.frame, point),
-                order,
-                intent,
-            ))
+    candidates
+        .filter_map(|target| {
+            let intent = clamped_intent(target)?;
+            (!unavailable.contains(&(intent.window, intent.zone, intent.action)))
+                .then(|| (distance(target), intent))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, _, intent)| intent)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, intent)| intent)
 }
 
 fn distance_to_rect_squared(frame: CGRect, point: CGPoint) -> f64 {
@@ -1067,8 +1039,17 @@ mod tests {
     fn overlapping_targets_prefer_scene_order() {
         let visible = w(2);
         let scene = scene_with(vec![target(2, rect()), target(3, rect())]);
-        let intent =
-            hit_test(&scene, point(100.0, 50.0), 0.25, MouseDropAction::Swap, None).unwrap();
+        let intent = hit_test_available(
+            &scene,
+            point(100.0, 50.0),
+            0.25,
+            MouseDropAction::Swap,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(intent.window, visible);
     }
 

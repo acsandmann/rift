@@ -112,7 +112,6 @@ pub struct Input {
     overview_buttons: Cell<u8>,
     mouse_move_last_timestamp: Cell<Option<u64>>,
     mouse_move_min_interval_ticks: Cell<u64>,
-    mouse_location: Cell<CGPoint>,
     horizontal_mouse_warp: Cell<Option<HorizontalMouseWarp>>,
     warp_screens: RefCell<Vec<CGRect>>,
     mouse_focus_publisher: reactor::MouseFocusPublisher,
@@ -144,8 +143,6 @@ struct State {
     hide_count: u32,
     mouse_hides_on_focus: bool,
     focus_follows_mouse_config_enabled: bool,
-    converter: CoordinateConverter,
-    screens: Vec<CGRect>,
     event_processing_enabled: bool,
     focus_follows_mouse_enabled: bool,
     disable_hotkey_active: bool,
@@ -166,8 +163,6 @@ impl Default for State {
             hide_count: 0,
             mouse_hides_on_focus: false,
             focus_follows_mouse_config_enabled: false,
-            converter: CoordinateConverter::default(),
-            screens: Vec::new(),
             event_processing_enabled: false,
             focus_follows_mouse_enabled: true,
             disable_hotkey_active: false,
@@ -237,48 +232,46 @@ impl Input {
         let keyed_disable =
             disable_hotkey.as_ref().is_some_and(|key| !is_modifier_key(key.key_code));
         let hotkeys_enabled = self.hotkeys.borrow().iter().any(|map| !map.is_empty());
-        let mut mask = build_event_mask(
-            // Keyboard launchers must end wake/unlock activation suppression
-            // even when no Rift keyboard bindings are configured.
-            true,
-            hotkeys_enabled || disable_hotkey.is_some(),
-            (state.event_processing_enabled
+        let overview = self.mission_control_active.get();
+        let enabled = state.event_processing_enabled;
+        let warp = enabled && self.horizontal_mouse_warp.get().is_some();
+        let right_drag = enabled
+            && state.mouse_features_enabled
+            && state.mouse_settings.action2 != MouseAction::None;
+        // Keyboard launchers must end wake/unlock suppression even without bindings.
+        let mut mask = (1u64 << CGEventType::KeyDown.0)
+            | (1u64 << CGEventType::LeftMouseDown.0)
+            | (1u64 << CGEventType::LeftMouseUp.0)
+            | (1u64 << CGEventType::RightMouseUp.0);
+        if hotkeys_enabled || disable_hotkey.is_some() {
+            mask |= 1u64 << CGEventType::FlagsChanged.0;
+        }
+        if keyed_disable || (self.activate_on_hotkey_release.get() && hotkeys_enabled) {
+            mask |= 1u64 << CGEventType::KeyUp.0;
+        }
+        if overview
+            || warp
+            || (enabled
                 && (state.mouse_hides_on_focus
-                    || self.horizontal_mouse_warp.get().is_some()
                     || (state.focus_follows_mouse_config_enabled
                         && state.focus_follows_mouse_enabled)))
-                || self.mission_control_active.get(),
-            state.event_processing_enabled && state.mouse_hides_on_focus,
-            keyed_disable || (self.activate_on_hotkey_release.get() && hotkeys_enabled),
-        );
-        mask |= 1u64 << CGEventType::LeftMouseDown.0;
+        {
+            mask |= 1u64 << CGEventType::MouseMoved.0;
+        }
         // AX can acquire a drag before optional input processing is enabled.
-        if state.mouse_features_enabled {
+        if state.mouse_features_enabled || overview || warp {
             mask |= 1u64 << CGEventType::LeftMouseDragged.0;
         }
-        if self.mission_control_active.get() {
-            mask |= (1u64 << CGEventType::LeftMouseDown.0)
-                | (1u64 << CGEventType::LeftMouseUp.0)
-                | (1u64 << CGEventType::LeftMouseDragged.0)
-                | (1u64 << CGEventType::RightMouseDown.0)
-                | (1u64 << CGEventType::RightMouseDragged.0)
-                | (1u64 << CGEventType::RightMouseUp.0)
-                | (1u64 << CGEventType::ScrollWheel.0);
+        if overview || right_drag || (enabled && state.mouse_hides_on_focus) {
+            mask |= 1u64 << CGEventType::RightMouseDown.0;
         }
-        if state.event_processing_enabled && state.mouse_features_enabled {
-            if state.mouse_settings.action1 != MouseAction::None {
-                mask |= 1u64 << CGEventType::LeftMouseDown.0;
-            }
-            if state.mouse_settings.action2 != MouseAction::None {
-                mask |= (1u64 << CGEventType::RightMouseDown.0)
-                    | (1u64 << CGEventType::RightMouseDragged.0);
-            }
+        if overview || right_drag || warp {
+            mask |= 1u64 << CGEventType::RightMouseDragged.0;
         }
-        if state.event_processing_enabled && self.horizontal_mouse_warp.get().is_some() {
-            mask |= (1u64 << CGEventType::LeftMouseDragged.0)
-                | (1u64 << CGEventType::RightMouseDragged.0);
+        if overview {
+            mask |= 1u64 << CGEventType::ScrollWheel.0;
         }
-        if state.gesture_settings.enabled() || self.mission_control_active.get() {
+        if state.gesture_settings.enabled() || overview {
             mask |= gesture::EVENT_MASK;
         }
         mask
@@ -436,7 +429,6 @@ impl Input {
             overview_buttons: Cell::new(0),
             mouse_move_last_timestamp: Cell::new(None),
             mouse_move_min_interval_ticks: Cell::new(mouse_move_min_interval_ticks),
-            mouse_location: Cell::new(CGPoint::new(0.0, 0.0)),
             horizontal_mouse_warp: Cell::new(config.settings.horizontal_mouse_warp),
             warp_screens: RefCell::new(Vec::new()),
             mouse_focus_publisher: reactor::MouseFocusPublisher::default(),
@@ -633,8 +625,7 @@ impl Input {
                     state.hide_mouse();
                 }
             }
-            Request::SpaceStateUpdated(space_state, converter) => {
-                state.screens = space_state.screens.iter().map(|screen| screen.frame).collect();
+            Request::SpaceStateUpdated(space_state, _) => {
                 // ScreenInfo.frame excludes menu bar/Dock areas; cursor edges use raw CG bounds.
                 let mut screens = self.warp_screens.borrow_mut();
                 *screens = space_state
@@ -648,7 +639,6 @@ impl Input {
                     .into_iter()
                     .filter_map(|screen| screen.space.map(|space| (screen.frame, space)))
                     .collect();
-                state.converter = converter;
             }
             Request::SetEventProcessing(enabled) => {
                 if state.captured_button.take().is_some() {
@@ -710,40 +700,36 @@ impl Input {
                     .clone()
                     .and_then(|spec| spec.to_hotkey());
                 *self.disable_hotkey.borrow_mut() = disable_hotkey;
+                let prev_mouse_hides_on_focus = state.mouse_hides_on_focus;
+                let prev_focus_follows_mouse_config_enabled =
+                    state.focus_follows_mouse_config_enabled;
+                state.mouse_hides_on_focus = mouse_hides_on_focus;
+                state.focus_follows_mouse_config_enabled = focus_follows_mouse_config_enabled;
+                let direction = new_config.settings.horizontal_mouse_warp;
+                if self.horizontal_mouse_warp.replace(direction) != direction {
+                    sort_warp_screens(&mut self.warp_screens.borrow_mut(), direction);
+                }
+                state.mouse_features_enabled = mouse_features_enabled;
+                state.mouse_settings = new_config.settings.drag_drop;
+                let prev_active = state.disable_hotkey_active;
+                state.disable_hotkey_active = self
+                    .disable_hotkey
+                    .borrow()
+                    .as_ref()
+                    .map(|target| state.compute_disable_hotkey_active(target))
+                    .unwrap_or(false);
+                if prev_active && !state.disable_hotkey_active {
+                    self.reset_mouse_move_sample_gate();
+                }
+                if prev_focus_follows_mouse_config_enabled
+                    != state.focus_follows_mouse_config_enabled
                 {
-                    let prev_mouse_hides_on_focus = state.mouse_hides_on_focus;
-                    let prev_focus_follows_mouse_config_enabled =
-                        state.focus_follows_mouse_config_enabled;
-                    state.mouse_hides_on_focus = mouse_hides_on_focus;
-                    state.focus_follows_mouse_config_enabled = focus_follows_mouse_config_enabled;
-                    let direction = new_config.settings.horizontal_mouse_warp;
-                    if self.horizontal_mouse_warp.replace(direction) != direction {
-                        sort_warp_screens(&mut self.warp_screens.borrow_mut(), direction);
-                    }
-                    state.mouse_features_enabled = mouse_features_enabled;
-                    state.mouse_settings = new_config.settings.drag_drop;
-                    let prev_active = state.disable_hotkey_active;
-                    state.disable_hotkey_active = self
-                        .disable_hotkey
-                        .borrow()
-                        .as_ref()
-                        .map(|target| state.compute_disable_hotkey_active(target))
-                        .unwrap_or(false);
-                    if prev_active && !state.disable_hotkey_active {
-                        self.reset_mouse_move_sample_gate();
-                    }
-                    if prev_focus_follows_mouse_config_enabled
-                        != state.focus_follows_mouse_config_enabled
-                    {
-                        self.reset_mouse_move_sample_gate();
-                    }
-                    if prev_mouse_hides_on_focus
-                        && !state.mouse_hides_on_focus
-                        && state.hide_count > 0
-                    {
-                        debug!("Showing mouse after disabling mouse_hides_on_focus");
-                        state.show_mouse();
-                    }
+                    self.reset_mouse_move_sample_gate();
+                }
+                if prev_mouse_hides_on_focus && !state.mouse_hides_on_focus && state.hide_count > 0
+                {
+                    debug!("Showing mouse after disabling mouse_hides_on_focus");
+                    state.show_mouse();
                 }
                 should_rebuild_mask = true;
             }
@@ -815,8 +801,7 @@ impl Input {
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         debug!(?flags, "Reconciling pressed keys after an input interruption");
         state.reconcile_after_event_tap_reenabled(flags);
-        drop(state);
-        self.refresh_disable_hotkey_state(&mut self.state.borrow_mut());
+        self.refresh_disable_hotkey_state(&mut state);
     }
 
     fn overview_contains(&self, point: CGPoint) -> bool {
@@ -843,7 +828,6 @@ impl Input {
                     | CGEventType::RightMouseDown
                     | CGEventType::RightMouseUp
                     | CGEventType::RightMouseDragged
-                    | CGEventType::MouseMoved
                     | CGEventType::ScrollWheel
             )
         {
@@ -867,10 +851,6 @@ impl Input {
             if !inside && !captured {
                 if down != 0 {
                     self.send_overview(super::mission_control::Event::Dismiss);
-                } else if event_type == CGEventType::MouseMoved {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::Move(point),
-                    ));
                 }
                 return true;
             }
@@ -971,7 +951,6 @@ impl Input {
                 false
             }
             CGEventType::ScrollWheel => self.native_gesture_forward(event_type, event, proxy),
-            CGEventType::MouseMoved => self.on_mouse_moved(event, CGEvent::location(Some(event))),
             CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => {
                 if self.mission_control_active.get() && event_type == CGEventType::LeftMouseDragged
                 {
@@ -1131,7 +1110,6 @@ impl Input {
         if state.hide_count > 0 {
             state.show_mouse();
         }
-        self.mouse_location.set(loc);
         if self.mission_control_active.get() {
             self.send_overview(super::mission_control::Event::Input(
                 super::mission_control::Input::Move(loc),
@@ -1163,14 +1141,10 @@ impl Input {
             // Secondary pointer consumers above do not participate in focus
             // suppression or window resolution.
             drop(state);
-            self.on_mouse_focus(loc);
+            _ = self.mouse_focus_publisher.publish(&self.events_tx, loc);
         }
 
         true
-    }
-
-    fn on_mouse_focus(&self, loc: CGPoint) {
-        _ = self.mouse_focus_publisher.publish(&self.events_tx, loc);
     }
 
     fn maybe_horizontal_mouse_warp(&self, event: &CGEvent) -> Option<CGPoint> {
@@ -1712,34 +1686,6 @@ fn interval_in_ticks(nanoseconds: u64, numer: u32, denom: u32) -> u64 {
     (nanoseconds * u64::from(denom)).div_ceil(u64::from(numer)).max(1)
 }
 
-fn build_event_mask(
-    key_down_enabled: bool,
-    flags_enabled: bool,
-    mouse_move_enabled: bool,
-    buttons_enabled: bool,
-    key_up_enabled: bool,
-) -> CGEventMask {
-    let mut mask = (1u64 << CGEventType::LeftMouseUp.0) | (1u64 << CGEventType::RightMouseUp.0);
-    if buttons_enabled {
-        for ty in [CGEventType::LeftMouseDown, CGEventType::RightMouseDown] {
-            mask |= 1u64 << ty.0;
-        }
-    }
-    if key_up_enabled {
-        mask |= 1u64 << CGEventType::KeyUp.0;
-    }
-    if mouse_move_enabled {
-        mask |= 1u64 << CGEventType::MouseMoved.0;
-    }
-    if key_down_enabled {
-        mask |= 1u64 << CGEventType::KeyDown.0;
-    }
-    if flags_enabled {
-        mask |= 1u64 << CGEventType::FlagsChanged.0;
-    }
-    mask
-}
-
 /// Map `cursor` from its spot in `from` to the same spot in `to`, or `to`'s
 /// center when the cursor is not inside `from`.
 fn relative_point(cursor: Option<CGPoint>, from: Option<CGRect>, to: CGRect) -> CGPoint {
@@ -2089,118 +2035,97 @@ mod tests {
             (true, false, false, false),
         ];
         for (enabled, release_before_open, modifiers_first, modified) in cases {
-            {
-                {
-                    {
-                        let mut config = Config::default();
-                        config.settings.ui.mission_control.activate_on_hotkey_release = enabled;
-                        config.settings.gestures.enabled = false;
-                        config.settings.layout.scrolling.gestures.enabled = false;
-                        config.settings.focus_follows_mouse = false;
-                        config.settings.focus_follows_mouse_disable_hotkey = None;
-                        config.settings.mouse_hides_on_focus = false;
-                        let (events, _) = actor::channel();
-                        let (_, requests) = actor::channel();
-                        let (wm, mut wm_rx) = actor::channel();
-                        let (overview, mut overview_rx) = actor::channel();
-                        config.binding_mode_specs = vec![("default".into(), vec![(
-                            if modified {
-                                "Alt + Ctrl + A".into()
-                            } else {
-                                "A".into()
-                            },
-                            WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll),
-                        )])];
-                        let input = Input::new(
-                            config,
-                            events,
-                            requests,
-                            wm,
-                            Some(overview),
-                            Arc::default(),
-                        );
-                        input.hotkeys_active.set(true);
-                        input.rebuild_binding_maps();
-                        assert_eq!(
-                            input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0) != 0,
-                            enabled
-                        );
-                        let flags = if modified {
-                            CGEventFlags::MaskAlternate | CGEventFlags::MaskControl
-                        } else {
-                            CGEventFlags::empty()
-                        };
-                        let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
-                        CGEvent::set_flags(Some(&key), flags);
-                        assert!(!input.on_event(CGEventType::KeyDown, &key, None));
-                        assert!(matches!(
-                            wm_rx.try_recv().unwrap().1,
-                            WmEvent::Command(WmCommand::Wm(
-                                wm_controller::WmCmd::ShowMissionControlAll
-                            ))
-                        ));
-                        assert!(overview_rx.try_recv().is_err());
-                        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
-                        if !release_before_open {
-                            input.on_request(
-                                Request::SetMissionControlActive(true, Vec::new()),
-                                &recovery,
-                            );
-                        }
-                        // Caps Lock is not a held modifier and must not prevent activation.
-                        let caps = CGEventFlags::MaskAlphaShift;
-                        let modifier = CGEvent::new_keyboard_event(None, 58, false).unwrap();
-                        if modified && modifiers_first {
-                            CGEvent::set_flags(Some(&modifier), CGEventFlags::MaskControl | caps);
-                            input.on_event(CGEventType::FlagsChanged, &modifier, None);
-                            assert!(overview_rx.try_recv().is_err());
-                            CGEvent::set_flags(Some(&modifier), caps);
-                            input.on_event(CGEventType::FlagsChanged, &modifier, None);
-                            assert!(overview_rx.try_recv().is_err());
-                        }
-                        CGEvent::set_flags(
-                            Some(&key),
-                            if modified && !modifiers_first {
-                                flags | caps
-                            } else {
-                                caps
-                            },
-                        );
-                        input.on_event(CGEventType::KeyUp, &key, None);
-                        if modified && !modifiers_first {
-                            assert!(overview_rx.try_recv().is_err());
-                            CGEvent::set_flags(Some(&modifier), CGEventFlags::MaskControl | caps);
-                            input.on_event(CGEventType::FlagsChanged, &modifier, None);
-                            assert!(overview_rx.try_recv().is_err());
-                            CGEvent::set_flags(Some(&modifier), caps);
-                            input.on_event(CGEventType::FlagsChanged, &modifier, None);
-                        }
-                        if release_before_open {
-                            assert!(overview_rx.try_recv().is_err());
-                            input.on_request(
-                                Request::SetMissionControlActive(true, Vec::new()),
-                                &recovery,
-                            );
-                        }
-                        if enabled {
-                            assert!(matches!(
-                                overview_rx
-                                    .try_recv()
-                                    .expect("released overview hotkey must activate its selection")
-                                    .1,
-                                OverviewEvent::Input(OverviewInput::Activate)
-                            ));
-                        }
-                        assert!(overview_rx.try_recv().is_err());
-                        input.on_event(CGEventType::KeyUp, &key, None);
-                        input.on_event(CGEventType::FlagsChanged, &modifier, None);
-                        assert!(
-                            overview_rx.try_recv().is_err(),
-                            "activation must happen at most once"
-                        );
-                    }
-                }
+            let mut config = Config::default();
+            config.settings.ui.mission_control.activate_on_hotkey_release = enabled;
+            config.settings.gestures.enabled = false;
+            config.settings.layout.scrolling.gestures.enabled = false;
+            config.settings.focus_follows_mouse = false;
+            config.settings.focus_follows_mouse_disable_hotkey = None;
+            config.settings.mouse_hides_on_focus = false;
+            let (events, _) = actor::channel();
+            let (_, requests) = actor::channel();
+            let (wm, mut wm_rx) = actor::channel();
+            let (overview, mut overview_rx) = actor::channel();
+            config.binding_mode_specs = vec![("default".into(), vec![(
+                if modified {
+                    "Alt + Ctrl + A".into()
+                } else {
+                    "A".into()
+                },
+                WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll),
+            )])];
+            let input = Input::new(config, events, requests, wm, Some(overview), Arc::default());
+            input.hotkeys_active.set(true);
+            input.rebuild_binding_maps();
+            assert_eq!(
+                input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0) != 0,
+                enabled
+            );
+            let flags = if modified {
+                CGEventFlags::MaskAlternate | CGEventFlags::MaskControl
+            } else {
+                CGEventFlags::empty()
+            };
+            let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+            CGEvent::set_flags(Some(&key), flags);
+            assert!(!input.on_event(CGEventType::KeyDown, &key, None));
+            assert!(matches!(
+                wm_rx.try_recv().unwrap().1,
+                WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
+            ));
+            assert!(overview_rx.try_recv().is_err());
+            let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+            if !release_before_open {
+                input.on_request(Request::SetMissionControlActive(true, Vec::new()), &recovery);
             }
+            // Caps Lock is not a held modifier and must not prevent activation.
+            let caps = CGEventFlags::MaskAlphaShift;
+            let modifier = CGEvent::new_keyboard_event(None, 58, false).unwrap();
+            if modified && modifiers_first {
+                CGEvent::set_flags(Some(&modifier), CGEventFlags::MaskControl | caps);
+                input.on_event(CGEventType::FlagsChanged, &modifier, None);
+                assert!(overview_rx.try_recv().is_err());
+                CGEvent::set_flags(Some(&modifier), caps);
+                input.on_event(CGEventType::FlagsChanged, &modifier, None);
+                assert!(overview_rx.try_recv().is_err());
+            }
+            CGEvent::set_flags(
+                Some(&key),
+                if modified && !modifiers_first {
+                    flags | caps
+                } else {
+                    caps
+                },
+            );
+            input.on_event(CGEventType::KeyUp, &key, None);
+            if modified && !modifiers_first {
+                assert!(overview_rx.try_recv().is_err());
+                CGEvent::set_flags(Some(&modifier), CGEventFlags::MaskControl | caps);
+                input.on_event(CGEventType::FlagsChanged, &modifier, None);
+                assert!(overview_rx.try_recv().is_err());
+                CGEvent::set_flags(Some(&modifier), caps);
+                input.on_event(CGEventType::FlagsChanged, &modifier, None);
+            }
+            if release_before_open {
+                assert!(overview_rx.try_recv().is_err());
+                input.on_request(Request::SetMissionControlActive(true, Vec::new()), &recovery);
+            }
+            if enabled {
+                assert!(matches!(
+                    overview_rx
+                        .try_recv()
+                        .expect("released overview hotkey must activate its selection")
+                        .1,
+                    OverviewEvent::Input(OverviewInput::Activate)
+                ));
+            }
+            assert!(overview_rx.try_recv().is_err());
+            input.on_event(CGEventType::KeyUp, &key, None);
+            input.on_event(CGEventType::FlagsChanged, &modifier, None);
+            assert!(
+                overview_rx.try_recv().is_err(),
+                "activation must happen at most once"
+            );
         }
     }
 

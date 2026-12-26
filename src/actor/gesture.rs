@@ -38,7 +38,7 @@ pub struct Settings {
     scroll: Option<ActionConfig>,
     workspace: Option<ActionConfig>,
     consume: bool,
-    skip_empty: Option<bool>,
+    skip_empty: bool,
     haptic: Option<HapticPattern>,
 }
 impl Settings {
@@ -51,7 +51,7 @@ impl Settings {
         };
         Self {
             consume: g.consume_dock_swipe,
-            skip_empty: Some(g.skip_empty),
+            skip_empty: g.skip_empty,
             haptic: g.haptics_enabled.then_some(g.haptic_pattern),
             workspace: g.enabled.then_some(ActionConfig {
                 fingers: g.fingers.max(1),
@@ -256,7 +256,7 @@ impl Control {
                 space,
                 action,
                 consume: settings.consume,
-                skip_empty: settings.skip_empty,
+                skip_empty: Some(settings.skip_empty),
                 haptic: settings.haptic,
                 started: time,
             },
@@ -440,19 +440,15 @@ impl DeviceSession {
                     if self.owner != Owner::Rift {
                         return;
                     }
-                    let total_x = (x - if c.action.scrolling {
-                        self.claim_x
-                    } else {
-                        0.0
-                    }) * SCROLL_SENSITIVITY
-                        * if c.action.invert { -1.0 } else { 1.0 };
-                    // Compare cumulative travel to the last accepted position:
-                    // sensor wobble stays still, but slow sub-point steps accumulate.
-                    if !c.action.scrolling || (total_x - self.sample.total_x).abs() >= 0.001 {
-                        self.sample.total_x = total_x;
-                    }
-                    self.sample.timestamp = time;
                     if c.action.scrolling {
+                        let total_x = (x - self.claim_x)
+                            * SCROLL_SENSITIVITY
+                            * if c.action.invert { -1.0 } else { 1.0 };
+                        // Accumulate slow motion while filtering sensor wobble.
+                        if (total_x - self.sample.total_x).abs() >= 0.001 {
+                            self.sample.total_x = total_x;
+                        }
+                        self.sample.timestamp = time;
                         control.publish(self.sample);
                     } else if x.abs() >= c.action.threshold {
                         self.blocked = true;
@@ -624,7 +620,7 @@ mod tests {
                 space,
                 action: settings.action_for(candidate.0, candidate.1)?,
                 consume: settings.consume,
-                skip_empty: settings.skip_empty,
+                skip_empty: Some(settings.skip_empty),
                 haptic: settings.haptic,
                 started,
             })
