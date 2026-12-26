@@ -16,7 +16,6 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGError, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
-    kCGWindowLayer, kCGWindowName, kCGWindowOwnerName,
 };
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -110,24 +109,16 @@ pub fn windowserver_quiet_for_us(quiet_us: u64) -> bool {
 }
 
 #[inline]
-fn cf_array_from_ids(ids: &[WindowServerId]) -> CFRetained<CFArray<CFNumber>> {
-    if let [id] = ids {
-        let number = CFNumber::new_i64(id.as_u32() as i64);
+fn cf_number_array<T: Copy>(
+    items: &[T],
+    to_i64: impl Fn(T) -> i64,
+) -> CFRetained<CFArray<CFNumber>> {
+    if let [item] = items {
+        let number = CFNumber::new_i64(to_i64(*item));
         return CFArray::from_retained_objects(std::slice::from_ref(&number));
     }
     let nums: Vec<CFRetained<CFNumber>> =
-        ids.iter().map(|w| CFNumber::new_i64(w.as_u32() as i64)).collect();
-    CFArray::from_retained_objects(&nums)
-}
-
-#[inline]
-fn cf_array_from_u64s(ids: &[u64]) -> CFRetained<CFArray<CFNumber>> {
-    if let [id] = ids {
-        let number = CFNumber::new_i64(*id as i64);
-        return CFArray::from_retained_objects(std::slice::from_ref(&number));
-    }
-    let nums: Vec<CFRetained<CFNumber>> =
-        ids.iter().map(|&id| CFNumber::new_i64(id as i64)).collect();
+        items.iter().map(|&item| CFNumber::new_i64(to_i64(item))).collect();
     CFArray::from_retained_objects(&nums)
 }
 
@@ -140,7 +131,7 @@ impl WindowIterator {
         if ids.is_empty() {
             return None;
         }
-        let cf_numbers = cf_array_from_ids(ids);
+        let cf_numbers = cf_number_array(ids, |w| w.as_u32() as i64);
         Self::new_from_cfarray(CFRetained::as_ptr(&cf_numbers).as_ptr(), 0)
     }
 
@@ -157,9 +148,6 @@ impl WindowIterator {
         }
         let iter = unsafe { SLSWindowQueryResultCopyWindows(query) };
         unsafe { CFRelease(query) };
-        if iter.is_null() {
-            return None;
-        }
         Self::from_owned_iterator(iter)
     }
 
@@ -205,12 +193,7 @@ impl WindowIterator {
     pub fn alpha(&self) -> f32 { unsafe { SLSWindowIteratorGetAlpha(self.iter) } }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn tags(&self) -> u64 { unsafe { SLSWindowIteratorGetTags(self.iter) } }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub fn attributes(&self) -> u64 { unsafe { SLSWindowIteratorGetAttributes(self.iter) } }
 
     #[inline]
     pub fn constraints(&self) -> (CGSize, CGSize) {
@@ -236,7 +219,7 @@ impl WindowIterator {
 }
 
 pub fn window_title(id: WindowServerId) -> Option<(i32, String)> {
-    let ids = cf_array_from_ids(&[id]);
+    let ids = cf_number_array(&[id], |w| w.as_u32() as i64);
     let query = WindowIterator::new_from_cfarray(CFRetained::as_ptr(&ids).as_ptr(), 1)?;
     query.advance()?;
     if query.window_id() != id.as_u32() {
@@ -339,7 +322,7 @@ fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
         }
     }
 
-    let space_array = uses_explicit_spaces.then(|| cf_array_from_u64s(filter.spaces));
+    let space_array = uses_explicit_spaces.then(|| cf_number_array(filter.spaces, |id| id as i64));
     let space_options =
         (!uses_explicit_spaces).then(|| CFNumber::new_i32(filter.space_list_options));
     unsafe {
@@ -366,7 +349,6 @@ fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Copy)]
-#[allow(unused)]
 pub struct WindowServerInfo {
     pub id: WindowServerId,
     pub pid: pid_t,
@@ -401,45 +383,6 @@ impl WindowServerAttributes {
     pub fn ignores_events(self) -> bool { self.tags().contains(SLSWindowTags::IGNORE_FOR_EVENTS) }
 }
 
-/// Global CG on-screen window snapshot.
-///
-/// This is intentionally *not* space-aware and should not be used for ordinary
-/// reactor/spaces reconciliation. Native-space truth comes from the spaces actor
-/// via `space_window_list_for_connection(...)`.
-/// Returns whether Mission Control's Dock-owned layer-18 overlay is still
-/// visible in the global on-screen window list.
-///
-/// This intentionally uses the global CG on-screen snapshot because the signal
-/// we want is the presence of the Dock's Mission Control UI itself, not
-/// ordinary native-space membership.
-pub fn mission_control_dock_overlay_visible() -> bool {
-    #[cfg(test)]
-    if let Some(override_value) =
-        TEST_MISSION_CONTROL_DOCK_OVERLAY_VISIBLE.with(|value| *value.borrow())
-    {
-        return override_value;
-    }
-
-    const MISSION_CONTROL_DOCK_LAYER: i64 = 18;
-
-    get_visible_windows_raw::<CFDictionary<CFString, CFType>>()
-        .iter()
-        .any(|window| {
-            if window.get(unsafe { kCGWindowName }).is_some() {
-                return false;
-            }
-
-            let Some(owner_name) = get_string(&window, unsafe { kCGWindowOwnerName }) else {
-                return false;
-            };
-            if owner_name != "Dock" {
-                return false;
-            }
-
-            get_num(&window, unsafe { kCGWindowLayer }) == Some(MISSION_CONTROL_DOCK_LAYER)
-        })
-}
-
 /// Read tags without treating a failed query as an empty mask.
 pub fn window_tags(id: WindowServerId) -> Option<u64> { Some(WindowIterator::single(id)?.tags()) }
 
@@ -452,7 +395,7 @@ pub fn window_is_sticky(id: WindowServerId) -> bool {
 
 #[cfg(not(test))]
 pub fn window_is_sticky(id: WindowServerId) -> bool {
-    let cf_windows = cf_array_from_ids(&[id]);
+    let cf_windows = cf_number_array(&[id], |w| w.as_u32() as i64);
     let space_list_ref = unsafe {
         SLSCopySpacesForWindows(*G_CONNECTION, 0x7, CFRetained::as_ptr(&cf_windows).as_ptr())
     };
@@ -477,7 +420,7 @@ pub fn window_spaces(id: WindowServerId) -> Vec<crate::sys::screen::SpaceId> {
 
 #[cfg(not(test))]
 pub fn window_spaces(id: WindowServerId) -> Vec<crate::sys::screen::SpaceId> {
-    let cf_windows = cf_array_from_ids(&[id]);
+    let cf_windows = cf_number_array(&[id], |w| w.as_u32() as i64);
     let space_list_ref = unsafe {
         SLSCopySpacesForWindows(*G_CONNECTION, 0x7, CFRetained::as_ptr(&cf_windows).as_ptr())
     };
@@ -558,13 +501,6 @@ fn get_windows_raw<T: Type>(
     }
 }
 
-fn get_visible_windows_raw<T: Type>() -> CFRetained<CFArray<T>> {
-    get_windows_raw(
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
-        kCGNullWindowID,
-    )
-}
-
 #[cfg(test)]
 pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
     ids.iter()
@@ -632,10 +568,6 @@ fn get_num(dict: &CFDictionary<CFString, CFType>, key: &'static CFString) -> Opt
     dict.get(key)?.downcast::<CFNumber>().ok()?.as_i64()
 }
 
-fn get_string(dict: &CFDictionary<CFString, CFType>, key: &'static CFString) -> Option<String> {
-    Some(dict.get(key)?.downcast::<CFString>().ok()?.to_string())
-}
-
 fn is_desktop_background_on(screen_frame: CGRect, layer: i32, frame: CGRect) -> bool {
     layer < 0 && screen_frame.contains(frame.mid())
 }
@@ -651,15 +583,6 @@ fn desktop_psn(
         Err(CGError(-600)) => registered(),
         Err(_) => None,
     }
-}
-
-/// Focus the desktop background of `screen`.
-///
-/// `SLSManagedDisplaysCopyRoleWindows` can misattribute or omit per-display desktop
-/// windows across multiple displays, so query all displays and match by frame,
-/// falling back to Finder's on-screen desktop icon window on `screen`.
-pub fn focus_desktop_window(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> bool {
-    focus_desktop(screen, all_screens, |_| None)
 }
 
 #[cfg(not(test))]
@@ -711,7 +634,9 @@ pub(crate) fn focus_desktop(
         kCGNullWindowID,
     )
     .iter()
-    .filter(|entry| get_num(entry, unsafe { kCGWindowLayer }) == Some(desktop_layer))
+    .filter(|entry| {
+        get_num(entry, unsafe { objc2_core_graphics::kCGWindowLayer }) == Some(desktop_layer)
+    })
     .filter_map(|entry| get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber }))
     .find_map(focus)
     .is_some()
@@ -799,14 +724,10 @@ fn window_info_from_query(query: &WindowIterator) -> Option<WindowServerInfo> {
     })
 }
 
-#[cfg(test)]
-thread_local! {
-    static TEST_MISSION_CONTROL_DOCK_OVERLAY_VISIBLE: RefCell<Option<bool>> = const { RefCell::new(None) };
-}
-
 /// Find the topmost window at `point`, or the next window below
 /// `below_window_id` when given. Returns `(window_id, owner_connection_id)`,
 /// or `None` when no window is found.
+#[cfg(not(test))]
 fn find_window_at_point(point: &mut CGPoint, below_window_id: Option<u32>) -> Option<(u32, i32)> {
     let mut window_point = CGPoint { x: 0.0, y: 0.0 };
     let (mut wid, mut wcid) = (0u32, 0i32);
@@ -832,10 +753,12 @@ fn find_window_at_point(point: &mut CGPoint, below_window_id: Option<u32>) -> Op
     (wid != 0).then_some((wid, wcid))
 }
 
+#[cfg(not(test))]
 fn is_own_window(cid: i32) -> bool { *G_CONNECTION == cid }
 
 /// Settings is Rift's only document window; its sheets are modal windows.
 /// Floating surfaces (menus/popovers) and compositor overlays are not targets.
+#[cfg(not(test))]
 fn is_ignored_own_window(wid: u32, cid: i32) -> bool {
     if !is_own_window(cid) {
         return false;
@@ -858,29 +781,6 @@ pub fn get_window_at_point(mut point: CGPoint) -> Option<WindowServerId> {
         (wid, cid) = find_window_at_point(&mut point, Some(wid))?;
     }
     Some(WindowServerId(wid))
-}
-
-/// Returns `true` if an application window at normal level or above
-/// occludes the given screen point.
-///
-/// Walks down the window stack at `point`, skipping Rift-owned surfaces except
-/// Settings and its sheets. Desktop/wallpaper windows sit well below
-/// `NSNormalWindowLevel` and are not considered occluders.
-pub fn is_point_occluded_by_external_window(mut point: CGPoint) -> bool {
-    use objc2_app_kit::NSNormalWindowLevel;
-
-    let mut hit = find_window_at_point(&mut point, None);
-
-    // Skip other Rift surfaces without looking through Settings or its sheets.
-    while let Some((wid, cid)) = hit {
-        if !is_ignored_own_window(wid, cid) {
-            let level = window_level(wid).unwrap_or(NSWindowLevel::MIN);
-            return level >= NSNormalWindowLevel;
-        }
-        hit = find_window_at_point(&mut point, Some(wid));
-    }
-
-    false
 }
 
 /// In tests, only what a test set so results never depend on the live cursor.
@@ -917,11 +817,6 @@ pub fn window_sub_level(wid: u32) -> c_int {
     unsafe { mach_get_window_sub_level(wid) }
 }
 
-/// Returns the typed Skylight tags exposed by a window-query iterator.
-fn iterator_window_tags(iterator: *mut CFType) -> SLSWindowTags {
-    SLSWindowTags::from_bits_retain(unsafe { SLSWindowIteratorGetTags(iterator) })
-}
-
 /// Returns whether the tags describe a document or floating app window.
 fn tags_match_app_window_role(tags: SLSWindowTags) -> bool {
     tags.contains(SLSWindowTags::DOCUMENT) || tags.contains(SLSWindowTags::FLOATING)
@@ -929,13 +824,9 @@ fn tags_match_app_window_role(tags: SLSWindowTags) -> bool {
 
 /// Returns whether the iterator points at a top-level application window.
 #[cfg_attr(test, allow(dead_code))]
-fn iterator_window_suitable(iterator: *mut CFType) -> bool {
-    let tags = iterator_window_tags(iterator);
-    let parent_wid = unsafe { SLSWindowIteratorGetParentID(iterator) };
-
-    // Previous Rust filter also required attribute/high-bit hints plus
-    // ATTACHED, IGNORES_CYCLE, and DOCUMENT or (FLOATING && MODAL).
-    parent_wid == 0 && tags_match_app_window_role(tags)
+fn iterator_window_suitable(iterator: &WindowIterator) -> bool {
+    iterator.parent_id() == 0
+        && tags_match_app_window_role(SLSWindowTags::from_bits_retain(iterator.tags()))
 }
 
 // credit to yabai
@@ -984,7 +875,7 @@ pub fn try_space_window_list_for_connection(
         );
     }
 
-    let cf_space_array = cf_array_from_u64s(spaces);
+    let cf_space_array = cf_number_array(spaces, |id| id as i64);
 
     let mut set_tags: u64 = 0;
     let mut clear_tags: u64 = 0;
@@ -1018,15 +909,8 @@ pub fn try_space_window_list_for_connection(
     let mut windows = Vec::with_capacity(expected as usize);
 
     while iterator.advance().is_some() {
-        let tags = iterator_window_tags(iterator.iter);
-        let parent_id = iterator.parent_id();
-        let wid = iterator.window_id();
-        // Previous Rust path also checked level, attributes, and
-        // fullscreen/minimized tag hints before accepting the window.
-        let is_candidate = parent_id == 0 && tags_match_app_window_role(tags);
-
-        if is_candidate {
-            windows.push(wid);
+        if iterator_window_suitable(&iterator) {
+            windows.push(iterator.window_id());
         }
     }
 
@@ -1071,7 +955,7 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
         Some((
             window.window_id(),
             window.parent_id(),
-            iterator_window_tags(window.iter),
+            SLSWindowTags::from_bits_retain(window.tags()),
             window.level(),
         ))
     }))?;
@@ -1154,14 +1038,10 @@ pub fn app_window_suitability(id: WindowServerId) -> Option<bool> {
     let query = WindowIterator::new(&[id])?;
 
     if query.count() > 0 && query.advance().is_some() {
-        Some(iterator_window_suitable(query.iter))
+        Some(iterator_window_suitable(&query))
     } else {
         Some(false)
     }
-}
-
-pub fn app_window_suitable(id: WindowServerId) -> bool {
-    app_window_suitability(id).unwrap_or(false)
 }
 
 /// In tests, a Space's kind is read off its id: below 0x400000000 a user desktop,
@@ -1240,13 +1120,6 @@ pub fn allow_hide_mouse() -> Result<(), CGError> {
             CFRetained::<CFBoolean>::as_ptr(&value).as_ptr() as *mut CFType,
         )
     })
-}
-
-// fast space switching with no animations
-// credit: https://gist.github.com/amaanq/6991c7054b6c9816fafa9e29814b1509
-#[allow(unsafe_op_in_unsafe_fn)]
-pub unsafe fn switch_space(direction: crate::layout_engine::Direction) {
-    unsafe { crate::sys::space_switch::switch_space(direction) };
 }
 
 #[cfg(test)]

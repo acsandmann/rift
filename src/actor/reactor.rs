@@ -2551,7 +2551,7 @@ impl Reactor {
                 return Ok(());
             }
             Event::Command(Command::Reactor(ReactorCommand::SwitchSpace(direction))) => {
-                unsafe { window_server::switch_space(direction) };
+                unsafe { crate::sys::space_switch::switch_space(direction) };
                 return Ok(());
             }
             Event::Command(Command::Reactor(ReactorCommand::ToggleSpaceActivated)) => {

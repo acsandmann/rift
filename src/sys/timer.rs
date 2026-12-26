@@ -1,89 +1,4 @@
-//! Timer functionality using CFRunLoopTimer that integrates with the async executor.
-//!
-//! This module provides async timer functionality that works seamlessly with the
-//! CFRunLoop-based async executor. Timers can be used for delays, timeouts, periodic
-//! tasks, and other time-based operations in async code.
-//!
-//! # Examples
-//!
-//! ## Basic Sleep
-//!
-//! ```rust
-//! use std::time::Duration;
-//! use rift_wm::sys::timer::Timer;
-//! use rift_wm::sys::executor::Executor;
-//!
-//! Executor::run(async {
-//!     println!("Starting...");
-//!     Timer::sleep(Duration::from_millis(100)).await;
-//!     println!("Done after 100ms!");
-//! });
-//! ```
-//!
-//! ## Timeout Pattern
-//!
-//! ```rust
-//! use std::time::Duration;
-//! use rift_wm::sys::timer::Timer;
-//!
-//! async fn with_timeout() {
-//!     let timeout = Timer::sleep(Duration::from_secs(5));
-//!     let operation = some_long_operation();
-//!
-//!     // In real code, you might use tokio::select! or similar
-//!     timeout.await;
-//!     println!("Operation timed out!");
-//! }
-//!
-//! async fn some_long_operation() {
-//!     Timer::sleep(Duration::from_secs(10)).await;
-//! }
-//! ```
-//!
-//! ## Repeating Timer
-//!
-//! ```rust
-//! use std::time::Duration;
-//! use rift_wm::sys::timer::Timer;
-//!
-//! async fn monitoring_loop() {
-//!     let mut monitor = Timer::repeating(
-//!         Duration::from_millis(0),   // start immediately
-//!         Duration::from_millis(1000) // check every second
-//!     );
-//!
-//!     let mut check = 1;
-//!     while let Some(_) = monitor.next().await {
-//!         println!("System check #{}", check);
-//!         check += 1;
-//!
-//!         // Early termination based on condition
-//!         if should_stop() {
-//!             monitor.cancel();
-//!         }
-//!     }
-//! }
-//!
-//! fn should_stop() -> bool { false }
-//! ```
-//!
-//! ## Timer Cancellation
-//!
-//! ```rust
-//! use std::time::Duration;
-//! use rift_wm::sys::timer::Timer;
-//!
-//! async fn cancellable_operation() {
-//!     let timer = Timer::sleep(Duration::from_secs(10));
-//!
-//!     // Cancel the timer early
-//!     timer.cancel();
-//!
-//!     // This will complete immediately since timer was cancelled
-//!     timer.await;
-//!     println!("Timer was cancelled!");
-//! }
-//! ```
+//! Async timer backed by `CFRunLoopTimer`.
 
 use std::ffi::c_void;
 use std::future::Future;
@@ -99,35 +14,7 @@ use objc2_core_foundation::{
 use parking_lot::Mutex;
 use tokio_stream::Stream;
 
-/// A timer that can be awaited in async code.
-///
-/// This timer integrates with the CFRunLoop-based async executor and provides
-/// a way to schedule delayed execution. Timers are created using either
-/// [`Timer::sleep`] for simple delays or [`Timer::new`] for more control.
-///
-/// # Thread Safety
-///
-/// Timers are installed on the RunLoop of the thread where they are created.
-/// The RunLoop must be running for the timer to fire.
-///
-/// Timers are thread-safe and can be safely shared between threads.
-///
-/// # Examples
-///
-/// ```rust
-/// use std::time::Duration;
-/// use rift_wm::sys::timer::Timer;
-///
-/// async fn example() {
-///     // Simple delay
-///     Timer::sleep(Duration::from_millis(100)).await;
-///
-///     // Timer that can be cancelled
-///     let timer = Timer::sleep(Duration::from_secs(5));
-///     timer.cancel(); // Cancel early
-///     timer.await;    // Completes immediately
-/// }
-/// ```
+/// Async timer installed on the creating thread's `CFRunLoop`.
 pub struct Timer {
     inner: Arc<Mutex<TimerState>>,
 }
@@ -145,18 +32,9 @@ enum TimerStatus {
 }
 
 impl Timer {
-    /// Creates a new timer that will fire after the specified duration.
-    ///
-    /// This is the most common way to create a timer for simple delays.
-    /// The returned `Timer` can be awaited to suspend execution until the timer fires.
-    ///
-    /// # Thread Safety
-    ///
-    /// This method is safe to call from any thread, but the timer will be added
-    /// to the current thread's run loop.
     pub fn sleep(duration: Duration) -> Self {
         let fire_time = CFAbsoluteTimeGetCurrent() + duration.as_secs_f64();
-        Self::new(fire_time, 0.0) // 0.0 interval means fire once
+        Self::new(fire_time, 0.0)
     }
 
     /// Creates a repeating timer that fires at regular intervals.
@@ -184,9 +62,6 @@ impl Timer {
     }
 
     /// Creates a new timer that fires at the specified absolute time.
-    ///
-    /// This is a lower-level method for creating timers with precise timing control.
-    /// For simple delays, prefer [`Timer::sleep`] instead.
     ///
     /// # Arguments
     ///
@@ -262,7 +137,6 @@ impl Timer {
         }
         .expect("Failed to create CFRunLoopTimer");
 
-        // Add timer to current run loop
         let current_loop = CFRunLoop::current().expect("Failed to get current run loop");
         current_loop.add_timer(Some(&cf_timer), unsafe { kCFRunLoopCommonModes });
 

@@ -1,5 +1,3 @@
-#![allow(non_camel_case_types)]
-
 // based on https://github.com/koekeishiya/yabai/commit/6f9006dd957100ec13096d187a8865e85a164a9b#r148091577
 // seems like macOS Sequoia does not send destroyed events from windows that are before the process is created
 
@@ -9,14 +7,15 @@ use std::ffi::c_void;
 
 use cgs::compositor::G_CONNECTION;
 use once_cell::sync::Lazy;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use tracing::{debug, trace, warn};
 
 use super::skylight::{
     CGSEventType, SLSRegisterConnectionNotifyProc, SLSRequestNotificationsForWindows, cid_t,
 };
 use crate::actor;
-use crate::common::collections::{HashMap, HashSet};
+use crate::common::collections::HashMap;
+use crate::sys::cg_ok;
 use crate::sys::skylight::KnownCGSEvent;
 
 type Wid = u32;
@@ -26,12 +25,7 @@ type Sid = u64;
 pub struct EventData {
     pub event_type: CGSEventType,
     pub window_id: Option<Wid>,
-    pub window_ids: Option<Vec<Wid>>,
     pub space_id: Option<Sid>,
-    pub connection_id: Option<u32>,
-    pub count: Option<u32>,
-    pub payload: Option<Vec<u8>>,
-    pub len: usize,
 }
 
 /// One channel carries every subscribed event type; `EventData::event_type` tells them apart.
@@ -43,11 +37,8 @@ static EVENT_CHANNEL: Lazy<(
     (tx, Mutex::new(Some(rx)))
 });
 
-static REGISTERED_EVENTS: Lazy<Mutex<HashSet<CGSEventType>>> =
-    Lazy::new(|| Mutex::new(HashSet::default()));
-
-static CALLBACK_CTXS: Lazy<RwLock<HashMap<CGSEventType, Box<CallbackContext>>>> =
-    Lazy::new(|| RwLock::new(HashMap::default()));
+static CALLBACK_CTXS: Lazy<Mutex<HashMap<CGSEventType, Box<CallbackContext>>>> =
+    Lazy::new(|| Mutex::new(HashMap::default()));
 
 struct CallbackContext {
     event_type: CGSEventType,
@@ -55,31 +46,24 @@ struct CallbackContext {
 }
 
 pub fn init(event: CGSEventType) -> i32 {
-    if REGISTERED_EVENTS.lock().contains(&event) {
+    let mut callback_ctxs = CALLBACK_CTXS.lock();
+    if callback_ctxs.contains_key(&event) {
         debug!("Event {} already registered, skipping", event);
         return 1;
     }
 
-    let tx = EVENT_CHANNEL.0.clone();
-
-    let mut callback_ctxs = CALLBACK_CTXS.write();
-    let callback_ctx = callback_ctxs.entry(event).or_insert_with(|| {
-        Box::new(CallbackContext {
-            event_type: event,
-            sender: tx.clone(),
-        })
+    let mut callback_ctx = Box::new(CallbackContext {
+        event_type: event,
+        sender: EVENT_CHANNEL.0.clone(),
     });
-    callback_ctx.sender = tx;
-
     let raw: u32 = event.into();
-    let callback_ctx_ptr = (&mut **callback_ctx as *mut CallbackContext).cast::<c_void>();
+    let callback_ctx_ptr = (&mut *callback_ctx as *mut CallbackContext).cast::<c_void>();
     let res = unsafe {
         SLSRegisterConnectionNotifyProc(*G_CONNECTION, connection_callback, raw, callback_ctx_ptr)
     };
 
     if res == 0 {
-        let mut registered = REGISTERED_EVENTS.lock();
-        registered.insert(event);
+        callback_ctxs.insert(event, callback_ctx);
         debug!("registered {} (raw={}) callback, res={}", event, raw, res);
     } else {
         warn!("failed to register event {} (raw={}), res={}", event, raw, res);
@@ -92,11 +76,18 @@ pub fn init(event: CGSEventType) -> i32 {
 pub fn take_receiver() -> Option<actor::Receiver<EventData>> { EVENT_CHANNEL.1.lock().take() }
 
 pub fn update_window_notifications(window_ids: &[u32]) {
-    unsafe {
-        let _ = SLSRequestNotificationsForWindows(
+    let err = unsafe {
+        SLSRequestNotificationsForWindows(
             *G_CONNECTION,
             window_ids.as_ptr(),
             window_ids.len() as i32,
+        )
+    };
+    if let Err(err) = cg_ok(objc2_core_graphics::CGError(err)) {
+        warn!(
+            count = window_ids.len(),
+            ?err,
+            "SLSRequestNotificationsForWindows failed"
         );
     }
 }
@@ -108,12 +99,6 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_ne_bytes(*bytes.get(offset..)?.first_chunk()?))
-}
-
-fn read_u32s(bytes: &[u8], offset: usize, count: usize) -> Option<Vec<u32>> {
-    let byte_count = count.checked_mul(size_of::<u32>())?;
-    let fields = bytes.get(offset..)?.get(..byte_count)?.as_chunks::<4>().0;
-    Some(fields.iter().copied().map(u32::from_ne_bytes).collect())
 }
 
 extern "C" fn connection_callback(
@@ -139,10 +124,7 @@ extern "C" fn connection_callback(
     };
 
     let mut window_id = None;
-    let mut window_ids = None;
     let mut space_id = None;
-    let mut connection_id = None;
-    let mut count = None;
 
     match kind {
         CGSEventType::Known(KnownCGSEvent::SpaceWindowDestroyed)
@@ -169,41 +151,6 @@ extern "C" fn connection_callback(
             }
         }
 
-        CGSEventType::Known(KnownCGSEvent::SpaceWindowBatchReassociated) => {
-            if let Some(sid) = read_u64(bytes, 0) {
-                space_id = Some(sid);
-            } else {
-                warn!("Skylight event {kind} payload too short for space id (len={len})");
-            }
-
-            match read_u32(bytes, std::mem::size_of::<u64>()) {
-                Some(n) => {
-                    count = Some(n);
-                    let expected = n as usize;
-                    let off = std::mem::size_of::<u64>() + std::mem::size_of::<u32>();
-                    match read_u32s(bytes, off, expected) {
-                        Some(ids) => {
-                            if let Some(first) = ids.first().copied() {
-                                window_id = Some(first);
-                            }
-                            window_ids = Some(ids);
-                        }
-                        None if expected == 0 => {
-                            window_ids = Some(Vec::new());
-                        }
-                        None => {
-                            warn!(
-                                "Skylight event {kind} payload too short for {expected} window ids (len={len})"
-                            );
-                        }
-                    }
-                }
-                None => {
-                    warn!("Skylight event {kind} payload too short for count (len={len})");
-                }
-            }
-        }
-
         CGSEventType::Known(KnownCGSEvent::ManagedSpaceMembershipUpdated)
         | CGSEventType::Known(KnownCGSEvent::SpaceWindowManagementCapabilitiesChanged) => {
             // These appear to be space-management notifications. Observed call
@@ -222,25 +169,12 @@ extern "C" fn connection_callback(
             }
         }
 
-        CGSEventType::Known(KnownCGSEvent::WindowManagerSpaceFrontConnectionChanged)
-        | CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged) => {
-            if let Some(cid) = read_u32(bytes, 0) {
-                connection_id = Some(cid);
-            } else {
-                warn!("Skylight event {kind} payload too short for connection id (len={len})");
-            }
-        }
-
         CGSEventType::Known(KnownCGSEvent::WindowClosed)
         | CGSEventType::Known(KnownCGSEvent::WindowMoved)
         | CGSEventType::Known(KnownCGSEvent::WindowResized)
         | CGSEventType::Known(KnownCGSEvent::WindowReordered)
-        | CGSEventType::Known(KnownCGSEvent::WindowLevelChanged)
         | CGSEventType::Known(KnownCGSEvent::WindowUnhidden)
-        | CGSEventType::Known(KnownCGSEvent::WindowHidden)
-        | CGSEventType::Known(KnownCGSEvent::WindowManagerActivatingClickOrdering)
-        | CGSEventType::Known(KnownCGSEvent::WindowOrderingGroupChanged)
-        | CGSEventType::Known(KnownCGSEvent::WindowParentChanged) => {
+        | CGSEventType::Known(KnownCGSEvent::WindowHidden) => {
             if let Some(wid) = read_u32(bytes, 0) {
                 window_id = Some(wid);
             } else {
@@ -251,21 +185,10 @@ extern "C" fn connection_callback(
         _ => {}
     }
 
-    let payload = if bytes.is_empty() {
-        None
-    } else {
-        Some(bytes.to_vec())
-    };
-
     let event_data = EventData {
         event_type: kind,
         window_id,
-        window_ids,
         space_id,
-        connection_id,
-        count,
-        payload,
-        len,
     };
 
     trace!("received raw event: {:?}", event_data);
