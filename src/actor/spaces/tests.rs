@@ -84,11 +84,7 @@ impl Rig {
         }
         self.actor.process_screen_refresh(attempt, snapshot);
         let result = self.snapshots.try_recv().ok().map(|(_, event)| match event {
-            wm_controller::WmEvent::SpaceStateUpdated(state, converter) => {
-                assert_eq!(
-                    converter.convert_point(CGPoint::ZERO),
-                    Some(CGPoint::new(0.0, 800.0))
-                );
+            wm_controller::WmEvent::SpaceStateUpdated(state, _) => {
                 for screen in &state.screens {
                     if let Some(space) = screen.space {
                         assert!(
@@ -203,7 +199,6 @@ fn sleep_lock_and_overlapping_holds_require_a_fresh_settled_sample_after_every_r
         let mut rig = Rig::new();
         rig.membership(1, &[7]);
         let before = rig.tick(0, Some(sample(vec![screen(1, "laptop", 1)]))).unwrap();
-        let history = rig.actor.state.last_user_space_by_display.clone();
         for hold in holds {
             rig.event(hold);
         }
@@ -242,7 +237,6 @@ fn sleep_lock_and_overlapping_holds_require_a_fresh_settled_sample_after_every_r
         let after = rig.tick(1, Some(fresh)).unwrap();
         assert!(after.authoritative && after.membership_complete);
         assert_eq!(after.active_window_spaces, before.active_window_spaces);
-        assert_eq!(rig.actor.state.last_user_space_by_display, history);
     }
 }
 
@@ -291,7 +285,6 @@ fn inconclusive_samples_never_erase_accepted_topology_or_history_and_can_recover
     for (case, invalid) in invalid {
         let mut rig = Rig::new();
         let before = rig.tick(0, Some(good.clone())).unwrap();
-        let history = rig.actor.state.last_user_space_by_display.clone();
         assert!(rig.tick(0, invalid).is_none(), "{case}");
         assert_eq!(rig.actor.state.screens, before.screens, "{case}");
         assert_eq!(
@@ -320,7 +313,6 @@ fn inconclusive_samples_never_erase_accepted_topology_or_history_and_can_recover
         assert!(rig.tick(1, Some(good.clone())).is_none(), "{case}");
         let recovered = rig.tick(2, Some(good.clone())).unwrap();
         assert_eq!(recovered.screens, before.screens, "{case}");
-        assert_eq!(rig.actor.state.last_user_space_by_display, history, "{case}");
     }
 }
 
@@ -467,10 +459,6 @@ fn desktop_replacement_switch_and_migration_follow_full_inventory_identity() {
                 let mut invalid = next.clone();
                 invalid.inventory.remove("left");
                 assert!(rig.tick(0, Some(invalid)).is_none());
-                assert_eq!(
-                    rig.actor.state.last_user_space_by_display["left"],
-                    SpaceId::new(1)
-                );
             }
             _ => {}
         }
@@ -759,10 +747,6 @@ fn queued_active_space_notification_waits_for_a_real_switch_or_bounded_membershi
             .unwrap();
         assert!(after.space_remaps.is_empty());
         assert!(!after.display_set_changed && !after.should_force_refresh_layout);
-        assert_eq!(
-            rig.actor.state.last_user_space_by_display.get("laptop"),
-            Some(&SpaceId::new(if changed_space { 2 } else { 1 }))
-        );
         assert_eq!(
             after.active_window_spaces.get(&WindowServerId::new(7)),
             changed_space.then_some(&SpaceId::new(2))

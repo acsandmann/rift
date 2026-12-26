@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actor::{config, reactor};
-use crate::common::config::{Config, ConfigCommand};
+use crate::common::config::Config;
 use crate::layout_engine::LayoutCommand;
 use crate::sys::dispatch::{ProcessExitWatch, on_proc_exit};
 use crate::sys::screen::SpaceId;
@@ -352,7 +352,11 @@ impl Menu {
                 Self::open_path_or_url("https://github.com/sponsors/acsandmann");
             }
             MenuAction::OpenSettings => self.open_settings(),
-            MenuAction::ReloadConfig => self.reload_config(),
+            MenuAction::ReloadConfig => {
+                if let Err(error) = self.config_tx.reload_config() {
+                    tracing::error!("Failed to reload config: {error}");
+                }
+            }
             MenuAction::RefreshLayoutFiles => {
                 if let Some(icon) = &mut self.icon {
                     icon.refresh_layout_library();
@@ -372,15 +376,6 @@ impl Menu {
 
     fn open_path_or_url(target: impl AsRef<Path>) {
         cgs::ui::app::Application::open(&target.as_ref().to_string_lossy());
-    }
-
-    fn reload_config(&self) {
-        let (response, _result) = std::sync::mpsc::sync_channel(1);
-        let msg = config::Event::ApplyConfig {
-            cmd: ConfigCommand::ReloadConfig,
-            response,
-        };
-        self.config_tx.send(msg);
     }
 }
 

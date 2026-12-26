@@ -3,6 +3,7 @@ use std::str::FromStr;
 
 use anyhow::bail;
 use serde::Deserialize;
+use strum::VariantNames;
 
 use super::*;
 use crate::actor::wm_controller::{WmCmd, WmCommand};
@@ -127,12 +128,7 @@ impl Config {
                 .skip(1)
                 .step_by(2)
                 .min_by_key(|name| rank(name))
-                .or_else(|| {
-                    WmCmd::snake_case_variants()
-                        .iter()
-                        .map(String::as_str)
-                        .min_by_key(|name| rank(name))
-                })?;
+                .or_else(|| WmCmd::VARIANTS.iter().copied().min_by_key(|name| rank(name)))?;
         let distance = rank(best);
         (distance <= std::cmp::max(3, best.len() / 2)).then_some(best)
     }

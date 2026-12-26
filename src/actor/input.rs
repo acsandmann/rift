@@ -1252,13 +1252,7 @@ impl Input {
                         return false;
                     }
                     if commands.iter().any(|cmd| {
-                        matches!(
-                            cmd,
-                            WmCommand::Wm(
-                                wm_controller::WmCmd::ShowMissionControlAll
-                                    | wm_controller::WmCmd::ShowMissionControlCurrent
-                            )
-                        )
+                        matches!(cmd, WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
                     }) {
                         self.overview_hotkey.set(
                             (self.activate_on_hotkey_release.get()

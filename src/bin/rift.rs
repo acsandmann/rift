@@ -282,14 +282,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     });
 
     let actor_config = Arc::new(config.clone());
-    let wm_config = wm_controller::Config {
-        restore_file: restore_file(),
-        config: actor_config.clone(),
-    };
-    let mc_channel =
-        rift_wm::actor::mission_control::channel_if_enabled(&config.settings.ui.mission_control);
+    let wm_config = wm_controller::Config { config: actor_config.clone() };
+    let mc_channel = config.settings.ui.mission_control.enabled.then(rift_wm::actor::channel);
     let mc_tx = mc_channel.as_ref().map(|(tx, _)| tx.clone());
-    let (_mc_native_tx, mc_native_rx) = rift_wm::actor::channel();
     let (wm_controller, wm_controller_sender) = WmController::new(
         wm_config,
         config_tx.clone(),
@@ -365,7 +360,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
             stack_line_tx.clone(),
         )
     });
-    let mission_control_native = NativeMissionControl::new(events_tx.clone(), mc_native_rx);
+    let mission_control_native = NativeMissionControl::new(events_tx.clone());
 
     if config.settings.default_disable {
         println!(

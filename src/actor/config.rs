@@ -11,6 +11,18 @@ use crate::model::broadcast::{BroadcastEvent, BroadcastSender};
 pub type Sender = actor::Sender<Event>;
 pub type Receiver = actor::Receiver<Event>;
 
+impl Sender {
+    pub fn reload_config(&self) -> Result<(), String> {
+        let (response, result) = std::sync::mpsc::sync_channel(1);
+        self.try_send(Event::ApplyConfig {
+            cmd: ConfigCommand::ReloadConfig,
+            response,
+        })
+        .map_err(|_| "Config actor unavailable".to_string())?;
+        result.recv().map_err(|_| "Config actor stopped before replying".to_string())?
+    }
+}
+
 /// A typed mutation of a source candidate; ConfigActor owns validation and persistence.
 pub type SourceEdit = Box<dyn FnOnce(&mut ConfigSource) -> Result<(), String> + Send>;
 
@@ -22,25 +34,18 @@ pub struct SourceSnapshot {
 
 type SnapshotResponse = SyncSender<Result<SourceSnapshot, String>>;
 
-#[derive(Serialize, Deserialize)]
 pub enum Event {
-    #[serde(skip)]
     QuerySource(SnapshotResponse),
-    #[serde(skip)]
     ReloadSource(SnapshotResponse),
     /// Replace the source only if no other change happened since `expected_revision`.
-    #[serde(skip)]
     ApplySource {
         expected_revision: u64,
         source: Box<ConfigSource>,
         response: SnapshotResponse,
     },
-    #[serde(skip)]
     QueryConfig(SyncSender<Config>),
-    #[serde(skip)]
     ApplyConfig {
         cmd: ConfigCommand,
-        #[serde(skip)]
         response: SyncSender<Result<(), String>>,
     },
 }
@@ -182,7 +187,7 @@ impl ConfigActor {
             .edited_from(source, |source| edit(source).map_err(anyhow::Error::msg))
             .map_err(|e| e.to_string())?;
         // Persistence is part of the transaction: stale or failed saves never publish or commit.
-        self.persist(&edited.document)?;
+        self.persist(Some(&edited.document))?;
         self.document = edited.document;
         self.config = edited.config;
         self.publish();
@@ -197,15 +202,16 @@ impl ConfigActor {
             .send(BroadcastEvent::ConfigChanged { revision: self.source_revision });
     }
 
-    /// Atomically saves `document` only if the file still holds the last version this actor
-    /// knew. A missing file has nothing to lose and is recreated.
-    fn persist(&mut self, document: &ConfigDocument) -> Result<(), String> {
+    /// Atomically saves `document` (or `self.document` when `None`) only if the file still
+    /// holds the last version this actor knew. A missing file has nothing to lose and is recreated.
+    fn persist(&mut self, document: Option<&ConfigDocument>) -> Result<(), String> {
         let current = read_disk(&self.config_path).map_err(|e| e.to_string())?;
         if let Some(current) = current
             && Some(&current) != self.disk.as_ref()
         {
             return Err(self.reject_stale(current));
         }
+        let document = document.unwrap_or(&self.document);
         document.save(&self.config_path).map_err(|e| e.to_string())?;
         self.disk = Some(document.to_string());
         Ok(())
@@ -241,7 +247,7 @@ impl ConfigActor {
                 );
                 return Ok(());
             }
-            ConfigCommand::SaveConfig => return self.persist(&self.document.clone()),
+            ConfigCommand::SaveConfig => return self.persist(None),
             ConfigCommand::ReloadConfig => {
                 let text = read_disk(&self.config_path)
                     .map_err(|e| e.to_string())?

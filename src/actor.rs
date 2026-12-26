@@ -27,6 +27,25 @@ pub fn channel<Event>() -> (Sender<Event>, Receiver<Event>) {
     (Sender(tx), rx)
 }
 
+pub(crate) async fn recv_coalesced<Event>(
+    rx: &mut Receiver<Event>,
+    pending: &mut Option<(Span, Event)>,
+    mut merge: impl FnMut(&mut (Span, Event), (Span, Event)) -> Result<(), (Span, Event)>,
+) -> Option<(Span, Event)> {
+    let mut item = match pending.take() {
+        Some(item) => Some(item),
+        None => rx.recv().await,
+    }?;
+    for _ in 0..32 {
+        let Ok(next) = rx.try_recv() else { break };
+        if let Err(next) = merge(&mut item, next) {
+            *pending = Some(next);
+            break;
+        }
+    }
+    Some(item)
+}
+
 impl<Event> Sender<Event> {
     pub(crate) fn same_channel(&self, other: &Self) -> bool { self.0.same_channel(&other.0) }
 

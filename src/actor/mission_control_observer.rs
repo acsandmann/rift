@@ -1,15 +1,9 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use nix::libc::pid_t;
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::ns_string;
 use tracing::{error, info, instrument, warn};
 
-use crate::actor::reactor;
-use crate::actor::reactor::Event;
+use crate::actor::reactor::{self, Event};
 use crate::sys::axuielement::AXUIElement;
 use crate::sys::observer::Observer;
 
@@ -25,34 +19,17 @@ const NOTIFICATIONS: &[&str] = &[
     K_AX_EXPOSE_SHOW_DESKTOP,
 ];
 
-#[derive(Debug)]
-pub enum Request {
-    Stop,
-}
-
-pub type Sender = crate::actor::Sender<Request>;
-pub type Receiver = crate::actor::Receiver<Request>;
-
 pub struct NativeMissionControl {
-    rx: Receiver,
     observer: Option<Observer>,
     app_elem: Option<AXUIElement>,
-    active: Arc<AtomicBool>,
     events_tx: reactor::Sender,
-}
-
-struct State {
-    events_tx: reactor::Sender,
-    active: Arc<AtomicBool>,
 }
 
 impl NativeMissionControl {
-    pub fn new(events_tx: reactor::Sender, rx: Receiver) -> Self {
+    pub fn new(events_tx: reactor::Sender) -> Self {
         Self {
-            rx,
             observer: None,
             app_elem: None,
-            active: Arc::new(AtomicBool::new(false)),
             events_tx,
         }
     }
@@ -61,14 +38,10 @@ impl NativeMissionControl {
     pub async fn run(mut self) {
         info!("Starting native mission-control monitor (must run on main thread)");
         self.observe();
-
-        // Stop is the only request; channel closure also ends observation.
-        let _ = self.rx.recv().await;
-
-        self.unobserve();
+        std::future::pending().await
     }
 
-    pub fn observe(&mut self) {
+    fn observe(&mut self) {
         if self.observer.is_some() {
             return;
         }
@@ -86,13 +59,9 @@ impl NativeMissionControl {
             }
         };
 
-        let state = Rc::new(RefCell::new(State {
-            events_tx: self.events_tx.clone(),
-            active: self.active.clone(),
-        }));
-        let callback_state = state.clone();
+        let events_tx = self.events_tx.clone();
         let Some(observer) = builder.install_with_notification(move |_elem, notification| {
-            callback_state.borrow_mut().handle_notification(notification);
+            handle_notification(&events_tx, notification);
         }) else {
             warn!(pid, "No current run loop for accessibility observer");
             return;
@@ -108,42 +77,26 @@ impl NativeMissionControl {
         self.observer = Some(observer);
         self.app_elem = Some(elem);
     }
+}
 
-    pub fn unobserve(&mut self) {
-        if self.observer.is_none() {
-            return;
-        }
-
+impl Drop for NativeMissionControl {
+    fn drop(&mut self) {
         if let (Some(observer), Some(elem)) = (self.observer.as_ref(), self.app_elem.as_ref()) {
             for notification in NOTIFICATIONS {
                 let _ = observer.remove_notification(elem, notification);
             }
         }
-
-        self.observer = None;
-        self.app_elem = None;
-        self.active.store(false, Ordering::SeqCst);
     }
-
-    pub fn is_active(&self) -> bool { self.active.load(Ordering::SeqCst) }
 }
 
-impl State {
-    #[instrument(skip(self))]
-    fn handle_notification(&mut self, notification: &'static str) {
-        match notification {
-            K_AX_EXPOSE_SHOW_ALL_WINDOWS
-            | K_AX_EXPOSE_SHOW_FRONT_WINDOWS
-            | K_AX_EXPOSE_SHOW_DESKTOP => {
-                self.active.store(true, Ordering::SeqCst);
-                self.events_tx.send(Event::MissionControlNativeEntered);
-            }
-            K_AX_EXPOSE_EXIT => {
-                self.active.store(false, Ordering::SeqCst);
-                self.events_tx.send(Event::MissionControlNativeExited);
-            }
-            _ => error!(?notification, "Unhandled notification from Dock"),
-        }
+#[instrument(skip(events_tx))]
+fn handle_notification(events_tx: &reactor::Sender, notification: &'static str) {
+    match notification {
+        K_AX_EXPOSE_SHOW_ALL_WINDOWS
+        | K_AX_EXPOSE_SHOW_FRONT_WINDOWS
+        | K_AX_EXPOSE_SHOW_DESKTOP => events_tx.send(Event::MissionControlNativeEntered),
+        K_AX_EXPOSE_EXIT => events_tx.send(Event::MissionControlNativeExited),
+        _ => error!(?notification, "Unhandled notification from Dock"),
     }
 }
 

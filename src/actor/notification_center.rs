@@ -18,7 +18,7 @@ use objc2_core_foundation::{
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
-    NSNotificationSuspensionBehavior, NSObject, NSProcessInfo, NSString,
+    NSNotificationSuspensionBehavior, NSObject, NSProcessInfo, NSString, ns_string,
 };
 use tracing::{debug, info_span, trace, warn};
 
@@ -43,7 +43,7 @@ unsafe impl Encode for Instance {
 define_class! {
     // SAFETY:
     // - The superclass NSObject does not have any subclassing requirements.
-    // - `NotificationHandler` does not implement `Drop`.
+    // - `NotificationCenterInner` does not implement `Drop`.
     #[unsafe(super(NSObject))]
     #[ivars = Box<Instance>]
     struct NotificationCenterInner;
@@ -100,14 +100,14 @@ define_class! {
 
         #[unsafe(method(recvMenuBarPrefChanged:))]
         fn recv_menu_bar_pref_changed(&self, notif: &NSNotification) {
-            trace!("{notif:#?}");
-            self.handle_menu_bar_pref_changed();
+            trace!("Menu bar autohide changed; scheduling refresh: {notif:#?}");
+            self.send_space_event(spaces::Event::ScreenRefreshRequested);
         }
 
         #[unsafe(method(recvDockPrefChanged:))]
         fn recv_dock_pref_changed(&self, notif: &NSNotification) {
-            trace!("{notif:#?}");
-            self.handle_dock_pref_changed();
+            trace!("Dock preferences changed; scheduling refresh: {notif:#?}");
+            self.send_space_event(spaces::Event::ScreenRefreshRequested);
         }
 
         #[unsafe(method(recvKeyboardLayoutChanged:))]
@@ -149,7 +149,7 @@ impl NotificationCenterInner {
         let name = &*notif.name();
         let span = info_span!("notification_center::handle_screen_changed_event", ?name);
         let _s = span.enter();
-        if name.to_string() == "NSWorkspaceActiveDisplayDidChangeNotification" {
+        if name == ns_string!("NSWorkspaceActiveDisplayDidChangeNotification") {
             self.send_space_event(spaces::Event::ActiveDisplayChanged);
         } else if unsafe { NSWorkspaceActiveSpaceDidChangeNotification } == name {
             self.send_space_event(spaces::Event::ActiveSpaceChanged);
@@ -172,9 +172,9 @@ impl NotificationCenterInner {
             self.ivars().input_tx.send(input::Request::SetSessionOnConsole(activated));
         }
 
-        if resigned || name.to_string() == "com.apple.screenIsLocked" {
+        if resigned || name == ns_string!("com.apple.screenIsLocked") {
             self.enter_session_inactive();
-        } else if activated || name.to_string() == "com.apple.screenIsUnlocked" {
+        } else if activated || name == ns_string!("com.apple.screenIsUnlocked") {
             self.leave_session_inactive();
         } else {
             warn!("Unexpected session event: {notif:?}");
@@ -217,8 +217,8 @@ impl NotificationCenterInner {
             // duplicate front-app events; the only notification-center-specific job is
             // to notice loginwindow transitions that Carbon does not model as a
             // session-lock boundary.
-            let bundle_id = app.bundleIdentifier().as_deref().map(ToString::to_string);
-            if bundle_id.as_deref() == Some("com.apple.loginwindow") {
+            let bundle_id = app.bundleIdentifier();
+            if bundle_id.as_deref() == Some(ns_string!("com.apple.loginwindow")) {
                 // loginwindow activation to be a more reliable lock
                 // boundary than the distributed lock notification alone. Route it
                 // through the same session event stream so the spaces actor
@@ -233,13 +233,11 @@ impl NotificationCenterInner {
     fn should_leave_session_inactive_for_activation(
         &self,
         activated_pid: i32,
-        activated_bundle_id: Option<&str>,
+        activated_bundle_id: Option<&NSString>,
     ) -> bool {
         let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication();
         let frontmost_pid = frontmost.as_ref().map(|app| app.processIdentifier());
-        let frontmost_bundle_id = frontmost
-            .as_ref()
-            .and_then(|app| app.bundleIdentifier().as_deref().map(ToString::to_string));
+        let frontmost_bundle_id = frontmost.as_ref().and_then(|app| app.bundleIdentifier());
 
         should_leave_session_inactive_after_non_login_activation(
             self.ivars().session_inactive_hint.get(),
@@ -271,16 +269,6 @@ impl NotificationCenterInner {
         assert!(app.class() == NSRunningApplication::class());
         let app: Retained<NSRunningApplication> = unsafe { mem::transmute(app) };
         Some(app)
-    }
-
-    fn handle_dock_pref_changed(&self) {
-        trace!("Dock preferences changed; scheduling refresh");
-        self.send_space_event(spaces::Event::ScreenRefreshRequested);
-    }
-
-    fn handle_menu_bar_pref_changed(&self) {
-        trace!("Menu bar autohide changed; scheduling refresh");
-        self.send_space_event(spaces::Event::ScreenRefreshRequested);
     }
 
     unsafe extern "C-unwind" fn tcc_changed(
@@ -320,13 +308,14 @@ impl NotificationCenterInner {
 fn should_leave_session_inactive_after_non_login_activation(
     session_inactive_hint: bool,
     activated_pid: i32,
-    activated_bundle_id: Option<&str>,
+    activated_bundle_id: Option<&NSString>,
     frontmost_pid: Option<i32>,
-    frontmost_bundle_id: Option<&str>,
+    frontmost_bundle_id: Option<&NSString>,
 ) -> bool {
+    let loginwindow = Some(ns_string!("com.apple.loginwindow"));
     session_inactive_hint
-        && activated_bundle_id != Some("com.apple.loginwindow")
-        && frontmost_bundle_id != Some("com.apple.loginwindow")
+        && activated_bundle_id != loginwindow
+        && frontmost_bundle_id != loginwindow
         && frontmost_pid == Some(activated_pid)
 }
 
@@ -375,9 +364,7 @@ impl NotificationCenter {
             workspace_center.addObserver_selector_name_object(
                 &handler,
                 sel!(recvScreenChangedEvent:),
-                Some(&NSString::from_str(
-                    "NSWorkspaceActiveDisplayDidChangeNotification",
-                )),
+                Some(ns_string!("NSWorkspaceActiveDisplayDidChangeNotification")),
                 Some(workspace),
             );
             register_unsafe(
@@ -431,23 +418,19 @@ impl NotificationCenter {
             default_center.addObserver_selector_name_object(
                 &handler,
                 sel!(recvDockPrefChanged:),
-                Some(&NSString::from_str("com.apple.dock.prefchanged")),
+                Some(ns_string!("com.apple.dock.prefchanged")),
                 None,
             );
             default_center.addObserver_selector_name_object(
                 &handler,
                 sel!(recvMenuBarPrefChanged:),
-                Some(&NSString::from_str(
-                    "AppleInterfaceMenuBarHidingChangedNotification",
-                )),
+                Some(ns_string!("AppleInterfaceMenuBarHidingChangedNotification")),
                 None,
             );
             default_center.addObserver_selector_name_object(
                 &handler,
                 sel!(recvPowerEvent:),
-                Some(&NSString::from_str(
-                    "NSProcessInfoPowerStateDidChangeNotification",
-                )),
+                Some(ns_string!("NSProcessInfoPowerStateDidChangeNotification")),
                 None,
             );
             // Removing an Accessibility entry can post only the Darwin notification.
@@ -463,15 +446,15 @@ impl NotificationCenter {
             distributed_center.addObserver_selector_name_object_suspensionBehavior(
                 &handler,
                 sel!(recvAccessibilityChanged:),
-                Some(&NSString::from_str("com.apple.accessibility.api")),
+                Some(ns_string!("com.apple.accessibility.api")),
                 None,
                 NSNotificationSuspensionBehavior::DeliverImmediately,
             );
             distributed_center.addObserver_selector_name_object_suspensionBehavior(
                 &handler,
                 sel!(recvKeyboardLayoutChanged:),
-                Some(&NSString::from_str(
-                    "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged",
+                Some(ns_string!(
+                    "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"
                 )),
                 None,
                 NSNotificationSuspensionBehavior::DeliverImmediately,
@@ -479,14 +462,14 @@ impl NotificationCenter {
             distributed_center.addObserver_selector_name_object_suspensionBehavior(
                 &handler,
                 sel!(recvSessionEvent:),
-                Some(&NSString::from_str("com.apple.screenIsLocked")),
+                Some(ns_string!("com.apple.screenIsLocked")),
                 None,
                 NSNotificationSuspensionBehavior::DeliverImmediately,
             );
             distributed_center.addObserver_selector_name_object_suspensionBehavior(
                 &handler,
                 sel!(recvSessionEvent:),
-                Some(&NSString::from_str("com.apple.screenIsUnlocked")),
+                Some(ns_string!("com.apple.screenIsUnlocked")),
                 None,
                 NSNotificationSuspensionBehavior::DeliverImmediately,
             );
@@ -503,9 +486,7 @@ impl NotificationCenter {
         self.inner.send_space_event(spaces::Event::ScreenRefreshRequested);
         self.inner.send_event(WmEvent::AppEventsRegistered);
         if let Some(app) = workspace.frontmostApplication() {
-            if app.bundleIdentifier().as_deref().map(ToString::to_string).as_deref()
-                == Some("com.apple.loginwindow")
-            {
+            if app.bundleIdentifier().as_deref() == Some(ns_string!("com.apple.loginwindow")) {
                 self.inner.enter_session_inactive();
             }
             self.inner.send_event(WmEvent::AppGloballyActivated(app.processIdentifier()));
@@ -517,16 +498,31 @@ impl NotificationCenter {
 
 #[cfg(test)]
 mod tests {
+    use objc2_foundation::ns_string;
+
     use super::should_leave_session_inactive_after_non_login_activation;
 
     #[test]
-    fn unlock_fallback_accepts_matching_frontmost_non_login_activation() {
+    fn unlock_fallback_requires_inactive_session_and_matching_non_login_frontmost_app() {
+        let app = Some(ns_string!("com.example.app"));
+        let login = Some(ns_string!("com.apple.loginwindow"));
         assert!(should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            Some("com.example.app"),
-            Some(42),
-            Some("com.example.app"),
+            true, 42, app, Some(42), app
+        ));
+        assert!(!should_leave_session_inactive_after_non_login_activation(
+            false, 42, app, Some(42), app
+        ));
+        assert!(!should_leave_session_inactive_after_non_login_activation(
+            true, 42, login, Some(42), app
+        ));
+        assert!(!should_leave_session_inactive_after_non_login_activation(
+            true, 42, app, Some(42), login
+        ));
+        assert!(!should_leave_session_inactive_after_non_login_activation(
+            true, 42, app, Some(99), app
+        ));
+        assert!(!should_leave_session_inactive_after_non_login_activation(
+            true, 42, app, None, None
         ));
     }
 }

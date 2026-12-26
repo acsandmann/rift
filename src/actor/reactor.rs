@@ -2535,15 +2535,11 @@ impl Reactor {
                     input_tx.send(input::Request::SetBindingMode(mode));
                 }
             }
-            Event::Command(Command::Reactor(ReactorCommand::ShowMissionControlAll)) => {
+            Event::Command(Command::Reactor(
+                ReactorCommand::ShowMissionControlAll | ReactorCommand::ShowMissionControlCurrent,
+            )) => {
                 self.mission_control_command(
                     crate::actor::wm_controller::WmCmd::ShowMissionControlAll,
-                );
-                return Ok(());
-            }
-            Event::Command(Command::Reactor(ReactorCommand::ShowMissionControlCurrent)) => {
-                self.mission_control_command(
-                    crate::actor::wm_controller::WmCmd::ShowMissionControlCurrent,
                 );
                 return Ok(());
             }

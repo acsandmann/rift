@@ -125,48 +125,37 @@ impl StackLine {
     }
 
     pub async fn run(mut self) {
-        if !self.is_enabled() {
+        if !self.settings.enabled {
             tracing::debug!("stack line disabled at start; will listen for config changes");
         }
-
         let mut pending = None;
-        loop {
-            let next = if pending.is_some() {
-                pending.take()
-            } else {
-                self.rx.recv().await
-            };
-            let Some((mut span, mut event)) = next else { break };
-            if let Event::GroupsUpdated { space_id, reorder, .. } = &event {
-                let (space, mut must_reorder) = (*space_id, *reorder);
+        while let Some((span, event)) =
+            actor::recv_coalesced(&mut self.rx, &mut pending, |cur, mut next| {
                 // A full snapshot replaces older geometry for the same space. Preserve
                 // lifecycle, click and config events as ordering barriers.
-                for _ in 0..32 {
-                    let Ok((next_span, mut next_event)) = self.rx.try_recv() else {
-                        break;
-                    };
-                    if let Event::GroupsUpdated { space_id, reorder, .. } = &mut next_event
-                        && *space_id == space
-                    {
-                        must_reorder |= *reorder;
-                        *reorder = must_reorder;
-                        (span, event) = (next_span, next_event);
-                    } else {
-                        pending = Some((next_span, next_event));
-                        break;
-                    }
+                if let (
+                    Event::GroupsUpdated { space_id: space, reorder: prev_reorder, .. },
+                    Event::GroupsUpdated { space_id, reorder, .. },
+                ) = (&cur.1, &mut next.1)
+                    && space == space_id
+                {
+                    *reorder |= *prev_reorder;
+                    *cur = next;
+                    Ok(())
+                } else {
+                    Err(next)
                 }
-            }
+            })
+            .await
+        {
             let _guard = span.enter();
             objc2::rc::autoreleasepool(|_| self.handle_event(event));
         }
     }
 
-    fn is_enabled(&self) -> bool { self.settings.enabled }
-
     #[instrument(name = "stack_line::handle_event", skip_all)]
     fn handle_event(&mut self, event: Event) {
-        if !self.is_enabled()
+        if !self.settings.enabled
             && !matches!(event, Event::ConfigUpdated(_) | Event::SpaceStateUpdated(..))
         {
             return;
@@ -291,7 +280,7 @@ impl StackLine {
 
     fn handle_config_updated(&mut self, settings: StackLineSettings) {
         self.settings = settings;
-        if !self.is_enabled() {
+        if !self.settings.enabled {
             self.native_groups.clear();
             self.icons.clear();
             self.live_groups.clear();
@@ -348,7 +337,7 @@ impl StackLine {
                 })
             });
         let anchor = group.info.anchor();
-        if !self.is_enabled() || group.fullscreen || frame.is_none() || anchor.is_none() {
+        if !self.settings.enabled || group.fullscreen || frame.is_none() || anchor.is_none() {
             if group.bar.is_visible() {
                 group.bar.hide();
             }
@@ -367,8 +356,12 @@ impl StackLine {
             panel.setLevel(window_level(id).unwrap_or(0));
             let window = cgs::compositor::CgsWindow::from_existing(panel.windowNumber() as u32);
             // AppKit rewrites these tags when the level changes.
-            let _ = window.set_tags(SLSWindowTags::IGNORE_FOR_EXPOSE.bits());
-            let _ = window.clear_tags(SLSWindowTags::DOCUMENT.bits());
+            if let Err(err) = window.set_tags(SLSWindowTags::IGNORE_FOR_EXPOSE.bits()) {
+                tracing::warn!(?err, "Failed to set stack line expose tag");
+            }
+            if let Err(err) = window.clear_tags(SLSWindowTags::DOCUMENT.bits()) {
+                tracing::warn!(?err, "Failed to clear stack line document tag");
+            }
             // Firefox raises itself on each keystroke. Pin only the focused strip.
             let base = window_sub_level(id);
             let sublevel = base.saturating_add(i32::from(focused));
