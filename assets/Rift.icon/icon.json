@@ -1,0 +1,70 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "display-p3:0.05882,0.23137,0.19608,1.00000",
+      "display-p3:0.00784,0.05882,0.04706,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "Stem",
+      "layers": [
+        {
+          "name": "Stem",
+          "image-name": "Stem.svg",
+          "glass": true,
+          "fill": {
+            "linear-gradient": [
+              "display-p3:1.00000,1.00000,1.00000,0.92000",
+              "display-p3:0.88627,0.92549,0.90980,0.84000"
+            ]
+          }
+        }
+      ],
+      "refractivity": {
+        "depth": 0.4,
+        "enabled": true,
+        "strength": -0.36
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.7
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      }
+    },
+    {
+      "name": "Arm",
+      "layers": [
+        {
+          "name": "Arm",
+          "image-name": "Arm.svg",
+          "glass": true,
+          "fill": {
+            "linear-gradient": [
+              "display-p3:0.55294,0.70196,0.65490,1.00000",
+              "display-p3:0.22745,0.43529,0.38431,1.00000"
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.55
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

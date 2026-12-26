@@ -144,8 +144,10 @@ jobs:
       - name: Assemble app bundle
         run: |
           set -euo pipefail
-          mkdir -p dist/Rift.app/Contents/MacOS
+          mkdir -p dist/Rift.app/Contents/MacOS dist/Rift.app/Contents/Resources
           cp dist/rift dist/Rift.app/Contents/MacOS/rift
+          # Compiled from assets/Rift.icon with actool from Xcode 27; older versions lack its refraction settings.
+          cp assets/Assets.car assets/Rift.icns dist/Rift.app/Contents/Resources/
           sed "s/@VERSION@/${RELEASE_TAG#v}/g" assets/Info.plist > dist/Rift.app/Contents/Info.plist
           plutil -lint dist/Rift.app/Contents/Info.plist
           # Both slices must embed the exact same metadata as the enclosing bundle.
