@@ -623,8 +623,20 @@ impl BspLayoutSystem {
         new_window: Option<WindowId>,
         new_first: bool,
     ) -> NodeId {
-        let members = std::mem::take(self.leaf_members_mut(leaf));
-        let existing = self.make_leaf_with_members(members);
+        let NodeKind::Leaf {
+            members,
+            fullscreen,
+            fullscreen_within_gaps,
+        } = self.kind_mut(leaf)
+        else {
+            unreachable!("split requires a leaf");
+        };
+        let original = NodeKind::Leaf {
+            members: std::mem::take(members),
+            fullscreen: *fullscreen,
+            fullscreen_within_gaps: *fullscreen_within_gaps,
+        };
+        let existing = self.make_node(original);
         let new = self.make_leaf(new_window);
         let children = if new_first {
             [new, existing]
@@ -1139,6 +1151,39 @@ mod tests {
             )
             .into_iter()
             .collect()
+    }
+
+    #[test]
+    fn splitting_a_fullscreen_leaf_preserves_its_fullscreen_flags() {
+        for within_gaps in [false, true] {
+            let (mut system, layout) = tiled(&[1]);
+            let _ = system.edit(layout, LayoutEdit::Fullscreen { within_gaps });
+            assert!(system.has_any_fullscreen_node(layout));
+
+            system.add_window_after_selection(layout, w(2));
+            let existing = system.node_for_window_in_layout(layout, w(1)).unwrap();
+            let inserted = system.node_for_window_in_layout(layout, w(2)).unwrap();
+            let NodeKind::Leaf {
+                fullscreen,
+                fullscreen_within_gaps,
+                ..
+            } = system.kind(existing)
+            else {
+                panic!("expected existing window to remain a leaf");
+            };
+            assert_eq!(*fullscreen, !within_gaps);
+            assert_eq!(*fullscreen_within_gaps, within_gaps);
+            let NodeKind::Leaf {
+                fullscreen,
+                fullscreen_within_gaps,
+                ..
+            } = system.kind(inserted)
+            else {
+                panic!("expected inserted window to be a leaf");
+            };
+            assert!(!*fullscreen);
+            assert!(!*fullscreen_within_gaps);
+        }
     }
 
     #[test]
