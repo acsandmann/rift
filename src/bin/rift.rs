@@ -170,7 +170,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     rift_wm::sys::hotkey::refresh_virtual_keymap(mtm);
 
-    let config_path = opt.config.clone().unwrap_or_else(|| config_file());
+    let config_path = opt.config.clone().unwrap_or_else(config_file);
     let mut config = match Config::read(&config_path) {
         Ok(config) => config,
         Err(error)
@@ -214,7 +214,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     let startup_commands = config.settings.run_on_start.clone();
 
-    let (broadcast_tx, broadcast_rx) = rift_wm::actor::channel();
+    let (broadcast_tx, mut broadcast_rx) = rift_wm::actor::channel();
 
     let mut layout = if opt.restore {
         let path = restore_file();
@@ -275,21 +275,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     let _window_recovery =
         rift_wm::sys::window_recovery::start().expect("could not start window recovery");
 
-    let mach_bridge_rx = broadcast_rx;
-
-    let server_state_for_bridge = server_state.clone();
     std::thread::spawn(move || {
-        let mut rx = mach_bridge_rx;
-        let server_state = server_state_for_bridge;
-        loop {
-            match rx.blocking_recv() {
-                Some((_span, event)) => {
-                    server_state.publish(event);
-                }
-                None => {
-                    break;
-                }
-            }
+        while let Some((_, event)) = broadcast_rx.blocking_recv() {
+            server_state.publish(event);
         }
     });
 
@@ -324,9 +312,6 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         spaces_tx.clone(),
         wnd_rx,
         &[
-            // this event seems bugged
-            //CGSEventType::Known(KnownCGSEvent::SpaceCurrentChanged),
-            // repl for aboce
             CGSEventType::Known(KnownCGSEvent::WorkspaceDidChange),
             CGSEventType::Known(KnownCGSEvent::ManagedSpaceMembershipUpdated),
             CGSEventType::Known(KnownCGSEvent::SpaceWindowManagementCapabilitiesChanged),
@@ -342,8 +327,6 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
             CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged),
             CGSEventType::Known(KnownCGSEvent::SpaceCreated),
             CGSEventType::Known(KnownCGSEvent::SpaceDestroyed),
-            //CGSEventType::Known(KnownCGSEvent::WindowMoved),
-            //CGSEventType::Known(KnownCGSEvent::WindowResized),
         ],
         Some(window_tx_store.clone()),
     );
@@ -386,9 +369,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     if config.settings.default_disable {
         println!(
-            "NOTICE: by default rift starts in a deactivated state.
-            you must activate it by using the toggle_spaces_activated command.
-            by default this is bound to Alt+Z but can be changed in the config file."
+            "NOTICE: Rift starts deactivated by default.\n\
+             Use toggle_space_activated to activate it.\n\
+             The default shortcut is Alt+Z. You can change it in the config file."
         );
     }
 

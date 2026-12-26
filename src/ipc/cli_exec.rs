@@ -10,34 +10,9 @@ use nix::libc::{
     posix_spawnp,
 };
 
-use crate::common::collections::{HashMap, HashSet};
+use crate::common::collections::HashMap;
 use crate::ipc::subscriptions::CliSubscription;
 use crate::model::broadcast::BroadcastEvent;
-
-pub trait CliExecutor: Send + Sync + 'static {
-    fn execute(
-        &self,
-        event: &BroadcastEvent,
-        subscription: &CliSubscription,
-    ) -> Result<i32, std::io::Error>;
-}
-
-pub struct DefaultCliExecutor;
-
-impl DefaultCliExecutor {
-    pub fn new() -> Self { Self {} }
-}
-
-impl CliExecutor for DefaultCliExecutor {
-    fn execute(
-        &self,
-        event: &BroadcastEvent,
-        subscription: &CliSubscription,
-    ) -> Result<i32, std::io::Error> {
-        let event_json = serde_json::to_string(event).map_err(std::io::Error::other)?;
-        execute_serialized_cli_subscription(event, &event_json, subscription)
-    }
-}
 
 /// Publish already serialized bytes to each command without serializing per target.
 pub(crate) fn execute_serialized_cli_subscription(
@@ -45,147 +20,100 @@ pub(crate) fn execute_serialized_cli_subscription(
     event_json: &str,
     subscription: &CliSubscription,
 ) -> Result<i32, std::io::Error> {
-    let mut env_vars: HashMap<String, String> = HashMap::default();
+    use BroadcastEvent::*;
+
+    let mut env_vars = HashMap::default();
+    let mut set = |key: &'static str, value: &dyn std::fmt::Display| -> std::io::Result<()> {
+        env_vars.insert(key.as_bytes(), CString::new(format!("{key}={value}"))?);
+        Ok(())
+    };
+    set("RIFT_EVENT_TYPE", &event.kind())?;
+    set("RIFT_EVENT_JSON", &event_json)?;
+    if let Some(id) = event.space_id_opt() {
+        set("RIFT_SPACE_ID", &id)?;
+    }
+    if let Some(uuid) = event.display_uuid() {
+        set("RIFT_DISPLAY_UUID", &uuid)?;
+    }
+    let workspace = match event {
+        BindingModeChanged { previous_mode, mode } => {
+            set("RIFT_PREVIOUS_BINDING_MODE", previous_mode)?;
+            set("RIFT_BINDING_MODE", mode)?;
+            None
+        }
+        DisplaysChanged => None,
+        ConfigChanged { revision } => {
+            set("RIFT_CONFIG_REVISION", revision)?;
+            None
+        }
+        WorkspaceChanged {
+            workspace_id, workspace_name, ..
+        }
+        | WindowsChanged {
+            workspace_id, workspace_name, ..
+        } => Some((workspace_id, workspace_name, None)),
+        WindowTitleChanged {
+            workspace_id,
+            workspace_name,
+            workspace_index,
+            ..
+        }
+        | FocusedWindowChanged {
+            workspace_id,
+            workspace_name,
+            workspace_index,
+            ..
+        }
+        | StacksChanged {
+            workspace_id,
+            workspace_name,
+            workspace_index,
+            ..
+        }
+        | LayoutChanged {
+            workspace_id,
+            workspace_name,
+            workspace_index,
+            ..
+        }
+        | SelectionChanged {
+            workspace_id,
+            workspace_name,
+            workspace_index,
+            ..
+        } => Some((workspace_id, workspace_name, *workspace_index)),
+    };
+    if let Some((id, name, index)) = workspace {
+        set("RIFT_WORKSPACE_ID", id)?;
+        set("RIFT_WORKSPACE_NAME", name)?;
+        if let Some(index) = index {
+            set("RIFT_WORKSPACE_INDEX", &index)?;
+        }
+    }
     match event {
-        BroadcastEvent::BindingModeChanged { previous_mode, mode } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "binding_mode_changed".into());
-            env_vars.insert("RIFT_PREVIOUS_BINDING_MODE".into(), previous_mode.clone());
-            env_vars.insert("RIFT_BINDING_MODE".into(), mode.clone());
+        WindowsChanged { windows, .. } => {
+            set("RIFT_WINDOW_COUNT", &windows.len())?;
+            set("RIFT_WINDOWS", &windows.join(","))?;
         }
-        BroadcastEvent::DisplaysChanged => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "displays_changed".into());
-        }
-        BroadcastEvent::ConfigChanged { revision } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "config_changed".into());
-            env_vars.insert("RIFT_CONFIG_REVISION".into(), revision.to_string());
-        }
-        BroadcastEvent::WorkspaceChanged {
-            workspace_id,
-            workspace_name,
-            space_id,
-            display_uuid,
-        } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "workspace_changed".into());
-            env_vars.insert("RIFT_WORKSPACE_ID".into(), workspace_id.to_string());
-            env_vars.insert("RIFT_WORKSPACE_NAME".into(), workspace_name.clone());
-            env_vars.insert("RIFT_SPACE_ID".into(), space_id.to_string());
-            if let Some(display_uuid) = display_uuid.as_ref() {
-                env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
+        WindowTitleChanged { window_id, .. } | FocusedWindowChanged { window_id, .. } => {
+            set("RIFT_WINDOW_ID", &window_id.to_debug_string())?;
+            if let WindowTitleChanged { previous_title, new_title, .. } = event {
+                set("RIFT_PREVIOUS_WINDOW_TITLE", previous_title)?;
+                set("RIFT_WINDOW_TITLE", new_title)?;
             }
         }
-        BroadcastEvent::WindowsChanged {
-            workspace_id,
-            workspace_name,
-            windows,
-            space_id,
-            display_uuid,
-        } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "windows_changed".into());
-            env_vars.insert("RIFT_WORKSPACE_ID".into(), workspace_id.to_string());
-            env_vars.insert("RIFT_WORKSPACE_NAME".into(), workspace_name.clone());
-            env_vars.insert("RIFT_WINDOW_COUNT".into(), windows.len().to_string());
-            env_vars.insert("RIFT_WINDOWS".into(), windows.join(","));
-            env_vars.insert("RIFT_SPACE_ID".into(), space_id.to_string());
-            if let Some(display_uuid) = display_uuid.as_ref() {
-                env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
-            }
-        }
-        BroadcastEvent::WindowTitleChanged {
-            window_id,
-            workspace_id,
-            workspace_index,
-            workspace_name,
-            previous_title,
-            new_title,
-            space_id,
-            display_uuid,
-        } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "window_title_changed".into());
-            env_vars.insert("RIFT_WINDOW_ID".into(), window_id.to_debug_string());
-            env_vars.insert("RIFT_WORKSPACE_ID".into(), workspace_id.to_string());
-            env_vars.insert("RIFT_WORKSPACE_NAME".into(), workspace_name.clone());
-            if let Some(workspace_index) = workspace_index {
-                env_vars.insert("RIFT_WORKSPACE_INDEX".into(), workspace_index.to_string());
-            }
-            env_vars.insert("RIFT_PREVIOUS_WINDOW_TITLE".into(), previous_title.clone());
-            env_vars.insert("RIFT_WINDOW_TITLE".into(), new_title.clone());
-            env_vars.insert("RIFT_SPACE_ID".into(), space_id.to_string());
-            if let Some(display_uuid) = display_uuid.as_ref() {
-                env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
-            }
-        }
-        BroadcastEvent::FocusedWindowChanged {
-            window_id,
-            workspace_id,
-            workspace_index,
-            workspace_name,
-            space_id,
-            display_uuid,
-        } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "focused_window_changed".into());
-            env_vars.insert("RIFT_WINDOW_ID".into(), window_id.to_debug_string());
-            env_vars.insert("RIFT_WORKSPACE_ID".into(), workspace_id.to_string());
-            env_vars.insert("RIFT_WORKSPACE_NAME".into(), workspace_name.clone());
-            if let Some(workspace_index) = workspace_index {
-                env_vars.insert("RIFT_WORKSPACE_INDEX".into(), workspace_index.to_string());
-            }
-            env_vars.insert("RIFT_SPACE_ID".into(), space_id.to_string());
-            if let Some(display_uuid) = display_uuid.as_ref() {
-                env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
-            }
-        }
-        BroadcastEvent::StacksChanged {
-            workspace_id,
-            workspace_index,
-            workspace_name,
+        StacksChanged {
             stacks,
             active_workspace_has_fullscreen,
-            space_id,
-            display_uuid,
+            ..
         } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), "stacks_changed".into());
-            env_vars.insert("RIFT_WORKSPACE_ID".into(), workspace_id.to_string());
-            env_vars.insert("RIFT_WORKSPACE_NAME".into(), workspace_name.clone());
-            if let Some(workspace_index) = workspace_index {
-                env_vars.insert("RIFT_WORKSPACE_INDEX".into(), workspace_index.to_string());
-            }
-            env_vars.insert("RIFT_STACK_COUNT".into(), stacks.len().to_string());
-            env_vars.insert(
-                "RIFT_ACTIVE_WORKSPACE_HAS_FULLSCREEN".into(),
-                active_workspace_has_fullscreen.to_string(),
-            );
-            env_vars.insert("RIFT_SPACE_ID".into(), space_id.to_string());
-            if let Some(display_uuid) = display_uuid.as_ref() {
-                env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
-            }
+            set("RIFT_STACK_COUNT", &stacks.len())?;
+            set(
+                "RIFT_ACTIVE_WORKSPACE_HAS_FULLSCREEN",
+                active_workspace_has_fullscreen,
+            )?;
         }
-        BroadcastEvent::LayoutChanged {
-            workspace_id,
-            workspace_index,
-            workspace_name,
-            space_id,
-            display_uuid,
-            layout: _,
-        }
-        | BroadcastEvent::SelectionChanged {
-            workspace_id,
-            workspace_index,
-            workspace_name,
-            space_id,
-            display_uuid,
-            layout: _,
-        } => {
-            env_vars.insert("RIFT_EVENT_TYPE".into(), event.kind().as_str().into());
-            env_vars.insert("RIFT_WORKSPACE_ID".into(), workspace_id.to_string());
-            env_vars.insert("RIFT_WORKSPACE_NAME".into(), workspace_name.clone());
-            if let Some(workspace_index) = workspace_index {
-                env_vars.insert("RIFT_WORKSPACE_INDEX".into(), workspace_index.to_string());
-            }
-            env_vars.insert("RIFT_SPACE_ID".into(), space_id.to_string());
-            if let Some(display_uuid) = display_uuid.as_ref() {
-                env_vars.insert("RIFT_DISPLAY_UUID".into(), display_uuid.clone());
-            }
-        }
+        _ => {}
     }
 
     let mut argv_storage: Vec<CString> = Vec::with_capacity(2 + subscription.args.len());
@@ -201,15 +129,9 @@ pub(crate) fn execute_serialized_cli_subscription(
         argv_storage.iter_mut().map(|s| s.as_ptr() as *mut c_char).collect();
     argv.push(ptr::null_mut());
 
-    let mut override_keys =
-        HashSet::<&[u8]>::with_capacity_and_hasher(env_vars.len() + 1, Default::default());
-    for k in env_vars.keys() {
-        override_keys.insert(k.as_bytes());
-    }
-    override_keys.insert(b"RIFT_EVENT_JSON");
     let mut env_storage: Vec<CString> = Vec::new();
     for (k, v) in std::env::vars_os() {
-        if override_keys.contains(k.as_bytes()) {
+        if env_vars.contains_key(k.as_bytes()) {
             continue;
         }
         let mut kv = k.as_bytes().to_vec();
@@ -217,17 +139,7 @@ pub(crate) fn execute_serialized_cli_subscription(
         kv.extend_from_slice(v.as_bytes());
         env_storage.push(CString::new(kv).unwrap());
     }
-    for (k, v) in env_vars {
-        let mut kv = k.into_bytes();
-        kv.push(b'=');
-        kv.extend_from_slice(v.as_bytes());
-        env_storage.push(CString::new(kv).unwrap());
-    }
-    env_storage.push(
-        CString::new(format!("RIFT_EVENT_JSON={event_json}")).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "event JSON contains NUL")
-        })?,
-    );
+    env_storage.extend(env_vars.into_values());
     let mut envp: Vec<*mut c_char> =
         env_storage.iter_mut().map(|s| s.as_ptr() as *mut c_char).collect();
     envp.push(ptr::null_mut());
@@ -259,23 +171,26 @@ pub(crate) fn execute_serialized_cli_subscription(
         let _ = unsafe { posix_spawnattr_destroy(&mut attr) };
         return Err(std::io::Error::from_raw_os_error(rc_fa));
     }
-    let devnull = CString::new("/dev/null").unwrap();
-    unsafe {
-        let _ = posix_spawn_file_actions_addopen(&mut fa, 0, devnull.as_ptr(), O_RDONLY, 0);
-        let _ = posix_spawn_file_actions_addopen(&mut fa, 1, devnull.as_ptr(), O_WRONLY, 0);
-        let _ = posix_spawn_file_actions_addopen(&mut fa, 2, devnull.as_ptr(), O_WRONLY, 0);
-    }
-
     let mut child_pid: pid_t = 0;
-    let rc = unsafe {
-        posix_spawnp(
-            &mut child_pid as *mut pid_t,
-            argv_storage[0].as_ptr(),
-            &fa as *const _,
-            &attr as *const _,
-            argv.as_mut_ptr(),
-            envp.as_mut_ptr(),
-        )
+    let rc = 'spawn: {
+        for (fd, flags) in [(0, O_RDONLY), (1, O_WRONLY), (2, O_WRONLY)] {
+            let rc = unsafe {
+                posix_spawn_file_actions_addopen(&mut fa, fd, c"/dev/null".as_ptr(), flags, 0)
+            };
+            if rc != 0 {
+                break 'spawn rc;
+            }
+        }
+        unsafe {
+            posix_spawnp(
+                &mut child_pid as *mut pid_t,
+                argv_storage[0].as_ptr(),
+                &fa as *const _,
+                &attr as *const _,
+                argv.as_mut_ptr(),
+                envp.as_mut_ptr(),
+            )
+        }
     };
 
     let _ = unsafe { posix_spawn_file_actions_destroy(&mut fa) };
@@ -288,9 +203,4 @@ pub(crate) fn execute_serialized_cli_subscription(
     crate::sys::dispatch::reap_on_exit_proc(child_pid);
 
     Ok(child_pid)
-}
-
-pub fn execute_cli_subscription(event: &BroadcastEvent, subscription: &CliSubscription) {
-    let exec = DefaultCliExecutor::new();
-    let _ = exec.execute(event, subscription);
 }

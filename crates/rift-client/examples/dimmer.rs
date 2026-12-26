@@ -101,7 +101,7 @@ impl Dimmer {
             .into_iter()
             .flat_map(|workspace| workspace.windows)
             .filter(|window| !window.is_focused)
-            .filter_map(|window| window.window_server_id.and_then(|id| id.try_into().ok()))
+            .filter_map(|window| window.window_server_id)
             .collect();
 
         let mut dimmed = lock(&self.dimmed);

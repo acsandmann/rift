@@ -233,11 +233,6 @@ impl RiftMachClient {
         self.request(RiftRequest::ExecuteCommand { command })
     }
 
-    /// Executes a typed Rift command.
-    pub fn execute_command(&self, command: RiftCommand) -> Result<Value, ClientError> {
-        self.execute(command)
-    }
-
     /// Subscribes to an event and returns a handle that blocks for future events.
     pub fn subscribe(&self, event: EventKind) -> Result<RiftMachSubscription, ClientError> {
         self.start_subscription::<Value>(RiftRequest::Subscribe { event })
@@ -277,7 +272,9 @@ impl RiftMachClient {
                 payload = unsafe { receive_message(reply_port.name, Some(timeout))?.1 };
                 continue;
             }
-            return match parse_json_payload::<RiftResponse<T>>(&payload, "response")? {
+            let response = serde_json::from_value::<RiftResponse<T>>(value)
+                .map_err(|source| ClientError::Decode { kind: "response", source })?;
+            return match response {
                 RiftResponse::Success { data } => Ok((data, RiftMachSubscription {
                     reply_port,
                     pending: Mutex::new(pending),

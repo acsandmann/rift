@@ -40,6 +40,16 @@ impl EventKind {
     }
 }
 
+impl std::str::FromStr for EventKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim().to_ascii_lowercase();
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&value))
+            .map_err(|err| err.to_string())
+    }
+}
+
 impl fmt::Display for EventKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
@@ -227,6 +237,19 @@ mod tests {
                 children: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn global_events_and_wildcard_parse_from_subscription_names() {
+        for kind in [
+            EventKind::BindingModeChanged,
+            EventKind::ConfigChanged,
+            EventKind::DisplaysChanged,
+            EventKind::All,
+        ] {
+            assert_eq!(kind.as_str().parse(), Ok(kind));
+        }
+        assert!("unknown".parse::<EventKind>().is_err());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crossbeam_channel::{Sender, TrySendError, bounded};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use parking_lot::Mutex;
+use rift_protocol::EventKind;
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
 
@@ -26,9 +27,9 @@ pub struct CliSubscription {
 }
 
 pub struct ServerState {
-    subscriptions_by_client: Arc<DashMap<ClientPort, Vec<String>>>,
-    subscriptions_by_event: Arc<DashMap<String, Vec<ClientPort>>>,
-    cli_subscriptions: Arc<Mutex<HashMap<String, Vec<CliSubscription>>>>,
+    subscriptions_by_client: DashMap<ClientPort, Vec<EventKind>>,
+    subscriptions_by_event: DashMap<EventKind, Vec<ClientPort>>,
+    cli_subscriptions: Mutex<HashMap<EventKind, Vec<CliSubscription>>>,
     event_dispatch_tx: OnceLock<Sender<DispatchBatch>>,
     /// Independent reasons to keep each client's send right and its one dead-name watch.
     leases: Mutex<HashMap<ClientPort, u8>>,
@@ -57,13 +58,10 @@ struct DispatchBatch {
 
 impl ServerState {
     pub fn new() -> Self {
-        let subscriptions_by_client = Arc::new(DashMap::new());
-        let subscriptions_by_event = Arc::new(DashMap::new());
-        let cli_subscriptions = Arc::new(Mutex::new(HashMap::default()));
         Self {
-            subscriptions_by_client,
-            subscriptions_by_event,
-            cli_subscriptions,
+            subscriptions_by_client: DashMap::new(),
+            subscriptions_by_event: DashMap::new(),
+            cli_subscriptions: Mutex::default(),
             event_dispatch_tx: OnceLock::new(),
             leases: Mutex::default(),
         }
@@ -103,7 +101,7 @@ impl ServerState {
         self.leases.lock().get(&port).is_some_and(|held| held & lease as u8 != 0)
     }
 
-    pub fn subscribe_client(&self, client_port: ClientPort, event: String) -> bool {
+    pub fn subscribe_client(&self, client_port: ClientPort, event: EventKind) -> bool {
         info!("Client {} subscribing to event: {}", client_port, event);
         let mut added = false;
 
@@ -111,7 +109,7 @@ impl ServerState {
             Entry::Occupied(mut entry) => {
                 let subs = entry.get_mut();
                 if !subs.contains(&event) {
-                    subs.push(event.clone());
+                    subs.push(event);
                     added = true;
                 }
             }
@@ -121,13 +119,13 @@ impl ServerState {
                     return false;
                 }
                 added = true;
-                entry.insert(vec![event.clone()]);
+                entry.insert(vec![event]);
             }
         }
 
         if added {
             self.subscriptions_by_event
-                .entry(event.clone())
+                .entry(event)
                 .and_modify(|clients| {
                     if !clients.contains(&client_port) {
                         clients.push(client_port);
@@ -139,7 +137,7 @@ impl ServerState {
         true
     }
 
-    pub fn unsubscribe_client(&self, client_port: ClientPort, event: String) {
+    pub fn unsubscribe_client(&self, client_port: ClientPort, event: EventKind) {
         info!("Client {} unsubscribing from event: {}", client_port, event);
         let mut removed = false;
         let mut removed_client_entry = false;
@@ -170,7 +168,7 @@ impl ServerState {
         }
     }
 
-    pub fn subscribe_cli(&self, event: String, command: String, args: Vec<String>) {
+    pub fn subscribe_cli(&self, event: EventKind, command: String, args: Vec<String>) {
         info!(
             "CLI subscribing to event '{}' with command: {} {:?}",
             event, command, args
@@ -179,7 +177,7 @@ impl ServerState {
         let subscription = CliSubscription { command, args };
 
         let mut guard = self.cli_subscriptions.lock();
-        let list = guard.entry(event.clone()).or_insert_with(Vec::new);
+        let list = guard.entry(event).or_default();
         let is_duplicate = list
             .iter()
             .any(|s| s.command == subscription.command && s.args == subscription.args);
@@ -191,7 +189,7 @@ impl ServerState {
         }
     }
 
-    pub fn unsubscribe_cli(&self, event: String) {
+    pub fn unsubscribe_cli(&self, event: EventKind) {
         info!("CLI unsubscribing from event: {}", event);
         let mut guard = self.cli_subscriptions.lock();
         let removed = guard.remove(&event).map(|v| v.len()).unwrap_or(0);
@@ -217,24 +215,21 @@ impl ServerState {
     }
 
     pub fn publish(&self, event: BroadcastEvent) {
-        let event_name = event.kind().as_str();
+        let kinds = [event.kind(), EventKind::All];
         let mut targets: HashSet<ClientPort> = HashSet::default();
-        if let Some(clients) = self.subscriptions_by_event.get(event_name) {
-            targets.extend(clients.iter().copied());
+        for kind in &kinds {
+            if let Some(clients) = self.subscriptions_by_event.get(kind) {
+                targets.extend(clients.iter().copied());
+            }
         }
-        if let Some(clients) = self.subscriptions_by_event.get("*") {
-            targets.extend(clients.iter().copied());
-        }
-        // Snapshot registrations before executing commands; never hold subscription
-        // locks across serialization or process creation.
-        let mut relevant: Vec<CliSubscription> = Vec::new();
+        // Never hold subscription locks across serialization or process creation.
+        let mut relevant = Vec::new();
         {
             let guard = self.cli_subscriptions.lock();
-            if let Some(list) = guard.get(event_name) {
-                relevant.extend(list.iter().cloned());
-            }
-            if let Some(list) = guard.get("*") {
-                relevant.extend(list.iter().cloned());
+            for kind in &kinds {
+                if let Some(list) = guard.get(kind) {
+                    relevant.extend_from_slice(list);
+                }
             }
         }
         if targets.is_empty() && relevant.is_empty() {
@@ -248,11 +243,13 @@ impl ServerState {
             }
         };
         for subscription in relevant {
-            let _ = crate::ipc::cli_exec::execute_serialized_cli_subscription(
+            if let Err(err) = crate::ipc::cli_exec::execute_serialized_cli_subscription(
                 &event,
                 &event_json,
                 &subscription,
-            );
+            ) {
+                warn!("Failed to run CLI subscription {}: {err}", subscription.command);
+            }
         }
         if targets.is_empty() {
             return;
@@ -349,8 +346,8 @@ mod tests {
         let notices = || unsafe { test_support::drain(notify) };
         let subscribed = |claims: bool| {
             let client = unsafe { mach_allocate_reply_port() }.unwrap();
-            assert!(state.subscribe_client(client, "a".into()));
-            assert!(state.subscribe_client(client, "b".into()));
+            assert!(state.subscribe_client(client, EventKind::ConfigChanged));
+            assert!(state.subscribe_client(client, EventKind::All));
             assert!(state.set_lease(client, PortLease::Claims, claims));
             assert!(state.set_lease(client, PortLease::Claims, claims));
             client
@@ -363,8 +360,8 @@ mod tests {
 
         // Dropping every subscription keeps the claims' watch.
         let client = subscribed(true);
-        state.unsubscribe_client(client, "a".into());
-        state.unsubscribe_client(client, "b".into());
+        state.unsubscribe_client(client, EventKind::ConfigChanged);
+        state.unsubscribe_client(client, EventKind::All);
         unsafe { test_support::destroy_receive_right(client) };
         assert_eq!(notices(), [(DEAD_NAME, client)]);
         state.remove_client(client);
@@ -399,8 +396,8 @@ mod tests {
 
         // With no lease left the watch is cancelled.
         let client = subscribed(false);
-        state.unsubscribe_client(client, "a".into());
-        state.unsubscribe_client(client, "b".into());
+        state.unsubscribe_client(client, EventKind::ConfigChanged);
+        state.unsubscribe_client(client, EventKind::All);
         unsafe { test_support::destroy_receive_right(client) };
         // Only the cancelled requests' send-once notices remain.
         assert!(notices().iter().all(|(id, _)| *id != DEAD_NAME));
