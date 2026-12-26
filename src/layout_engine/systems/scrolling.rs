@@ -39,6 +39,9 @@ enum ColumnWidth {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 struct Row {
+    // Horizontal order survives vertical reordering and snapshot restores.
+    #[serde(default)]
+    split_index: usize,
     window: WindowId,
     height: f64,
 }
@@ -805,6 +808,7 @@ impl From<StoredLayoutState> for LayoutState {
                         .into_iter()
                         .enumerate()
                         .map(|(i, window)| Row {
+                            split_index: i,
                             window,
                             height: c.height_weights.get(i).copied().unwrap_or(1.0),
                         })
@@ -812,6 +816,15 @@ impl From<StoredLayoutState> for LayoutState {
                 }
                 if c.rows.is_empty() {
                     return None;
+                }
+                // Older snapshots have no split indices. Fall back to row order.
+                let mut seen = vec![false; c.rows.len()];
+                if c.rows.iter().any(|r| {
+                    r.split_index >= seen.len() || std::mem::replace(&mut seen[r.split_index], true)
+                }) {
+                    for (i, row) in c.rows.iter_mut().enumerate() {
+                        row.split_index = i;
+                    }
                 }
                 if c.id == 0 {
                     c.id = next;
@@ -955,7 +968,11 @@ impl Arrangement {
         self.next_column_id += 2; // Even container IDs never collide with odd window IDs.
         self.columns.insert(index.min(self.columns.len()), Column {
             id,
-            rows: vec![Row { window: wid, height: weight }],
+            rows: vec![Row {
+                split_index: 0,
+                window: wid,
+                height: weight,
+            }],
             active_window: 0,
             width,
         });
@@ -972,7 +989,13 @@ impl Arrangement {
         let selected = self.selected(inactive);
         let column = &mut self.columns[col];
         let width = column.width;
-        let weight = column.rows.remove(row).height;
+        let removed = column.rows.remove(row);
+        for peer in &mut column.rows {
+            if peer.split_index > removed.split_index {
+                peer.split_index -= 1;
+            }
+        }
+        let weight = removed.height;
         if row < column.active_window {
             column.active_window -= 1;
         }
@@ -997,9 +1020,13 @@ impl Arrangement {
         action: WindowDropAction,
         inactive: &HashSet<WindowId>,
     ) -> bool {
-        if source == target || self.locate(source).is_none() || self.locate(target).is_none() {
+        let (Some((from, slot)), Some((to, _))) = (self.locate(source), self.locate(target)) else {
+            return false;
+        };
+        if source == target {
             return false;
         }
+        let original = self.columns[from].rows[slot].split_index;
         let (width, weight) = self.detach(source, inactive).unwrap();
         let (col, row) = self.locate(target).unwrap();
         match action {
@@ -1009,7 +1036,21 @@ impl Arrangement {
                 if row <= column.active_window {
                     column.active_window += 1;
                 }
-                column.rows.insert(row, Row { window: source, height: weight });
+                let split_index = match from.cmp(&to) {
+                    std::cmp::Ordering::Less => 0,
+                    std::cmp::Ordering::Equal => original,
+                    std::cmp::Ordering::Greater => column.rows.len(),
+                };
+                for peer in &mut column.rows {
+                    if peer.split_index >= split_index {
+                        peer.split_index += 1;
+                    }
+                }
+                column.rows.insert(row, Row {
+                    split_index,
+                    window: source,
+                    height: weight,
+                });
             }
             WindowDropAction::Insert(direction @ (Direction::Left | Direction::Right)) => {
                 self.new_column(
@@ -2177,6 +2218,14 @@ impl LayoutSystem for ScrollingLayoutSystem {
                 state.mutate(&self.settings, &self.inactive, |state| {
                     let mut neighbor = state.arrangement.columns.remove(target);
                     let column = &mut state.arrangement.columns[col - usize::from(target < col)];
+                    let (left, right) = if target < col {
+                        (&neighbor.rows, &mut column.rows)
+                    } else {
+                        (&column.rows, &mut neighbor.rows)
+                    };
+                    for row in right {
+                        row.split_index += left.len();
+                    }
                     column.rows.append(&mut neighbor.rows);
                     state.arrangement.activate(selected);
                 });
@@ -2188,27 +2237,45 @@ impl LayoutSystem for ScrollingLayoutSystem {
                 else {
                     return EditResult::Raise(Vec::new());
                 };
+                if state.arrangement.columns[col].rows.len() < 2 {
+                    return EditResult::Raise(Vec::new());
+                }
                 let selected = state.arrangement.selected(&self.inactive).unwrap();
-                let moved: Vec<_> = state.arrangement.columns[col]
-                    .windows()
-                    .copied()
-                    .filter(|w| *w != selected)
-                    .collect();
+                let mut rows = state.arrangement.columns[col].rows.clone();
+                rows.sort_by_key(|row| row.split_index);
+                let width = state.arrangement.columns[col].width;
+                let moved: Vec<_> =
+                    rows.iter().map(|row| row.window).filter(|w| *w != selected).collect();
                 state.camera.transient_restore = None;
                 state.mutate(&self.settings, &self.inactive, |state| {
-                    for (index, &wid) in moved.iter().enumerate() {
-                        let (width, weight) =
-                            state.arrangement.detach(wid, &self.inactive).unwrap();
-                        state.arrangement.new_column(col + 1 + index, wid, width, weight);
+                    state.arrangement.columns.remove(col);
+                    for (offset, row) in rows.into_iter().enumerate() {
+                        state.arrangement.new_column(col + offset, row.window, width, row.height);
                     }
                     state.arrangement.activate(selected);
                 });
                 moved
             }),
-            LayoutEdit::Group(GroupEdit::Unjoin) => EditResult::from(
-                self.parent_of_selection_is_stacked(layout)
-                    && self.move_selection(layout, Direction::Right),
-            ),
+            LayoutEdit::Group(GroupEdit::Unjoin) => EditResult::from(self.split_selected(layout)),
+            LayoutEdit::Rebalance => {
+                let Some(state) = self.layouts.get_mut(layout) else {
+                    return EditResult::Unchanged;
+                };
+                if state.arrangement.columns.is_empty() || !state.arrangement.fullscreen.is_empty()
+                {
+                    return EditResult::Unchanged;
+                }
+                state.mutate(&self.settings, &self.inactive, |state| {
+                    for column in &mut state.arrangement.columns {
+                        column.width = ColumnWidth::Default;
+                        for row in &mut column.rows {
+                            row.height = 1.0;
+                        }
+                    }
+                });
+                state.reveal(&self.settings);
+                EditResult::Changed
+            }
             LayoutEdit::Resize { amount, orientation } => {
                 if !amount.is_finite() {
                     return EditResult::Unchanged;
@@ -2320,8 +2387,11 @@ impl ScrollingLayoutSystem {
         };
         state.mutate(&self.settings, &self.inactive, |state| {
             let selected = state.arrangement.selected(&self.inactive);
-            let a = state.arrangement.columns[ac].rows[ar];
-            let b = state.arrangement.columns[bc].rows[br];
+            let mut a = state.arrangement.columns[ac].rows[ar];
+            let mut b = state.arrangement.columns[bc].rows[br];
+            if ac != bc {
+                std::mem::swap(&mut a.split_index, &mut b.split_index);
+            }
             state.arrangement.columns[ac].rows[ar] = b;
             state.arrangement.columns[bc].rows[br] = a;
             if let Some(wid) = selected {
@@ -2329,6 +2399,23 @@ impl ScrollingLayoutSystem {
             }
         });
         true
+    }
+
+    fn split_selected(&mut self, layout: LayoutId) -> bool {
+        let Some((state, col, row)) = Self::selected_mut(&mut self.layouts, layout, &self.inactive)
+        else {
+            return false;
+        };
+        let rows = &state.arrangement.columns[col].rows;
+        if rows.len() < 2 {
+            return false;
+        }
+        let side = if rows[row].split_index == 0 {
+            Direction::Left
+        } else {
+            Direction::Right
+        };
+        self.move_selection(layout, side)
     }
 
     fn apply_target_drop(
@@ -2484,7 +2571,7 @@ impl ScrollingLayoutSystem {
                 let windows = column
                     .rows
                     .iter()
-                    .map(|&Row { window, height }| {
+                    .map(|&Row { window, height, .. }| {
                         let fullscreen = state.arrangement.fullscreen.get(&window);
                         rift_protocol::ContainerTreeNode {
                             node_id: (((window.pid as u32 as u64) << 32)
@@ -2620,6 +2707,32 @@ pub(crate) mod tests {
                     .changed()
             );
         }
+    }
+
+    #[test]
+    fn rebalance_and_order_preserving_unjoin() {
+        let mut f = Fixture::new(3);
+        f.select(1);
+        let _ = f.system.edit(f.layout, LayoutEdit::Resize {
+            amount: 0.2,
+            orientation: ResizeOrientation::Horizontal,
+        });
+        assert_eq!(f.frame(1).size.width, 700.);
+        assert!(f.system.edit(f.layout, LayoutEdit::Rebalance).changed());
+        assert_eq!(f.frame(1).size.width, 500.);
+
+        f.select(3);
+        let _ = f.system.edit(f.layout, LayoutEdit::Group(GroupEdit::Join(Direction::Left)));
+        f.select(2);
+        assert!(f.system.move_selection(f.layout, Direction::Down));
+        let _ = f.system.edit(f.layout, LayoutEdit::Group(GroupEdit::Unjoin));
+        let order: Vec<_> = f.system.layouts[f.layout]
+            .arrangement
+            .columns
+            .iter()
+            .map(|c| c.rows[0].window)
+            .collect();
+        assert_eq!(order, [wid(1), wid(2), wid(3)]);
     }
 
     #[test]

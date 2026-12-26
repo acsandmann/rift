@@ -315,7 +315,7 @@ enum LayoutCommands {
     ToggleStack,
     /// Switch between horizontal and vertical arrangements
     ToggleOrientation,
-    /// Even out split sizes along each axis (bsp and traditional layouts only)
+    /// Even out split sizes along each axis (bsp, traditional, and scrolling layouts)
     Balance,
     /// Unjoin previously joined windows
     Unjoin,
