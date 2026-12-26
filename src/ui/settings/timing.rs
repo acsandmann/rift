@@ -1,5 +1,9 @@
 //! Opt-in Settings phase measurements and parent-to-visible startup latency.
+use std::sync::LazyLock;
 use std::time::Instant;
+
+static ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("RIFT_SETTINGS_STARTUP_TIMING").as_deref() == Ok("1"));
 
 #[derive(Clone, Copy)]
 pub struct Start {
@@ -17,11 +21,10 @@ fn cpu_time() -> std::time::Duration {
 }
 
 pub fn start() -> Option<Start> {
-    (std::env::var_os("RIFT_SETTINGS_STARTUP_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")))
-        .then(|| Start {
-            wall: Instant::now(),
-            cpu: cpu_time(),
-        })
+    (*ENABLED).then(|| Start {
+        wall: Instant::now(),
+        cpu: cpu_time(),
+    })
 }
 
 pub fn finish(start: Option<Start>, stage: &str) {
@@ -47,7 +50,7 @@ pub fn spawn_time_ns() -> u64 {
 }
 
 pub fn finish_from_parent(stage: &str) {
-    if start().is_none() {
+    if !*ENABLED {
         return;
     }
     if let Some(parent) = std::env::var("RIFT_SETTINGS_SPAWN_TIME_NS")

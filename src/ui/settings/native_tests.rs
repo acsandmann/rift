@@ -412,7 +412,7 @@ pub fn run(ui: Ui) {
             ("Utility".into(), "dev.test.Utility".into()),
         ]);
         settings.router.model.env.rebuild_applications();
-        assert_eq!(settings.router.model.env.inventory.borrow().len(), 2);
+        assert_eq!(settings.router.model.env.inventory.borrow().choices.len(), 2);
         assert!(
             settings
                 .router
@@ -440,7 +440,7 @@ pub fn run(ui: Ui) {
         );
         settings.refresh_applications(Vec::new());
         assert_eq!(
-            draft.env.inventory.borrow().len(),
+            draft.env.inventory.borrow().choices.len(),
             1,
             "runtime refresh reaches the open editor"
         );

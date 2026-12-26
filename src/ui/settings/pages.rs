@@ -290,14 +290,7 @@ fn about(ui: Ui, env: &Rc<Env>) -> SettingsPage {
         .push(caption("made with"))
         .push(heart)
         .push(caption("by acsandmann"));
-    let (leading, trailing) = (Spacer::new(&ui), Spacer::new(&ui));
-    let equal = leading
-        .ns_view()
-        .widthAnchor()
-        .constraintEqualToAnchor(&trailing.ns_view().widthAnchor());
-    let credit = HStack::new(&ui).push(leading).push(credit).push(trailing);
-    equal.setActive(true);
-    let footer = VStack::new(&ui).spacing(4.0).push(credit);
+    let footer = VStack::new(&ui).spacing(4.0).push(centered(&ui, credit));
     let (top, bottom) = (Spacer::new(&ui), Spacer::new(&ui));
     top.height(8.0);
     bottom.min_height(8.0);
@@ -421,16 +414,16 @@ pub(super) fn set_spacing_gap(
 ) {
     let gaps = &mut source.settings.layout.gaps;
     let mut effective = gaps.effective_for_display(display);
-    let slots = if outer {
+    let slots: &mut [&mut f64] = if outer {
         let o = &mut effective.outer;
-        vec![&mut o.top, &mut o.right, &mut o.bottom, &mut o.left]
+        &mut [&mut o.top, &mut o.right, &mut o.bottom, &mut o.left]
     } else {
         let i = &mut effective.inner;
-        vec![&mut i.horizontal, &mut i.vertical]
+        &mut [&mut i.horizontal, &mut i.vertical]
     };
-    for (index, slot) in slots.into_iter().enumerate() {
+    for (index, slot) in slots.iter_mut().enumerate() {
         if axis.is_none_or(|axis| axis == index) {
-            *slot = value;
+            **slot = value;
         }
     }
     match (display, outer) {
@@ -470,7 +463,7 @@ pub(super) fn layout_spacing(ui: Ui, model: &Rc<Model>) -> Page {
             title,
             1.0,
             true,
-            Some(Rc::new(|_: &ConfigSource| (0.0, 100.0))),
+            |_| Some((0.0, 100.0)),
             move |source| spacing_gap(source, None, outer, None),
             move |source, value| set_spacing_gap(source, None, outer, None, value),
         );
@@ -489,7 +482,7 @@ pub(super) fn layout_spacing(ui: Ui, model: &Rc<Model>) -> Page {
                     &format!("{title}, {name}"),
                     1.0,
                     true,
-                    None,
+                    |_| None,
                     move |source| spacing_gap(source, None, outer, Some(axis)),
                     move |source, value| set_spacing_gap(source, None, outer, Some(axis), value),
                 );
@@ -527,6 +520,16 @@ pub(super) fn layout_spacing(ui: Ui, model: &Rc<Model>) -> Page {
     f.finish(page)
 }
 
+fn centered(ui: &Ui, view: impl NativeView) -> HStack {
+    let (leading, trailing) = (Spacer::new(ui), Spacer::new(ui));
+    let equal = leading.ns_view().widthAnchor();
+    let other = trailing.ns_view().widthAnchor();
+    let row = HStack::new(ui).push(leading).push(view).push(trailing);
+    // Equal margins once both share the row.
+    equal.constraintEqualToAnchor(&other).setActive(true);
+    row
+}
+
 /// A spacing preview centered above its editor, like a display arrangement, with an
 /// optional control beneath it.
 pub(super) fn stage(
@@ -534,24 +537,15 @@ pub(super) fn stage(
     preview: impl NativeView,
     below: Option<Box<dyn NativeView>>,
 ) -> VStack {
-    let centered = |view: Box<dyn NativeView>| {
-        let (leading, trailing) = (Spacer::new(ui), Spacer::new(ui));
-        let equal = leading.ns_view().widthAnchor();
-        let other = trailing.ns_view().widthAnchor();
-        let row = HStack::new(ui).push(leading).push(view).push(trailing);
-        // Equal margins once both share the row.
-        equal.constraintEqualToAnchor(&other).setActive(true);
-        row
-    };
     let stage = VStack::new(ui).spacing(10.0).insets(Insets {
         top: 4.0,
         left: 0.0,
         bottom: 4.0,
         right: 0.0,
     });
-    let stage = stage.push(centered(Box::new(preview)));
+    let stage = stage.push(centered(ui, preview));
     match below {
-        Some(view) => stage.push(centered(view)),
+        Some(view) => stage.push(centered(ui, view)),
         None => stage,
     }
 }
@@ -1009,19 +1003,6 @@ fn advanced(ui: Ui, model: &Rc<Model>) -> Page {
     )
 }
 
-pub(super) fn optional_number(value: &str) -> Result<Option<f64>, String> {
-    if value.trim().is_empty() {
-        return Ok(None);
-    }
-    value
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(Some)
-        .ok_or_else(|| "Enter a number, or leave blank to use Default".into())
-}
-
 fn focus_suspend(f: &mut FormBuilder) -> Section {
     use super::commands::{from_rift_modifiers, recorded_key, to_rift_modifiers};
     use crate::sys::hotkey::{Hotkey, HotkeySpec};
@@ -1042,14 +1023,13 @@ fn focus_suspend(f: &mut FormBuilder) -> Section {
         }
     };
     let record = submit.clone();
+    let error = Rc::downgrade(&message);
     let recorder = Rc::new(KeyRecorder::new(&ui).on_change(move |value| {
-        record(
-            value
-                .as_ref()
-                .and_then(recorded_key)
-                .and_then(|v| v.parse::<Hotkey>().ok())
-                .map(HotkeySpec::Hotkey),
-        );
+        let Some(key) = value else { return record(None) };
+        match recorded_key(&key).and_then(|text| text.parse::<Hotkey>().ok()) {
+            Some(key) => record(Some(HotkeySpec::Hotkey(key))),
+            None => report(&error, &Err("This key cannot be assigned as a shortcut".into())),
+        }
     }));
     let record = submit.clone();
     let modifier_recorder = Rc::new(ModifierRecorder::new(&ui).on_change(move |flags| {

@@ -117,7 +117,6 @@ fn describe(entry: &Draft) -> String {
         "New window position" => "Choose where newly opened windows appear.",
         "Default layout" => "Choose the layout used by default.",
         "App rules" => "Choose how Rift handles an application's windows.",
-        "Workspace rules" => "Assign matching windows to a workspace.",
         "Keyboard shortcuts" => "View, add, and edit keyboard shortcuts.",
         "Display overrides" => "Customize spacing and column widths for one display.",
         "Workspaces" => "Add workspaces and customize their names and layouts.",

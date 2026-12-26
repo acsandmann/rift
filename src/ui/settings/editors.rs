@@ -15,25 +15,15 @@ use cgs::ui::window::Popover;
 use cgs::ui::{CGPoint, Insets, Ui};
 use objc2_app_kit::NSAccessibility;
 
-use super::pages::{layouts, optional_number};
+use super::pages::layouts;
 use super::*;
 use crate::common::config::*;
 
 /// Workspace records use a native collection and a small attached detail editor.
-type WorkspaceEntry = (usize, String, Option<LayoutMode>);
+type WorkspaceEntry = (usize, String, LayoutMode);
 
 /// Retain only the open editor, so its controls stay synchronized with ConfigActor.
 fn record_editor(
-    ui: Ui,
-    model: &Rc<Model>,
-    title: &str,
-    build: impl FnOnce(&Rc<Model>) -> Page,
-    scrolling: bool,
-) {
-    record_editor_with_delete(ui, model, title, build, scrolling, None);
-}
-
-fn record_editor_with_delete(
     ui: Ui,
     model: &Rc<Model>,
     title: &str,
@@ -66,6 +56,29 @@ fn record_editor_with_delete(
     let message = Rc::new(ValidationMessage::new(&ui));
     let error = Rc::downgrade(&message);
     let weak = Rc::downgrade(model);
+    let base = draft.draft.as_ref().unwrap().base.clone();
+    let submit = move |edit: SourceEdit, conflict: &'static str| {
+        let Some(model) = weak.upgrade() else { return };
+        let (base, weak, error) = (base.clone(), weak.clone(), error.clone());
+        model.submit_edit(
+            Box::new(move |source| {
+                if *source != *base {
+                    return Err(conflict.into());
+                }
+                edit(source)
+            }),
+            Box::new(move |result| {
+                if let Some(model) = weak.upgrade() {
+                    match result {
+                        Ok(()) => model.close_sheet(),
+                        Err(_) => report(&error, &result),
+                    }
+                }
+            }),
+        );
+    };
+    let save = submit.clone();
+    let weak = Rc::downgrade(model);
     let weak_draft = Rc::downgrade(&draft);
     cancel.set_on_done(move || {
         // Commit the field editor before reading the draft, including numeric fields.
@@ -76,72 +89,26 @@ fn record_editor_with_delete(
             return;
         }
         let value = draft.source.borrow().clone();
-        let base = draft.draft.as_ref().unwrap().base.clone();
-        if value == base {
+        if value == draft.draft.as_ref().unwrap().base {
             model.close_sheet();
             return;
         }
-        let weak = Rc::downgrade(&model);
-        let error = error.clone();
-        model.submit_edit(
+        save(
             Box::new(move |source| {
-                if *source != *base {
-                    return Err(
-                        "Settings changed elsewhere. Cancel and reopen this editor to try again."
-                            .into(),
-                    );
-                }
                 *source = value.as_ref().clone();
                 Ok(())
             }),
-            Box::new(move |result| {
-                if let Some(model) = weak.upgrade() {
-                    match result {
-                        Ok(()) => {
-                            model.close_sheet();
-                        }
-                        Err(text) => {
-                            if let Some(error) = error.upgrade() {
-                                error.set_validation(&Validation::Error(text));
-                            }
-                        }
-                    }
-                }
-            }),
+            "Settings changed elsewhere. Cancel and reopen this editor to try again.",
         );
     });
     let footer: Rc<dyn NativeView> = if let Some(index) = delete_rule {
-        let weak = Rc::downgrade(model);
-        let base = draft.draft.as_ref().unwrap().base.clone();
-        let error = Rc::downgrade(&message);
         let delete = Button::new(&ui, "Delete Rule").on_click(move || {
-            let Some(model) = weak.upgrade() else { return };
-            let base = base.clone();
-            let weak = Rc::downgrade(&model);
-            let error = error.clone();
-            model.submit_edit(
+            submit(
                 Box::new(move |source| {
-                    if *source != *base {
-                        return Err(
-                            "Settings changed elsewhere. Reopen this rule before deleting it."
-                                .into(),
-                        );
-                    }
                     source.virtual_workspaces.app_rules.remove(index);
                     Ok(())
                 }),
-                Box::new(move |result| {
-                    if let Some(model) = weak.upgrade() {
-                        match result {
-                            Ok(()) => model.close_sheet(),
-                            Err(text) => {
-                                if let Some(error) = error.upgrade() {
-                                    error.set_validation(&Validation::Error(text));
-                                }
-                            }
-                        }
-                    }
-                }),
+                "Settings changed elsewhere. Reopen this rule before deleting it.",
             );
         });
         delete
@@ -205,7 +172,7 @@ pub(super) fn workspaces(ui: Ui, model: &Rc<Model>) -> Page {
             record_editor(
                 ui,
                 &model,
-                &workspace_name(&model.source.borrow(), index),
+                &model.source.borrow().virtual_workspaces.workspace_name(index),
                 |draft| {
                     if index == draft.source.borrow().virtual_workspaces.default_workspace_count {
                         Arc::make_mut(&mut draft.source.borrow_mut())
@@ -215,6 +182,7 @@ pub(super) fn workspaces(ui: Ui, model: &Rc<Model>) -> Page {
                     workspace_detail(ui, draft, index)
                 },
                 false,
+                None,
             );
         }
     });
@@ -224,7 +192,7 @@ pub(super) fn workspaces(ui: Ui, model: &Rc<Model>) -> Page {
             &ui,
             |item| item.1.clone(),
             |(i, name, layout): &WorkspaceEntry| {
-                let layout = layout.map(super::pages::layout_title).unwrap_or("Default layout");
+                let layout = super::pages::layout_title(*layout);
                 if name == &format!("Workspace {}", i + 1) {
                     layout.to_string()
                 } else {
@@ -293,18 +261,13 @@ pub(super) fn workspaces(ui: Ui, model: &Rc<Model>) -> Page {
     let weak_table = Rc::downgrade(&table);
     let weak_actions = Rc::downgrade(&actions);
     f.sync.push(Box::new(move |source| {
-        let s = source;
-        let values: Vec<WorkspaceEntry> = {
-            (0..s.virtual_workspaces.default_workspace_count)
-                .map(|i| {
-                    (
-                        i,
-                        workspace_name(s, i),
-                        Some(workspace_layout(s, i).unwrap_or(s.settings.layout.mode)),
-                    )
-                })
-                .collect()
-        };
+        let values: Vec<_> = (0..source.virtual_workspaces.default_workspace_count)
+            .map(|i| {
+                let name = source.virtual_workspaces.workspace_name(i);
+                let layout = workspace_rules(source, i, &name).find_map(|r| r.layout);
+                (i, name, layout.unwrap_or(source.settings.layout.mode))
+            })
+            .collect();
         if let Some(table) = weak_table.upgrade() {
             let index = selected.get().filter(|i| *i < values.len());
             table.set_rows_if_changed(values);
@@ -725,30 +688,27 @@ pub(super) fn set_workspace_display(s: &mut ConfigSource, i: usize, display: Vec
     );
 }
 
-/// Ordered preferences from the last matching display rule, independently of layout.
-pub(super) fn workspace_display(s: &ConfigSource, i: usize) -> &[String] {
-    let name = s.virtual_workspaces.workspace_name(i);
+fn workspace_rules<'a>(
+    s: &'a ConfigSource,
+    i: usize,
+    name: &str,
+) -> impl Iterator<Item = &'a WorkspaceLayoutRule> {
     s.virtual_workspaces
         .workspace_rules
         .iter()
         .rev()
-        .filter(|r| selector_matches(&r.workspace, i, Some(&name)))
+        .filter(move |r| selector_matches(&r.workspace, i, Some(name)))
+}
+
+pub(super) fn workspace_display(s: &ConfigSource, i: usize) -> &[String] {
+    let name = s.virtual_workspaces.workspace_name(i);
+    workspace_rules(s, i, &name)
         .find_map(|r| r.display.as_deref())
         .unwrap_or_default()
 }
 
-/// The layout workspace `i` sets for itself, if any.
 pub(super) fn workspace_layout(s: &ConfigSource, i: usize) -> Option<LayoutMode> {
-    let name = s.virtual_workspaces.workspace_name(i);
-    s.virtual_workspaces
-        .workspace_rules
-        .iter()
-        .rev()
-        .filter(|r| selector_matches(&r.workspace, i, Some(&name)))
-        .find_map(|r| r.layout)
-}
-pub(super) fn workspace_name(s: &ConfigSource, i: usize) -> String {
-    s.virtual_workspaces.workspace_name(i)
+    workspace_rules(s, i, &s.virtual_workspaces.workspace_name(i)).find_map(|r| r.layout)
 }
 
 fn workspace_popup(
@@ -785,7 +745,7 @@ fn workspace_popup(
             }
             names.extend(
                 (0..s.virtual_workspaces.default_workspace_count)
-                    .map(|i| format!("{} · {}", i + 1, workspace_name(s, i))),
+                    .map(|i| format!("{} · {}", i + 1, s.virtual_workspaces.workspace_name(i))),
             );
             input.set_items(&names);
             let selection = match get(s) {
@@ -822,7 +782,7 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
                 .get(index)
                 .map(|rule| rule_name(&model, rule))
                 .unwrap_or_else(|| "App Rule".into());
-            record_editor_with_delete(
+            record_editor(
                 ui,
                 &model,
                 &title,
@@ -994,7 +954,7 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
                     index => match &rule.workspace {
                         Some(WorkspaceSelector::Index(workspace)) => *workspace == index - 1,
                         Some(WorkspaceSelector::Name(name)) => {
-                            *name == workspace_name(&source, index - 1)
+                            *name == source.virtual_workspaces.workspace_name(index - 1)
                         }
                         None => false,
                     },
@@ -1030,7 +990,7 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
     let mut choices = vec!["All workspaces".to_owned()];
     choices.extend(
         (0..model.source.borrow().virtual_workspaces.default_workspace_count)
-            .map(|index| workspace_name(&model.source.borrow(), index)),
+            .map(|index| model.source.borrow().virtual_workspaces.workspace_name(index)),
     );
     for (index, title) in choices.into_iter().enumerate() {
         let filter = filter.clone();
@@ -1180,6 +1140,26 @@ fn application_icons<T, F: Fn(&T) -> Option<&str> + 'static>(
     move |item| env.upgrade()?.application_icons.get(bundle_id(item)?)
 }
 
+fn picker_button(
+    ui: Ui,
+    label: &str,
+    width: f64,
+    build: impl FnOnce(Weak<Popover>) -> VStack,
+) -> Button {
+    let popover = Rc::new_cyclic(|weak| {
+        let content = build(weak.clone());
+        content.width(width);
+        Popover::new(&ui, content)
+    });
+    let button = Button::new(&ui, label);
+    let anchor = WeakView::new(&button);
+    button.on_click(move || {
+        if let Some(view) = anchor.load() {
+            popover.show(&view);
+        }
+    })
+}
+
 fn app_picker(
     ui: Ui,
     model: &Rc<Model>,
@@ -1190,24 +1170,13 @@ fn app_picker(
         &ui,
         &model.env.inventory.borrow().display_name(&initial),
     ));
-    let dismissal = Rc::new(RefCell::new(Weak::<Popover>::new()));
-    let dismiss = dismissal.clone();
-    let content = application_picker(ui, model, move |target| {
-        choose(target);
-        if let Some(popover) = dismiss.borrow().upgrade() {
-            popover.close();
-        }
-    });
-    // A popover sizes to its content, and the search field and list have no width of their own.
-    content.width(360.0);
-    let popover = Rc::new(Popover::new(&ui, content));
-    *dismissal.borrow_mut() = Rc::downgrade(&popover);
-    let button = Button::new(&ui, "Change…");
-    let anchor = WeakView::new(&button);
-    let button = button.on_click(move || {
-        if let Some(view) = anchor.load() {
-            popover.show(&view);
-        }
+    let button = picker_button(ui, "Change…", 360.0, |dismiss| {
+        application_picker(ui, model, move |target| {
+            choose(target);
+            if let Some(popover) = dismiss.upgrade() {
+                popover.close();
+            }
+        })
     });
     (
         Rc::new(HStack::new(&ui).push(title.clone()).spacer(&ui).push(button)),
@@ -1231,6 +1200,7 @@ fn add_rule(ui: Ui, model: &Rc<Model>) {
             rule_detail(ui, draft, index)
         },
         true,
+        None,
     );
 }
 
@@ -1428,55 +1398,45 @@ fn window_tag_picker(f: &mut FormBuilder, model: &Rc<Model>, i: usize) -> Settin
             error.clone(),
         );
     });
-    let dismissal = Rc::new(RefCell::new(Weak::<Popover>::new()));
-    let dismiss = dismissal.clone();
-    let done = Button::new(&ui, "Done").on_click(move || {
-        if let Some(popover) = dismiss.borrow().upgrade() {
-            popover.close();
-        }
-    });
-    let heading = HStack::new(&ui)
-        .push(SectionTitle::new(&ui, "Raw window tags"))
-        .spacer(&ui)
-        .push(Caption::single_line(&ui, "Advanced use"));
-    let warning = GroupBox::with_insets(
-        &ui,
-        Caption::new(
+    let button = picker_button(ui, "Configure…", 440.0, |dismiss| {
+        let done = Button::new(&ui, "Done").on_click(move || {
+            if let Some(popover) = dismiss.upgrade() {
+                popover.close();
+            }
+        });
+        let heading = HStack::new(&ui)
+            .push(SectionTitle::new(&ui, "Raw window tags"))
+            .spacer(&ui)
+            .push(Caption::single_line(&ui, "Advanced use"));
+        let warning = GroupBox::with_insets(
             &ui,
-            "Low-level WindowServer flags can match unexpectedly and vary across apps and macOS versions. Use application or title matching for normal rules.",
-        ),
-        uniform_insets(10.0),
-    );
-    let list_header = HStack::new(&ui)
-        .push(Caption::single_line(&ui, "Required tags"))
-        .spacer(&ui)
-        .push(selected_count);
-    let footer = HStack::new(&ui).push(clear).spacer(&ui).push(done);
-    let content = VStack::new(&ui)
-        .spacing(10.0)
-        .insets(uniform_insets(16.0))
-        .push(heading)
-        .push(warning)
-        .push(search)
-        .push(list_header)
-        .push(GroupBox::with_insets(&ui, scroll, uniform_insets(0.0)))
-        .push(Caption::new(
-            &ui,
-            "All selected bits must be present. Other bits are allowed.",
-        ))
-        .push(Disclosure::new(&ui, "Custom bitmask", raw).compact())
-        .push(message.clone())
-        .push(Divider::new(&ui))
-        .push(footer);
-    content.width(440.0);
-    let popover = Rc::new(Popover::new(&ui, content));
-    *dismissal.borrow_mut() = Rc::downgrade(&popover);
-    let button = Button::new(&ui, "Configure…");
-    let anchor = WeakView::new(&button);
-    let button = button.on_click(move || {
-        if let Some(view) = anchor.load() {
-            popover.show(&view);
-        }
+            Caption::new(
+                &ui,
+                "Low-level WindowServer flags can match unexpectedly and vary across apps and macOS versions. Use application or title matching for normal rules.",
+            ),
+            uniform_insets(10.0),
+        );
+        let list_header = HStack::new(&ui)
+            .push(Caption::single_line(&ui, "Required tags"))
+            .spacer(&ui)
+            .push(selected_count);
+        let footer = HStack::new(&ui).push(clear).spacer(&ui).push(done);
+        VStack::new(&ui)
+            .spacing(10.0)
+            .insets(uniform_insets(16.0))
+            .push(heading)
+            .push(warning)
+            .push(search)
+            .push(list_header)
+            .push(GroupBox::with_insets(&ui, scroll, uniform_insets(0.0)))
+            .push(Caption::new(
+                &ui,
+                "All selected bits must be present. Other bits are allowed.",
+            ))
+            .push(Disclosure::new(&ui, "Custom bitmask", raw).compact())
+            .push(message.clone())
+            .push(Divider::new(&ui))
+            .push(footer)
     });
     SettingsRow::new(
         &ui,
@@ -1576,53 +1536,46 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
             HStack::new(&ui).push(picker_view).push(any_app),
         ))
         .footer(message);
-    let mut advanced = Section::new(&ui, "");
-    for (title, field) in [
-        ("Window title contains", 2),
-        ("Title regex", 3),
-        ("Bundle identifier", 0),
-        ("Application name", 1),
-        ("Accessibility role", 4),
-        ("Accessibility subrole", 5),
-    ] {
-        let row = f.text(
-            title,
-            move |s| {
-                s.virtual_workspaces
-                    .app_rules
-                    .get(i)
-                    .and_then(|r| match field {
-                        0 => r.app_id.clone(),
-                        1 => r.app_name.clone(),
-                        2 => r.title_substring.clone(),
-                        3 => r.title_regex.clone(),
-                        4 => r.ax_role.clone(),
-                        _ => r.ax_subrole.clone(),
-                    })
-                    .unwrap_or_default()
-            },
-            move |s, v| {
-                let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) else {
-                    return Err("Rule no longer exists".into());
-                };
-                let value = (!v.trim().is_empty()).then_some(v);
-                match field {
-                    0 => r.app_id = value,
-                    1 => r.app_name = value,
-                    2 => r.title_substring = value,
-                    3 => r.title_regex = value,
-                    4 => r.ax_role = value,
-                    _ => r.ax_subrole = value,
-                };
-                Ok(())
-            },
-        );
-        if field == 2 {
-            matches = matches.row(row);
-        } else {
-            advanced = advanced.row(row);
-        }
-    }
+    let mut matcher =
+        |title: &str,
+         get: fn(&AppWorkspaceRule) -> &Option<String>,
+         set: fn(&mut AppWorkspaceRule) -> &mut Option<String>| {
+            f.text(
+                title,
+                move |s| {
+                    s.virtual_workspaces
+                        .app_rules
+                        .get(i)
+                        .and_then(|r| get(r).clone())
+                        .unwrap_or_default()
+                },
+                move |s, v| {
+                    let rule =
+                        s.virtual_workspaces.app_rules.get_mut(i).ok_or("Rule no longer exists")?;
+                    *set(rule) = (!v.trim().is_empty()).then_some(v);
+                    Ok(())
+                },
+            )
+        };
+    matches = matches.row(matcher(
+        "Window title contains",
+        |r| &r.title_substring,
+        |r| &mut r.title_substring,
+    ));
+    let mut advanced = Section::new(&ui, "")
+        .row(matcher(
+            "Title regex",
+            |r| &r.title_regex,
+            |r| &mut r.title_regex,
+        ))
+        .row(matcher("Bundle identifier", |r| &r.app_id, |r| &mut r.app_id))
+        .row(matcher("Application name", |r| &r.app_name, |r| &mut r.app_name))
+        .row(matcher("Accessibility role", |r| &r.ax_role, |r| &mut r.ax_role))
+        .row(matcher(
+            "Accessibility subrole",
+            |r| &r.ax_subrole,
+            |r| &mut r.ax_subrole,
+        ));
     let workspace = workspace_popup(
         &mut f,
         "Workspace",
@@ -1719,7 +1672,13 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
                     .unwrap_or_default()
             },
             move |s, v| {
-                let value = optional_number(&v)?;
+                let value =
+                    match v.trim() {
+                        "" => None,
+                        text => Some(text.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(
+                            "Enter a number, or leave blank to use the existing geometry.",
+                        )?),
+                    };
                 if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
                     r.position = value.map(|v| {
                         let mut p = r.position.unwrap_or(AppRulePosition { x: 0.0, y: 0.0 });
@@ -2322,57 +2281,57 @@ fn display_options(ui: Ui, model: &Rc<Model>, uuid: String) -> Page {
             move |s| clear_gaps(s, &id, outer),
         ));
     }
-    const WIDTHS: [&str; 3] = ["Default", "Minimum", "Maximum"];
-    fn width_mut(o: &mut ScrollingWidthOverride, field: usize) -> &mut Option<f64> {
-        match field {
-            0 => &mut o.column_width_ratio,
-            1 => &mut o.min_column_width_ratio,
-            _ => &mut o.max_column_width_ratio,
-        }
-    }
-    fn inherited_width(s: &ScrollingLayoutSettings, field: usize) -> f64 {
-        [
-            s.column_width_ratio,
-            s.min_column_width_ratio,
-            s.max_column_width_ratio,
-        ][field]
-    }
     let message = Rc::new(ValidationMessage::new(&ui));
-    let fields = (0..3)
-        .map(|field| {
-            let (get_id, set_id) = (uuid.clone(), uuid.clone());
-            (
-                WIDTHS[field],
-                inherited_field(
-                    &mut f,
-                    &format!("{} column width", WIDTHS[field]),
-                    "%",
-                    100.0,
-                    Rc::downgrade(&message),
-                    move |s| {
-                        let scrolling = &s.settings.layout.scrolling;
-                        let own = scrolling.per_display.get(&get_id).and_then(|o| {
-                            [
-                                o.column_width_ratio,
-                                o.min_column_width_ratio,
-                                o.max_column_width_ratio,
-                            ][field]
-                        });
-                        (own, inherited_width(scrolling, field))
-                    },
-                    move |s, value| {
-                        let scrolling = &mut s.settings.layout.scrolling;
-                        let inherited = inherited_width(scrolling, field);
-                        let o = scrolling.per_display.entry(set_id.clone()).or_default();
-                        *width_mut(o, field) = value.filter(|v| (*v - inherited).abs() > 1e-9);
-                        if (0..3).all(|field| width_mut(o, field).is_none()) {
-                            scrolling.per_display.remove(&set_id);
-                        }
-                    },
-                ),
-            )
-        })
-        .collect();
+    let mut width = |label: &'static str,
+                     inherited: fn(&ScrollingLayoutSettings) -> f64,
+                     get: fn(&ScrollingWidthOverride) -> Option<f64>,
+                     set: fn(&mut ScrollingWidthOverride) -> &mut Option<f64>| {
+        let (get_id, set_id) = (uuid.clone(), uuid.clone());
+        let field = inherited_field(
+            &mut f,
+            &format!("{label} column width"),
+            "%",
+            100.0,
+            Rc::downgrade(&message),
+            move |s| {
+                let scrolling = &s.settings.layout.scrolling;
+                (
+                    scrolling.per_display.get(&get_id).and_then(get),
+                    inherited(scrolling),
+                )
+            },
+            move |s, value| {
+                let scrolling = &mut s.settings.layout.scrolling;
+                let inherited = inherited(scrolling);
+                let o = scrolling.per_display.entry(set_id.clone()).or_default();
+                *set(o) = value.filter(|v| (*v - inherited).abs() > 1e-9);
+                if *o == ScrollingWidthOverride::default() {
+                    scrolling.per_display.remove(&set_id);
+                }
+            },
+        );
+        (label, field)
+    };
+    let fields = vec![
+        width(
+            "Default",
+            |s| s.column_width_ratio,
+            |o| o.column_width_ratio,
+            |o| &mut o.column_width_ratio,
+        ),
+        width(
+            "Minimum",
+            |s| s.min_column_width_ratio,
+            |o| o.min_column_width_ratio,
+            |o| &mut o.min_column_width_ratio,
+        ),
+        width(
+            "Maximum",
+            |s| s.max_column_width_ratio,
+            |o| o.max_column_width_ratio,
+            |o| &mut o.max_column_width_ratio,
+        ),
+    ];
     let id = uuid.clone();
     let clear_id = uuid.clone();
     section = section.row(override_group(

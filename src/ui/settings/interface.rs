@@ -156,7 +156,6 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     bar.ns_visual_effect_view()
         .setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
     bar.ns_visual_effect_view().setState(NSVisualEffectState::Active);
-    let disabled_copy = disabled.clone();
     f.sync_when(
         &indicator,
         |s| s.settings.ui.menu_bar.clone(),
@@ -173,7 +172,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
             } else {
                 0.0
             });
-            disabled_copy.set_hidden(settings.enabled);
+            disabled.set_hidden(settings.enabled);
         },
     );
     bar.ns_view().setWantsLayer(true);
@@ -531,23 +530,6 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
     )
 }
 
-fn overview_shortcut_edit(
-    model: &Weak<Model>,
-    error: &Weak<ValidationMessage>,
-    action: OverviewCommand,
-    old: Option<String>,
-) -> impl Fn(Option<String>) + 'static {
-    let (model, error) = (model.clone(), error.clone());
-    move |new| {
-        let old = old.clone();
-        Model::submit(
-            &model,
-            Box::new(move |source| source.edit_overview_shortcut(action, old.as_deref(), new)),
-            error.clone(),
-        );
-    }
-}
-
 fn overview_recorder(
     ui: &Ui,
     action: OverviewCommand,
@@ -563,7 +545,7 @@ fn overview_recorder(
     let recorder = Rc::new_cyclic(|weak: &Weak<KeyRecorder>| {
         let (weak, model, error) = (weak.clone(), model.clone(), error.clone());
         let (old, original) = (old.clone(), original.clone());
-        let submit = overview_shortcut_edit(&model, &error, action, old.clone());
+        let (submit, message) = (model.clone(), error.clone());
         let mut capture = recording_guard(model.clone(), error.clone());
         let target = old.clone();
         let validation = error.clone();
@@ -603,7 +585,15 @@ fn overview_recorder(
                     }
                 }
                 if old.is_some() || value.is_some() {
-                    submit(value.as_ref().and_then(recorded_key));
+                    let old = old.clone();
+                    let new = value.as_ref().and_then(recorded_key);
+                    Model::submit(
+                        &submit,
+                        Box::new(move |source| {
+                            source.edit_overview_shortcut(action, old.as_deref(), new)
+                        }),
+                        message.clone(),
+                    );
                 }
             })
     });
@@ -671,13 +661,12 @@ pub(super) fn stack_tabs(ui: Ui, model: &Rc<Model>) -> Page {
             preview.update(&source.settings.ui.stack_line);
         }
     }));
-    let placement = f.fields(
+    let mut placement = f.fields(
         Section::new(&ui, "Placement & size"),
         &["horiz_placement", "vert_placement"],
         |s| &s.settings.ui.stack_line,
         |s| &mut s.settings.ui.stack_line,
     );
-    let mut placement = placement;
     for (key, title, min, max, get, set) in [
         (
             "thickness",
@@ -699,7 +688,7 @@ pub(super) fn stack_tabs(ui: Ui, model: &Rc<Model>) -> Page {
         ),
     ] {
         let (slider, input, message) =
-            f.numeric_controls(title, 1.0, false, Some(Rc::new(move |_| (min, max))), get, set);
+            f.numeric_controls(title, 1.0, false, move |_| Some((min, max)), get, set);
         let slider = slider.unwrap();
         if key == "thickness" {
             slider.set_step(4.0);

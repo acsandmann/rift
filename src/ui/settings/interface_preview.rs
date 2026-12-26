@@ -288,10 +288,10 @@ impl StackPreviewView {
         }
     }
 }
-pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0)))
 }
-pub(super) fn round(r: CGRect, radius: f64, color: &NSColor) {
+fn round(r: CGRect, radius: f64, color: &NSColor) {
     color.setFill();
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius).fill();
 }

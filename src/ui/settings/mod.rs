@@ -5,9 +5,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use cgs::ui::app::ApplicationIcons;
-use cgs::ui::controls::{
-    ChoicePopup, FollowingPopup, NumberField, NumberSlider, Popup, Slider, Switch,
-};
+use cgs::ui::controls::{ChoicePopup, FollowingPopup, NumberField, NumberSlider, Slider, Switch};
 use cgs::ui::input::TextField;
 use cgs::ui::menu::{Menu, MenuItem};
 use cgs::ui::navigation::{HeaderControls, NavigationSplitView, Toolbar};
@@ -309,7 +307,7 @@ impl Router {
         self.selected.set(id);
         self.routing.set(true);
         if let Some(sidebar) = self.sidebar.borrow().upgrade() {
-            sidebar.set_selected(id);
+            sidebar.set_selected(&id);
         }
         self.routing.set(false);
         self.show(id);
@@ -446,14 +444,14 @@ impl Settings {
         });
         let sidebar_timing = timing::start();
         let weak_router = Rc::downgrade(&router);
-        let sidebar = Rc::new(SettingsSidebar::new(&ui, move |id| {
+        let sidebar = Rc::new(sidebar::new(&ui, move |id| {
             if let Some(router) = weak_router.upgrade()
                 && !router.routing.get()
             {
                 router.navigate(id);
             }
         }));
-        sidebar.set_selected(Category::General);
+        sidebar.set_selected(&Category::General);
         *router.sidebar.borrow_mut() = Rc::downgrade(&sidebar);
 
         timing::finish(sidebar_timing, "sidebar construction");
@@ -599,8 +597,6 @@ fn sidebar_pane(ui: Ui, router: &Rc<Router>, sidebar: Rc<SettingsSidebar>) -> Vi
         },
     )
 }
-
-type SliderRange = Rc<dyn Fn(&ConfigSource) -> (f64, f64)>;
 
 pub(super) struct FormBuilder {
     ui: Ui,
@@ -775,12 +771,12 @@ impl FormBuilder {
     fn percentage(
         &mut self,
         title: &str,
-        range: impl Fn(&ConfigSource) -> (f64, f64) + 'static,
-        get: impl Fn(&ConfigSource) -> f64 + 'static,
+        range: impl Fn(&ConfigSource) -> (f64, f64) + Copy + 'static,
+        get: impl Fn(&ConfigSource) -> f64 + Copy + 'static,
         set: impl Fn(&mut ConfigSource, f64) + Send + Clone + 'static,
     ) -> SettingsRow {
         let (slider, input, message) =
-            self.numeric_controls(title, 100.0, false, Some(Rc::new(range)), get, set);
+            self.numeric_controls(title, 100.0, false, move |s| Some(range(s)), get, set);
         // Percentages move in steps of five; the field still takes exact values.
         let slider = slider.unwrap();
         slider.set_step(5.0);
@@ -798,87 +794,99 @@ impl FormBuilder {
         title: &str,
         scale: f64,
         integer: bool,
-        slider_range: Option<SliderRange>,
-        get: impl Fn(&ConfigSource) -> f64 + 'static,
+        slider_range: impl Fn(&ConfigSource) -> Option<(f64, f64)> + Copy + 'static,
+        get: impl Fn(&ConfigSource) -> f64 + Copy + 'static,
         set: impl Fn(&mut ConfigSource, f64) + Send + Clone + 'static,
     ) -> (Option<Rc<Slider>>, Rc<NumberField>, Rc<ValidationMessage>) {
         let message = Rc::new(ValidationMessage::new(&self.ui));
-        let get = Rc::new(get);
-        let current = get.clone();
         let edit_preview = set.clone();
-        let change = self.assign(move |s| current(s), set, Rc::downgrade(&message));
+        let change = self.assign(get, set, Rc::downgrade(&message));
         let commit = move |value: f64| change(value / scale);
-        let field = if integer {
-            NumberField::new(&self.ui).integer()
-        } else {
-            NumberField::new(&self.ui)
-        };
+        let preview = self.live_preview.clone();
+        let mut local_preview = None;
+        let (slider, input) = self.number_input(
+            title,
+            integer,
+            move |s| get(s) * scale,
+            commit,
+            move |s| slider_range(s).map(|(min, max)| (min, max, None)),
+            move |model, v, dragging, min, max| {
+                let value = if preview.is_some() && !integer {
+                    (v * 10.0).round() / 10.0
+                } else {
+                    v.round()
+                }
+                .clamp(min, max);
+                if let Some(preview) = &preview {
+                    let local =
+                        local_preview.get_or_insert_with(|| model.source.borrow().as_ref().clone());
+                    edit_preview(local, value / scale);
+                    preview(local);
+                }
+                if !dragging {
+                    local_preview = None;
+                }
+                value
+            },
+        );
+        (slider, input, message)
+    }
+
+    fn number_input(
+        &mut self,
+        title: &str,
+        integer: bool,
+        get: impl Fn(&ConfigSource) -> f64 + 'static,
+        commit: impl Fn(f64) + Clone + 'static,
+        range: impl Fn(&ConfigSource) -> Option<(f64, f64, Option<usize>)> + Copy + 'static,
+        mut sample: impl FnMut(&Model, f64, bool, f64, f64) -> f64 + 'static,
+    ) -> (Option<Rc<Slider>>, Rc<NumberField>) {
+        let field = NumberField::new(&self.ui);
+        let field = if integer { field.integer() } else { field };
         let input = Rc::new(if self.draft {
             field.on_edit(commit.clone())
         } else {
             field.on_change(commit.clone())
         });
-        if slider_range.is_some() {
+        input.accessibility_label(title);
+        let options = self.model.upgrade().and_then(|m| range(&m.source.borrow()));
+        let slider = options.map(|(min, max, notches)| {
             input.hide_stepper();
-        }
-        let slider = slider_range.as_ref().map(|range| {
             let model = self.model.clone();
-            let (min, max) = range(&model.upgrade().unwrap().source.borrow());
-            let range = range.clone();
-            let preview = self.live_preview.clone();
-            let mut local_preview = None::<ConfigSource>;
-            let slider = Slider::new(&self.ui).range(min, max).continuous(true);
+            let mut slider = Slider::new(&self.ui).range(min, max).continuous(true);
+            if let Some(count) = notches {
+                input.width(70.0);
+                slider = slider.notches(count);
+            }
             let slider = Rc::new(NumberSlider::track(
                 &self.ui,
                 slider,
                 &input,
                 move |v, dragging| {
                     let model = model.upgrade()?;
-                    let (min, max) = range(&model.source.borrow());
-                    let value = if preview.is_some() && !integer {
-                        (v * 10.0).round() / 10.0
-                    } else {
-                        v.round()
-                    }
-                    .clamp(min, max);
-                    if let Some(preview) = &preview {
-                        let local = local_preview
-                            .get_or_insert_with(|| model.source.borrow().as_ref().clone());
-                        edit_preview(local, value / scale);
-                        preview(local);
-                    }
-                    if !dragging {
-                        local_preview = None;
-                    }
-                    Some(value)
+                    let (min, max, _) = range(&model.source.borrow())?;
+                    Some(sample(&model, v, dragging, min, max))
                 },
                 commit,
             ));
             slider.accessibility_label(title);
             slider
         });
-        input.accessibility_label(title);
-        let weak = Rc::downgrade(&input);
         let weak_slider = slider.as_ref().map(Rc::downgrade);
-        let last = RefCell::new(None);
-        self.sync.push(Box::new(move |s| {
-            let effective = (get(s) * scale, slider_range.as_ref().map(|range| range(s)));
-            if last.borrow().as_ref() == Some(&effective) {
-                return;
-            }
-            *last.borrow_mut() = Some(effective);
-            let Some(input) = weak.upgrade() else {
-                return;
-            };
-            input.set_value(effective.0);
-            if let Some(slider) = weak_slider.as_ref().and_then(Weak::upgrade) {
-                if let Some((min, max)) = effective.1 {
-                    slider.set_range(min, max);
+        self.sync_when(
+            &input,
+            move |s| (get(s), range(s)),
+            move |input, &(value, range)| {
+                input.set_value(value);
+                if let Some(slider) = weak_slider.as_ref().and_then(Weak::upgrade) {
+                    if let Some((min, max, _)) = range {
+                        slider.set_range(min, max);
+                    }
+                    slider.set_value(value);
                 }
-                slider.set_value(effective.0);
-            }
-        }));
-        (slider, input, message)
+            },
+        );
+        (slider, input)
     }
 
     fn text(
@@ -948,57 +956,30 @@ impl FormBuilder {
         &mut self,
         title: &str,
         values: Vec<(&str, T)>,
-        get: impl Fn(&ConfigSource) -> Option<T> + 'static,
-        default: impl Fn(&ConfigSource) -> T + 'static,
+        get: impl Fn(&ConfigSource) -> Option<T> + Copy + 'static,
+        default: impl Fn(&ConfigSource) -> T + Copy + 'static,
         set: impl Fn(&mut ConfigSource, Option<T>) + Send + Clone + 'static,
     ) -> SettingsRow {
         let message = Rc::new(ValidationMessage::new(&self.ui));
-        let error = Rc::downgrade(&message);
         let model = self.model.clone();
-        let get = Rc::new(get);
-        let default = Rc::new(default);
-        let current = get.clone();
-        let items: Rc<[T]> = values.iter().map(|(_, value)| value.clone()).collect();
-        let labels: Vec<String> = values.iter().map(|(label, _)| (*label).into()).collect();
-        let choices = items.clone();
-        let inherited = default.clone();
-        let input = Rc::new(Popup::new(&self.ui).on_change(move |index| {
-            let Some(choice) = choices.get(index).cloned() else {
-                return;
-            };
-            let Some(owner) = model.upgrade() else {
-                return;
-            };
-            let value = {
-                let source = owner.source.borrow();
-                let value = (choice != inherited(&source)).then_some(choice);
-                if owner.is_draft() && current(&source) == value {
-                    return;
-                }
-                value
-            };
-            let set = set.clone();
-            Model::submit(
-                &model,
-                Box::new(move |source| {
-                    set(source, value);
-                    Ok(())
-                }),
-                error.clone(),
-            );
+        let change = self.assign(get, set, Rc::downgrade(&message));
+        let input = Rc::new(ChoicePopup::new(&self.ui, values, move |choice| {
+            let Some(model) = model.upgrade() else { return };
+            let value = (choice != default(&model.source.borrow())).then_some(choice);
+            change(value);
         }));
+        let badge = RefCell::new(None);
         self.sync_when(
             &input,
-            move |source| {
-                let inherited = default(source);
-                (get(source).unwrap_or_else(|| inherited.clone()), inherited)
-            },
-            move |input, (effective, inherited)| {
-                input.set_items(labels.iter().map(String::as_str));
-                for (index, item) in items.iter().enumerate() {
-                    input.set_item_badge(index, (item == inherited).then_some("Default"));
+            move |s| (get(s), default(s)),
+            move |input, (value, inherited)| {
+                if badge.borrow().as_ref() != Some(inherited) {
+                    if let Some(old) = badge.replace(Some(inherited.clone())) {
+                        input.set_badge(&old, None);
+                    }
+                    input.set_badge(inherited, Some("Default"));
                 }
-                input.set_selected(items.iter().position(|item| item == effective).unwrap_or(0));
+                input.select_or_first(value.as_ref().unwrap_or(inherited));
             },
         );
         self.row(title, input, message)

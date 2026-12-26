@@ -57,9 +57,6 @@ impl Inventory {
         Self { choices, by_bundle }
     }
 
-    #[cfg(test)]
-    pub fn len(&self) -> usize { self.choices.len() }
-
     pub fn name_for_bundle(&self, bundle_id: &str) -> Option<&str> {
         self.by_bundle.get(bundle_id).map(|choice| choice.name.as_str())
     }
@@ -76,14 +73,12 @@ impl Inventory {
     /// How a matcher is shown: its application's name, else the raw matcher.
     pub fn display_name(&self, target: &AppMatch) -> String {
         target
-            .0
-            .as_ref()
-            .and_then(|id| self.by_bundle.get(id))
-            .filter(|choice| choice.target == *target)
-            .or_else(|| self.choices.iter().find(|choice| choice.target == *target))
-            .map(|choice| choice.name.clone())
-            .or_else(|| target.1.clone())
-            .or_else(|| target.0.clone())
+            .1
+            .clone()
+            .or_else(|| {
+                let id = target.0.as_deref()?;
+                Some(self.name_for_bundle(id).unwrap_or(id).to_owned())
+            })
             .unwrap_or_else(|| "Any application".into())
     }
 }

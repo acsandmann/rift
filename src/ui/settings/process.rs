@@ -490,7 +490,9 @@ impl Session {
 
     fn send(&mut self, job: Job, finish: Option<Finish>) {
         self.in_flight = Some(finish);
-        let _ = self.jobs.send(job);
+        if self.jobs.send(job).is_err() {
+            self.handle(Message::Source(Err("Settings worker disconnected".into())));
+        }
     }
 
     fn adopt(&mut self, snapshot: Snapshot) {
@@ -505,8 +507,7 @@ impl Session {
         if self.runtime.0 {
             self.runtime.1 = true;
         } else {
-            self.runtime = (true, false);
-            let _ = self.jobs.send(Job::Runtime);
+            self.runtime = (self.jobs.send(Job::Runtime).is_ok(), false);
         }
     }
 

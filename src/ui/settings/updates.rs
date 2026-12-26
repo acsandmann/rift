@@ -28,13 +28,16 @@ fn latest() -> Result {
             "https://api.github.com/repos/acsandmann/rift/releases/latest",
         ])
         .output()
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not run curl");
             "Couldn’t connect. Check your internet connection and try again.".to_string()
         })?;
     if !response.status.success() {
+        tracing::warn!(stderr = %String::from_utf8_lossy(&response.stderr), "Update check failed");
         return Err("Couldn’t check for updates. Check your connection and try again.".into());
     }
     let release: serde_json::Value = serde_json::from_slice(&response.stdout)
+        .inspect_err(|error| tracing::warn!(%error, "Invalid release response"))
         .map_err(|_| "The release service returned an unexpected response.".to_string())?;
     let tag = release["tag_name"]
         .as_str()

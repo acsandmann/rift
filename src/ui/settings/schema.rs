@@ -1,6 +1,6 @@
 //! Native controls generated from config metadata, using the same ConfigActor
 //! submission and sheet draft ownership as handcrafted Settings controls.
-use cgs::ui::controls::{NumberField, NumberSlider, Popup, Slider, Switch};
+use cgs::ui::controls::{NumberSlider, Popup, Switch};
 use cgs::ui::input::TextField;
 use cgs::ui::settings::{Section, SettingsRow, ValidationMessage};
 use cgs::ui::tabs::TabSelector;
@@ -52,45 +52,8 @@ impl FormBuilder {
                 Some("rectangle.trailingthird.inset.filled"),
             ]),
             "alignment" => Some(&[]),
-            // These two menu-bar choices are short, mutually exclusive alternatives.
-            "mode"
-                if std::any::TypeId::of::<T>()
-                    == std::any::TypeId::of::<crate::common::config::MenuBarSettings>() =>
-            {
-                Some(&[Some("square.grid.2x2"), Some("square")])
-            }
-            "active_label"
-                if std::any::TypeId::of::<T>()
-                    == std::any::TypeId::of::<crate::common::config::MenuBarSettings>() =>
-            {
-                Some(&[Some("number"), Some("textformat")])
-            }
             _ => None,
         };
-        self.schema_field_with_segments(field, get, set, symbols)
-    }
-
-    /// Use TabSelector for settings choices presented as tabs, matching Stack Tabs'
-    /// placement controls. Custom (non-schema) choices can use TabSelector::choices directly.
-    /// Symbols are optional for each choice.
-    #[allow(dead_code)]
-    pub(super) fn schema_segmented_field<T: ConfigSchema>(
-        &mut self,
-        field: &'static ConfigField<T>,
-        get: fn(&ConfigSource) -> &T,
-        set: fn(&mut ConfigSource) -> &mut T,
-        symbols: &'static [Option<&'static str>],
-    ) -> Option<SettingsRow> {
-        self.schema_field_with_segments(field, get, set, Some(symbols))
-    }
-
-    fn schema_field_with_segments<T: ConfigSchema>(
-        &mut self,
-        field: &'static ConfigField<T>,
-        get: fn(&ConfigSource) -> &T,
-        set: fn(&mut ConfigSource) -> &mut T,
-        symbols: Option<&'static [Option<&'static str>]>,
-    ) -> Option<SettingsRow> {
         let read = field.read?;
         let write = field.write?;
         let message = Rc::new(ValidationMessage::new(&self.ui));
@@ -119,91 +82,35 @@ impl FormBuilder {
                 Box::new(input)
             }
             FieldKind::Number { integer } => {
-                let input = NumberField::new(&self.ui);
-                let input = if integer { input.integer() } else { input };
                 let scale = field.scale;
-                let change = move |value| commit(FieldValue::Number(value / scale));
-                let input = Rc::new(if draft {
-                    input.on_edit(change.clone())
-                } else {
-                    input.on_change(change.clone())
-                });
-                let options = self
-                    .model
-                    .upgrade()
-                    .and_then(|model| slider_options(field.key, &model.source.borrow()));
-                if let Some((min, max, notches)) = options {
-                    let model = self.model.clone();
-                    let slider = Slider::new(&self.ui).range(min, max).continuous(true);
-                    let slider = match slider_step(field.key) {
-                        Some(step) => slider.step(step),
-                        None => slider,
-                    };
-                    let slider = if let Some(count) = notches {
-                        // Counts sit beside percentages; match their field width.
-                        input.width(70.0);
-                        slider.notches(count)
-                    } else {
-                        slider
-                    };
-                    let slider = Rc::new(NumberSlider::track(
-                        &self.ui,
-                        slider,
-                        &input,
-                        move |value, _| {
-                            // Give immediate visual feedback, but save once on release.
-                            // Exact text entry remains independent of these convenient ranges.
-                            let (min, max, _) = model
-                                .upgrade()
-                                .and_then(|model| slider_options(field.key, &model.source.borrow()))
-                                .unwrap_or((min, max, None));
-                            let precision = if max <= 1.0 { 100.0 } else { 10.0 };
-                            Some(
-                                if value <= min || value >= max {
-                                    // Keep exact endpoints even when the bound has finer precision.
-                                    value
-                                } else if integer {
-                                    value.round()
-                                } else {
-                                    (value * precision).round() / precision
-                                }
-                                .clamp(min, max),
-                            )
-                        },
-                        change,
-                    ));
-                    slider.accessibility_label(field.title);
-                    input.accessibility_label(field.title);
-                    let weak_slider = Rc::downgrade(&slider);
-                    self.sync_when(
-                        &input,
-                        move |source| (read(get(source)), slider_options(field.key, source)),
-                        move |input, (value, options)| {
-                            if let FieldValue::Number(value) = value {
-                                let value = *value * scale;
-                                input.set_value(value);
-                                if let Some(slider) = weak_slider.upgrade() {
-                                    if let Some((min, max, _)) = *options {
-                                        slider.set_range(min, max);
-                                    }
-                                    slider.set_value(value);
-                                }
-                            }
-                        },
-                    );
+                let (slider, input) = self.number_input(
+                    field.title,
+                    integer,
+                    move |s| match read(get(s)) {
+                        FieldValue::Number(value) => value * scale,
+                        _ => unreachable!("numeric field"),
+                    },
+                    move |value| commit(FieldValue::Number(value / scale)),
+                    move |s| slider_options(field.key, s),
+                    move |_, value, _, min, max| {
+                        // Preserve exact endpoints even when the bound has finer precision.
+                        if value <= min || value >= max {
+                            return value.clamp(min, max);
+                        }
+                        if integer {
+                            return value.round().clamp(min, max);
+                        }
+                        let precision = if max <= 1.0 { 100.0 } else { 10.0 };
+                        ((value * precision).round() / precision).clamp(min, max)
+                    },
+                );
+                if let Some(slider) = slider {
+                    if let Some(step) = slider_step(field.key) {
+                        slider.set_step(step);
+                    }
                     stretch_slider = Some(slider.clone());
                     Box::new(NumberSlider::new(&self.ui, slider, input))
                 } else {
-                    input.accessibility_label(field.title);
-                    self.sync_when(
-                        &input,
-                        move |source| read(get(source)),
-                        move |input, value| {
-                            if let FieldValue::Number(value) = value {
-                                input.set_value(*value * scale);
-                            }
-                        },
-                    );
                     Box::new(input)
                 }
             }
@@ -346,8 +253,7 @@ fn slider_options(key: &str, source: &ConfigSource) -> Option<(f64, f64, Option<
         "drop_zone_fraction" => (10.0, 45.0, None),
         "workspace_switch_threshold" => (5.0, 150.0, None),
         "swipe_vertical_tolerance" | "vertical_tolerance" => (0.0, 1.0, None),
-        "thickness" => (20.0, 64.0, None),
-        "spacing" | "stack_offset" => (0.0, 100.0, None),
+        "stack_offset" => (0.0, 100.0, None),
         _ => return None,
     })
 }
@@ -360,7 +266,6 @@ fn slider_step(key: &str) -> Option<f64> {
         "stack_offset" | "distance_pct" | "drop_zone_fraction" | "workspace_switch_threshold" => {
             5.0
         }
-        "thickness" => 4.0,
         "swipe_vertical_tolerance" | "vertical_tolerance" => 0.05,
         _ => return None,
     })
