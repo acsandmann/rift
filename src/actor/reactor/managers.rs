@@ -274,7 +274,7 @@ impl Reactor {
             .settings
             .layout
             .gaps
-            .effective_for_display(screen.display_uuid_opt());
+            .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin);
         let groups = self.layout_manager.layout_engine.collect_group_containers(
             space,
             screen.frame,
@@ -369,7 +369,12 @@ impl Reactor {
                 let layout = &mut self.layout_manager;
                 let windows = &self.windows;
                 let display_uuid = screen.display_uuid_opt();
-                let gaps = self.config.settings.layout.gaps.effective_for_display(display_uuid);
+                let gaps = self
+                    .config
+                    .settings
+                    .layout
+                    .gaps
+                    .effective_for_screen(display_uuid, screen.is_builtin);
                 // Accepted topology owns display information. Geometry uses it without
                 // refreshing the engine's display mapping on every frame commit.
                 #[cfg(test)]

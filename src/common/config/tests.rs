@@ -102,6 +102,46 @@ fn scrolling_display_widths_merge_and_validate() {
 }
 
 #[test]
+fn builtin_display_alias_falls_back_when_no_explicit_uuid_matches() {
+    let settings: LayoutSettings = toml::from_str(
+        r#"
+            [gaps.per_display.builtin.outer]
+            left = 2.0
+            [gaps.per_display."explicit".outer]
+            left = 12.0
+            [scrolling]
+            column_width_ratio = 0.7
+            [scrolling.per_display.builtin]
+            column_width_ratio = 0.85
+            [scrolling.per_display."explicit"]
+            column_width_ratio = 0.5
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        settings.gaps.effective_for_screen(Some("laptop"), true).outer.left,
+        2.0
+    );
+    assert_eq!(
+        settings.gaps.effective_for_screen(Some("ext"), false).outer.left,
+        0.0
+    );
+    assert_eq!(
+        settings.gaps.effective_for_screen(Some("explicit"), true).outer.left,
+        12.0
+    );
+    assert_eq!(
+        settings.scrolling.widths_for_screen(Some("laptop"), true).0,
+        0.85
+    );
+    assert_eq!(settings.scrolling.widths_for_screen(Some("ext"), false).0, 0.7);
+    assert_eq!(
+        settings.scrolling.widths_for_screen(Some("explicit"), true).0,
+        0.5
+    );
+}
+
+#[test]
 fn layout_insertion_point_supports_global_default_and_per_mode_override() {
     let settings: LayoutSettings = toml::from_str(
         r#"

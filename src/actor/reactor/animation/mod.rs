@@ -848,7 +848,7 @@ fn free_right_edge(reactor: &Reactor, screen: &ScreenInfo) -> Option<(f64, Vec<C
         .settings
         .layout
         .gaps
-        .effective_for_display(screen.display_uuid_opt())
+        .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin)
         .outer
         .right
         .max(0.0);

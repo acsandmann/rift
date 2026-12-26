@@ -3513,6 +3513,13 @@ impl Reactor {
         self.space_state.revision = space_state.revision;
         self.windows.accept_topology_revision(space_state.revision);
         self.space_state.authoritative = true;
+        let builtin_uuid = space_state
+            .screens
+            .iter()
+            .find(|screen| screen.is_builtin)
+            .and_then(ScreenInfo::display_uuid_opt)
+            .map(str::to_owned);
+        self.layout_manager.layout_engine.set_builtin_display_uuid(builtin_uuid);
         if self.spaces_tx.is_some() {
             for app in self.apps.values_mut() {
                 app.handle.set_topology_authority(&self.topology_guard, space_state.revision);

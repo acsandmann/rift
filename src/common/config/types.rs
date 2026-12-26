@@ -1968,9 +1968,29 @@ impl LayoutSettings {
     }
 }
 
+pub const BUILTIN_DISPLAY_ALIAS: &str = "builtin";
+
+fn per_display_override<'a, T>(
+    map: &'a HashMap<String, T>,
+    display_uuid: Option<&str>,
+    is_builtin: bool,
+) -> Option<&'a T> {
+    display_uuid
+        .and_then(|uuid| map.get(uuid))
+        .or_else(|| is_builtin.then(|| map.get(BUILTIN_DISPLAY_ALIAS)).flatten())
+}
+
 impl ScrollingLayoutSettings {
     pub fn widths_for_display(&self, display_uuid: Option<&str>) -> (f64, f64, f64) {
-        let override_ = display_uuid.and_then(|uuid| self.per_display.get(uuid));
+        self.widths_for_screen(display_uuid, false)
+    }
+
+    pub fn widths_for_screen(
+        &self,
+        display_uuid: Option<&str>,
+        is_builtin: bool,
+    ) -> (f64, f64, f64) {
+        let override_ = per_display_override(&self.per_display, display_uuid, is_builtin);
         (
             override_.and_then(|o| o.column_width_ratio).unwrap_or(self.column_width_ratio),
             override_
@@ -1983,12 +2003,16 @@ impl ScrollingLayoutSettings {
     }
 
     pub fn effective_for_display(&self, display_uuid: Option<&str>) -> Self {
+        self.effective_for_screen(display_uuid, false)
+    }
+
+    pub fn effective_for_screen(&self, display_uuid: Option<&str>, is_builtin: bool) -> Self {
         let mut resolved = self.clone();
         (
             resolved.column_width_ratio,
             resolved.min_column_width_ratio,
             resolved.max_column_width_ratio,
-        ) = self.widths_for_display(display_uuid);
+        ) = self.widths_for_screen(display_uuid, is_builtin);
         resolved.per_display.clear();
         resolved
     }
@@ -2102,19 +2126,25 @@ impl GapSettings {
     }
 
     pub fn effective_for_display(&self, display_uuid: Option<&str>) -> GapSettings {
+        self.effective_for_screen(display_uuid, false)
+    }
+
+    pub fn effective_for_screen(
+        &self,
+        display_uuid: Option<&str>,
+        is_builtin: bool,
+    ) -> GapSettings {
         let mut resolved = GapSettings {
             outer: self.outer.clone(),
             inner: self.inner.clone(),
             per_display: HashMap::default(),
         };
-        if let Some(uuid) = display_uuid {
-            if let Some(overrides) = self.per_display.get(uuid) {
-                if let Some(outer_override) = &overrides.outer {
-                    resolved.outer = outer_override.clone();
-                }
-                if let Some(inner_override) = &overrides.inner {
-                    resolved.inner = inner_override.clone();
-                }
+        if let Some(overrides) = per_display_override(&self.per_display, display_uuid, is_builtin) {
+            if let Some(outer_override) = &overrides.outer {
+                resolved.outer = outer_override.clone();
+            }
+            if let Some(inner_override) = &overrides.inner {
+                resolved.inner = inner_override.clone();
             }
         }
         resolved

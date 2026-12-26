@@ -265,6 +265,7 @@ impl PersistedLayout {
             layout_settings: LayoutSettings::default(),
             space_display_map: self.space_display_map,
             display_last_space: self.display_last_space,
+            builtin_display_uuid: None,
             persistence: PersistenceState {
                 pending: self.pending,
                 ..PersistenceState::default()

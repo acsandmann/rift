@@ -261,6 +261,7 @@ pub struct LayoutEngine {
     layout_settings: LayoutSettings,
     space_display_map: HashMap<SpaceId, Option<String>>,
     display_last_space: HashMap<String, SpaceId>,
+    builtin_display_uuid: Option<String>,
     persistence: PersistenceState,
     /// Strip commands report boundary excess; workspace arbitration lives here.
     scroll_boundary: Option<((VirtualWorkspaceId, LayoutId, Direction), f64)>,
@@ -472,7 +473,10 @@ impl LayoutEngine {
         {
             return None;
         }
-        let gaps = self.layout_settings.gaps.effective_for_display(display_uuid);
+        let gaps = self
+            .layout_settings
+            .gaps
+            .effective_for_screen(display_uuid, self.is_builtin_display(display_uuid));
         let (mut system, before) =
             self.prospective_drop_tree(workspace, layout, source, target, action)?;
         self.window_layout_constraints.prepare(&mut system, layout, screen, &gaps);
@@ -794,9 +798,11 @@ impl LayoutEngine {
         self.native_layouts.clear();
         self.layout_settings = settings.clone();
 
+        let builtin = self.builtin_display_uuid.as_deref();
         for (_, ws) in self.workspaces.workspaces.iter_mut() {
             let display = self.space_display_map.get(&ws.space).and_then(Option::as_deref);
-            ws.apply_layout_settings(settings, display);
+            let is_builtin = display.is_some() && display == builtin;
+            ws.apply_layout_settings(settings, display, is_builtin);
         }
     }
 
@@ -1815,9 +1821,27 @@ impl LayoutEngine {
         self.sync_scrolling_widths_for_space(space);
     }
 
+    pub(crate) fn set_builtin_display_uuid(&mut self, uuid: Option<String>) {
+        if self.builtin_display_uuid == uuid {
+            return;
+        }
+        self.builtin_display_uuid = uuid;
+        let spaces: Vec<_> = self.space_display_map.keys().copied().collect();
+        for space in spaces {
+            self.sync_scrolling_widths_for_space(space);
+        }
+    }
+
+    pub(super) fn is_builtin_display(&self, display_uuid: Option<&str>) -> bool {
+        display_uuid.is_some() && display_uuid == self.builtin_display_uuid.as_deref()
+    }
+
     fn sync_scrolling_widths_for_space(&mut self, space: SpaceId) {
         let display = self.space_display_map.get(&space).and_then(Option::as_deref);
-        let widths = self.layout_settings.scrolling.widths_for_display(display);
+        let widths = self
+            .layout_settings
+            .scrolling
+            .widths_for_screen(display, self.is_builtin_display(display));
         for (_, ws) in self.workspaces.workspaces.iter_mut() {
             if ws.space == space {
                 if let LayoutSystemKind::Scrolling(system) = &mut ws.layout_system {
@@ -1891,6 +1915,7 @@ impl LayoutEngine {
             layout_settings: layout_settings.clone(),
             space_display_map: HashMap::default(),
             display_last_space: HashMap::default(),
+            builtin_display_uuid: None,
             persistence: PersistenceState::default(),
             scroll_boundary: None,
             native_layouts: HashMap::default(),
@@ -1937,7 +1962,10 @@ impl LayoutEngine {
         let Some(layout) = self.workspaces.active_layout(resize.space, resize.workspace_id) else {
             return;
         };
-        let gaps = self.layout_settings.gaps.effective_for_display(display_uuid);
+        let gaps = self
+            .layout_settings
+            .gaps
+            .effective_for_screen(display_uuid, self.is_builtin_display(display_uuid));
         let previous_selection =
             self.workspaces[resize.workspace_id].layout_system.selected_window(layout);
         let tree = &mut self.workspaces[resize.workspace_id].layout_system;
@@ -2285,8 +2313,10 @@ impl LayoutEngine {
                         );
                         continue;
                     };
-                    let gaps =
-                        self.layout_settings.gaps.effective_for_display(display_uuid.as_deref());
+                    let gaps = self.layout_settings.gaps.effective_for_screen(
+                        display_uuid.as_deref(),
+                        self.is_builtin_display(display_uuid.as_deref()),
+                    );
                     self.workspaces[ws_id].layout_system.update(WindowChange::Resize {
                         layout,
                         window: wid,

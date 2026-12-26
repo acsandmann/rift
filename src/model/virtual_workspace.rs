@@ -286,7 +286,7 @@ impl VirtualWorkspace {
             LayoutMode::MasterStack => systems::MasterStackLayoutSystem::default().into(),
             LayoutMode::Scrolling => systems::ScrollingLayoutSystem::default().into(),
         };
-        Self::configure_layout_system(&mut system, mode, settings, None);
+        Self::configure_layout_system(&mut system, mode, settings, None, false);
         system
     }
 
@@ -294,8 +294,15 @@ impl VirtualWorkspace {
         &mut self,
         settings: &LayoutSettings,
         display: Option<&str>,
+        is_builtin: bool,
     ) {
-        Self::configure_layout_system(&mut self.layout_system, self.layout_mode, settings, display);
+        Self::configure_layout_system(
+            &mut self.layout_system,
+            self.layout_mode,
+            settings,
+            display,
+            is_builtin,
+        );
     }
 
     fn configure_layout_system(
@@ -303,6 +310,7 @@ impl VirtualWorkspace {
         mode: LayoutMode,
         settings: &LayoutSettings,
         display: Option<&str>,
+        is_builtin: bool,
     ) {
         let insertion_point = settings.window_insertion_point_for(mode);
         match system {
@@ -327,7 +335,8 @@ impl VirtualWorkspace {
                 system.update_settings(mode_settings);
             }
             LayoutSystemKind::Scrolling(system) => {
-                let mut mode_settings = settings.scrolling.effective_for_display(display);
+                let mut mode_settings =
+                    settings.scrolling.effective_for_screen(display, is_builtin);
                 mode_settings.base = settings.resolved_base_for(mode);
                 system.update_settings(&mode_settings);
             }

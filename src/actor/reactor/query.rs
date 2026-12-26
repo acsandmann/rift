@@ -338,7 +338,7 @@ impl Reactor {
             .settings
             .layout
             .gaps
-            .effective_for_display(screen.display_uuid_opt());
+            .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin);
         self.layout_manager.layout_engine.workspace_frames(
             &self.windows,
             target.space,
@@ -376,7 +376,7 @@ impl Reactor {
                         .settings
                         .layout
                         .gaps
-                        .effective_for_display(screen.display_uuid_opt());
+                        .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin);
                     engine.logical_window_frames(space, id, screen.frame, &gaps)
                 })
                 .unwrap_or_default();
@@ -645,7 +645,7 @@ impl Reactor {
             .settings
             .layout
             .gaps
-            .effective_for_display(screen.display_uuid_opt());
+            .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin);
         let calculated;
         let target_frames = if let Some(frames) = committed_frames {
             frames
