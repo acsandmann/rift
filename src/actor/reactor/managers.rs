@@ -345,6 +345,14 @@ impl Reactor {
             {
                 presentation = presentation.max(Presentation::Instant);
             }
+            // Fullscreen is a resize. Keep scrolling pans animated independently
+            // without rewriting the global config or replaying a stale frame.
+            if presentation == Presentation::Animated
+                && !self.config.settings.animate
+                && self.layout_manager.layout_engine.scrolling_fullscreen_transition(space)
+            {
+                presentation = Presentation::Instant;
+            }
             let mut update = CalculatedLayout {
                 space,
                 presentation,

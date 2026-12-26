@@ -392,7 +392,7 @@ fn scrolling_fullscreen_animates_enter_exit_and_reversal_via_ordinary_transition
     let space = SpaceId::new(1);
     let (left, right) = (WindowId::new(1, 1), WindowId::new(2, 1));
     let inset = CGRect::new(CGPoint::new(10., 10.), CGSize::new(980., 980.));
-    for animate in [false, true] {
+    for (animate, pan) in [(false, false), (false, true), (true, true)] {
         for (command, expected) in [
             (LayoutCommand::ToggleFullscreen, screen),
             (LayoutCommand::ToggleFullscreenWithinGaps, inset),
@@ -405,7 +405,7 @@ fn scrolling_fullscreen_animates_enter_exit_and_reversal_via_ordinary_transition
                 bottom: 10.,
                 right: 10.,
             };
-            layout.scrolling.animate = Some(animate);
+            layout.scrolling.animate = Some(pan);
             layout.scrolling.column_width_ratio = 0.5;
             layout.scrolling.preserve_window_sizes = false;
             reactor.layout_manager.layout_engine.set_layout_settings(layout);

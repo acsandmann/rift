@@ -2986,6 +2986,16 @@ impl LayoutEngine {
             .collect()
     }
 
+    pub(crate) fn scrolling_fullscreen_transition(&self, space: SpaceId) -> bool {
+        let Some((id, layout)) = self.workspaces.active_layout_for_space(space) else {
+            return false;
+        };
+        matches!(
+            &self.workspaces[id].layout_system,
+            LayoutSystemKind::Scrolling(system) if system.has_fullscreen_transition(layout)
+        )
+    }
+
     pub fn active_workspace_for_space_has_fullscreen(&self, space: SpaceId) -> bool {
         let Some((ws_id, layout_id)) = self.workspaces.active_layout_for_space(space) else {
             return false;
