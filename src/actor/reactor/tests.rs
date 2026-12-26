@@ -10792,3 +10792,33 @@ fn toggle_focus_floating_recovers_after_workspace_switch() {
     assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(t1));
     assert!(apps.requests().is_empty());
 }
+
+#[test]
+fn display_change_resizes_hidden_scrolling_tiles_before_reveal() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let wide = CGRect::new(CGPoint::ZERO, CGSize::new(1600., 900.));
+    let small = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let window = WindowId::new(1, 1);
+    apps.make_app_and_settle_on_screen(&mut reactor, wide, space, 1, make_windows(3));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    for screen in [small, wide] {
+        let before = apps.windows[&window].frame;
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(space_state_event_with(vec![screen], vec![Some(space)], |s| {
+            s.display_set_changed = true;
+        }));
+        apps.simulate_until_quiet(&mut reactor);
+        let parked = apps.windows[&window].frame;
+        assert!(parked.intersection(&screen).size.width <= 1.);
+        assert_ne!(parked.size, before.size);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(apps.windows[&window].frame.size, parked.size);
+    }
+}

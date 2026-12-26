@@ -3757,6 +3757,12 @@ impl Reactor {
         self.advance_workspace_transfers(changes);
         self.reconcile_native_fullscreen_exits(changes, true);
 
+        if force_frames && !previous_screens.is_empty() {
+            for &space in &self.active_spaces {
+                self.layout_manager.layout_engine.retile_hidden_scrolling(space);
+            }
+        }
+
         for (space, _) in resized_spaces {
             if self.is_space_active(space) {
                 changes.arrange(Some(space), Presentation::Force);

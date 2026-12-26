@@ -3566,6 +3566,17 @@ impl LayoutEngine {
         }
     }
 
+    /// Reuse the normal parking pass so a hidden tile is only resized when
+    /// both its old and new footprints can stay clear of all displays.
+    pub(crate) fn retile_hidden_scrolling(&mut self, space: SpaceId) {
+        let active = self.workspaces.active_workspace(space);
+        for id in self.workspaces.workspaces_on(space) {
+            if Some(id) != active && self.workspaces[id].layout_mode() == LayoutMode::Scrolling {
+                self.retile_workspaces.insert(id);
+            }
+        }
+    }
+
     fn ensure_workspace_layouts(&mut self, space: SpaceId, screen_size: CGSize) {
         self.workspaces.ensure_layouts_for_size(space, screen_size);
         self.sync_scrolling_widths_for_space(space);
