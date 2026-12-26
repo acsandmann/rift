@@ -174,6 +174,8 @@ pub(super) fn argument(
 pub(super) fn display_name(target: &DisplaySelector, displays: &[ScreenInfo]) -> String {
     match target {
         DisplaySelector::Direction(direction) => format!("{direction:?}"),
+        DisplaySelector::Cycle(rift_protocol::DisplayCycle::Next) => "Next display".into(),
+        DisplaySelector::Cycle(rift_protocol::DisplayCycle::Prev) => "Previous display".into(),
         DisplaySelector::Index(index) => format!("Display {} (index)", index + 1),
         DisplaySelector::Uuid(uuid) => {
             editors::display_name(displays, uuid).unwrap_or_else(|| "(disconnected display)".into())
@@ -260,13 +262,33 @@ fn display_choices<'a>(
     prefix: &'static str,
 ) -> impl Iterator<Item = (String, DisplaySelector)> + 'a {
     [
-        ("Left of current display", Direction::Left),
-        ("Right of current display", Direction::Right),
-        ("Above current display", Direction::Up),
-        ("Below current display", Direction::Down),
+        (
+            "Next display",
+            DisplaySelector::Cycle(rift_protocol::DisplayCycle::Next),
+        ),
+        (
+            "Previous display",
+            DisplaySelector::Cycle(rift_protocol::DisplayCycle::Prev),
+        ),
+        (
+            "Left of current display",
+            DisplaySelector::Direction(Direction::Left),
+        ),
+        (
+            "Right of current display",
+            DisplaySelector::Direction(Direction::Right),
+        ),
+        (
+            "Above current display",
+            DisplaySelector::Direction(Direction::Up),
+        ),
+        (
+            "Below current display",
+            DisplaySelector::Direction(Direction::Down),
+        ),
     ]
     .into_iter()
-    .map(|(name, d)| (name.into(), DisplaySelector::Direction(d)))
+    .map(|(name, target)| (name.into(), target))
     .chain(displays.iter().map(move |display| {
         let target = DisplaySelector::Uuid(display.display_uuid.clone());
         let mut name = display_name(&target, std::slice::from_ref(display));

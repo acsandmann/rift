@@ -430,6 +430,9 @@ struct DisplaySelectionArgs {
     /// Direction relative to the current display (left, right, up, down).
     #[arg(long)]
     direction: Option<String>,
+    /// Cycle relative to the current display in display order (next, prev).
+    #[arg(long)]
+    cycle: Option<String>,
     /// Display index (0-based).
     #[arg(long)]
     index: Option<usize>,
@@ -442,13 +445,25 @@ impl DisplaySelectionArgs {
     fn into_selector(self) -> Result<DisplaySelector, String> {
         if let Some(direction) = self.direction {
             Ok(DisplaySelector::Direction(direction.parse()?))
+        } else if let Some(cycle) = self.cycle {
+            let cycle = match cycle.trim().to_ascii_lowercase().as_str() {
+                "next" => rift_protocol::DisplayCycle::Next,
+                "prev" | "previous" => rift_protocol::DisplayCycle::Prev,
+                other => {
+                    return Err(format!(
+                        "Invalid display cycle '{}'; expected 'next' or 'prev'",
+                        other
+                    ));
+                }
+            };
+            Ok(DisplaySelector::Cycle(cycle))
         } else if let Some(index) = self.index {
             Ok(DisplaySelector::Index(index))
         } else if let Some(uuid) = self.uuid {
             Ok(DisplaySelector::Uuid(uuid))
         } else {
             Err(
-                "display selection requires exactly one of --direction, --index, or --uuid"
+                "display selection requires exactly one of --direction, --cycle, --index, or --uuid"
                     .to_string(),
             )
         }

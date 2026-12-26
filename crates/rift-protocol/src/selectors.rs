@@ -38,10 +38,19 @@ pub enum RestoreSource {
     CurrentSpace,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayCycle {
+    Next,
+    #[serde(alias = "previous")]
+    Prev,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DisplaySelector {
     Direction(Direction),
+    Cycle(DisplayCycle),
     Index(usize),
     Uuid(String),
 }

@@ -10855,3 +10855,22 @@ fn display_change_resizes_hidden_scrolling_tiles_before_reveal() {
         assert_eq!(apps.windows[&window].frame.size, parked.size);
     }
 }
+
+#[test]
+fn display_cycle_commands_wrap_displays() {
+    use rift_protocol::DisplayCycle;
+
+    let _guard = DesktopFocusTestGuard::new(true);
+    let (mut reactor, left, right) = display_focus_context();
+    for (cycle, target) in [
+        (DisplayCycle::Next, right),
+        (DisplayCycle::Next, left),
+        (DisplayCycle::Prev, right),
+        (DisplayCycle::Prev, left),
+    ] {
+        reactor.handle_event(Event::Command(Command::Reactor(
+            ReactorCommand::MoveMouseToDisplay(DisplaySelector::Cycle(cycle)),
+        )));
+        assert_eq!(reactor.raw_command_space(), Some(target));
+    }
+}

@@ -6197,6 +6197,40 @@ impl Reactor {
         Some((space, screen))
     }
 
+    // Follow physical display order (matching DisplaySelector::Index), wrapping across all screens.
+    fn cycle_display(
+        &self,
+        origin_override: Option<CGPoint>,
+        cycle: rift_protocol::DisplayCycle,
+    ) -> Option<&ScreenInfo> {
+        let screens = self.screens_in_physical_order();
+        let source_space =
+            origin_override.is_none().then(|| self.workspace_command_space()).flatten();
+        let index = source_space
+            .and_then(|space| screens.iter().position(|s| s.space == Some(space)))
+            .or_else(|| {
+                let origin = origin_override.or_else(|| self.current_screen_center())?;
+                screens.iter().position(|s| s.frame.contains(origin))
+            })?;
+        let source_uuid = screens[index].display_uuid.as_str();
+        let eligible = |s: &&&ScreenInfo| {
+            !s.display_uuid.is_empty()
+                && s.display_uuid != source_uuid
+                && s.space.is_some_and(|space| self.is_space_active(space))
+        };
+        match cycle {
+            rift_protocol::DisplayCycle::Next => {
+                screens[index + 1..].iter().chain(&screens[..index]).find(eligible).copied()
+            }
+            rift_protocol::DisplayCycle::Prev => screens[..index]
+                .iter()
+                .rev()
+                .chain(screens[index + 1..].iter().rev())
+                .find(eligible)
+                .copied(),
+        }
+    }
+
     fn screen_for_selector(
         &self,
         selector: &DisplaySelector,
@@ -6207,6 +6241,7 @@ impl Reactor {
                 let origin = origin_override.or_else(|| self.current_screen_center())?;
                 self.screen_for_direction_from_point(origin, *direction, None)
             }
+            DisplaySelector::Cycle(cycle) => self.cycle_display(origin_override, *cycle),
             DisplaySelector::Index(index) => self.screens_in_physical_order().get(*index).copied(),
             DisplaySelector::Uuid(uuid) => {
                 self.space_state.screens.iter().find(|screen| screen.display_uuid == *uuid)
