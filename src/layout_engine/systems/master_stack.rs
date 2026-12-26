@@ -24,17 +24,9 @@ pub struct MasterStackLayoutSystem {
 }
 
 #[derive(Deserialize)]
-struct Regions {
-    master: NodeId,
-    stack: NodeId,
-}
-
-#[derive(Deserialize)]
 struct StoredMasterStack {
     #[serde(rename = "inner")]
     tiles: GroupLayouts,
-    #[serde(default)]
-    regions: slotmap::SecondaryMap<LayoutId, Regions>,
 }
 
 impl From<StoredMasterStack> for MasterStackLayoutSystem {
@@ -49,9 +41,7 @@ impl From<StoredMasterStack> for MasterStackLayoutSystem {
             if system.tiles.map().region_pair(root).is_some() {
                 continue;
             }
-            let pair = if let Some(&Regions { master, stack }) = stored.regions.get(layout) {
-                (master, stack)
-            } else {
+            let pair = {
                 let children: Vec<_> = root.children(system.tiles.map()).collect();
                 if let [master, stack] = children[..]
                     && children.iter().all(|&node| system.tiles.window_at(node).is_none())
@@ -365,7 +355,7 @@ impl MasterStackLayoutSystem {
         self.enforce_master_count(layout, master, stack, self.count_windows(master), None)
     }
 
-    pub fn adjust_master_ratio(&mut self, _layout: LayoutId, delta: f64) {
+    pub fn adjust_master_ratio(&mut self, delta: f64) {
         let next = (self.settings.master_ratio + delta).clamp(0.05, 0.95);
         if (next - self.settings.master_ratio).abs() < f64::EPSILON {
             return;
@@ -379,7 +369,7 @@ impl MasterStackLayoutSystem {
         }
     }
 
-    pub fn adjust_master_count(&mut self, _layout: LayoutId, delta: i32) {
+    pub fn adjust_master_count(&mut self, delta: i32) {
         let current = self.settings.master_count as i32;
         let next = (current + delta).max(1) as usize;
         if next == self.settings.master_count {
@@ -473,35 +463,7 @@ impl MasterStackLayoutSystem {
 }
 
 impl LayoutSystem for MasterStackLayoutSystem {
-    fn has_windows_for_app(&self, layout: LayoutId, pid: pid_t) -> bool {
-        self.tiles.has_windows_for_app(layout, pid)
-    }
-
-    fn window_participates(&self, window: WindowId) -> bool {
-        self.tiles.window_participates(window)
-    }
-
-    fn set_window_participation(&mut self, window: WindowId, participates: bool) -> bool {
-        self.tiles.set_window_participation(window, participates)
-    }
-
-    fn contains_layout(&self, layout: LayoutId) -> bool { self.tiles.contains_layout(layout) }
-
-    fn selected_window(&self, layout: LayoutId) -> Option<WindowId> {
-        self.tiles.selected_window(layout)
-    }
-
-    fn selection_contains_window(&self, layout: LayoutId, window: WindowId) -> bool {
-        self.tiles.selection_contains_window(layout, window)
-    }
-
-    fn contains_window(&self, layout: LayoutId, wid: WindowId) -> bool {
-        self.tiles.contains_window(layout, wid)
-    }
-
-    fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool {
-        self.tiles.has_any_fullscreen_node(layout)
-    }
+    super::groups::delegate_group_layouts!(tiles);
 
     fn remove_layout(&mut self, layout: LayoutId) { self.tiles.remove_layout(layout); }
 
@@ -517,8 +479,6 @@ impl LayoutSystem for MasterStackLayoutSystem {
         self.tiles.tree.map.set_region_pair(root, master, stack);
         layout
     }
-
-    fn clone_layout(&mut self, layout: LayoutId) -> LayoutId { self.tiles.clone_layout(layout) }
 
     fn calculate_layout(
         &self,
@@ -543,18 +503,6 @@ impl LayoutSystem for MasterStackLayoutSystem {
             true,
             None,
         )
-    }
-
-    fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {
-        self.tiles.parent_of_selection_is_stacked(layout)
-    }
-
-    fn focused_stack_orientation(&self, layout: LayoutId) -> Option<Orientation> {
-        self.tiles.focused_stack_orientation(layout)
-    }
-
-    fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
-        self.tiles.windows(layout, query)
     }
 
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
@@ -619,14 +567,6 @@ impl LayoutSystem for MasterStackLayoutSystem {
                 direction,
                 has_display_neighbor: _,
             } => EditResult::from(self.move_selection(layout, direction)),
-            LayoutEdit::Fullscreen { within_gaps } => {
-                EditResult::Raise(self.tiles.toggle_fullscreen(layout, within_gaps))
-            }
-            LayoutEdit::ExitFullscreen(window) => self.tiles.exit_fullscreen(layout, window),
-            LayoutEdit::Swap(a, b) => EditResult::from(self.tiles.swap_windows(layout, a, b)),
-            LayoutEdit::ReorderTab { window, target } => {
-                EditResult::from(self.tiles.move_stack_tab(layout, window, target))
-            }
             LayoutEdit::Resize { amount, orientation } => {
                 super::tiles::resize_selection(&mut self.tiles, layout, amount, orientation)
             }
@@ -644,6 +584,7 @@ impl LayoutSystem for MasterStackLayoutSystem {
             | LayoutEdit::Group(_)
             | LayoutEdit::Rebalance
             | LayoutEdit::ToggleOrientation => EditResult::from(self.distribute_regions(layout)),
+            _ => self.tiles.edit(layout, edit),
         }
     }
 }
@@ -829,26 +770,6 @@ mod tests {
         let serialized = ron::to_string(&system).unwrap();
         let restored: MasterStackLayoutSystem = ron::from_str(&serialized).unwrap();
         assert_eq!(restored.container_tree(layout), after);
-
-        // The previous format stored semantic region IDs beside the forest.
-        #[derive(Serialize)]
-        struct LegacyRegions {
-            master: NodeId,
-            stack: NodeId,
-        }
-        #[derive(Serialize)]
-        struct Legacy<'a> {
-            inner: &'a GroupLayouts,
-            regions: slotmap::SecondaryMap<LayoutId, LegacyRegions>,
-        }
-        let (_, master, stack) = system.region_roots(layout);
-        let mut regions = slotmap::SecondaryMap::new();
-        regions.insert(layout, LegacyRegions { master, stack });
-        let legacy = ron::to_string(&Legacy { inner: &system.tiles, regions }).unwrap();
-        assert!(legacy.contains(",master_first:Some(false)"));
-        let legacy = legacy.replace(",master_first:Some(false)", "");
-        let restored: MasterStackLayoutSystem = ron::from_str(&legacy).unwrap();
-        assert_eq!(restored.container_tree(layout), after);
     }
 
     /// Master-stack with `count` windows, added in order (the newest takes master).
@@ -968,7 +889,7 @@ mod tests {
         let group = &before.children[1].children[0];
         assert!(group.children.iter().any(|child| child.children.len() == 2));
 
-        system.adjust_master_count(layout, 3);
+        system.adjust_master_count(3);
 
         let after = system.container_tree(layout);
         assert_eq!(after.children[0].node_id, before.children[0].node_id);

@@ -413,9 +413,6 @@ pub(super) fn resize_selection(
     amount: f64,
     orientation: ResizeOrientation,
 ) -> EditResult {
-    if !tiles.inactive.is_empty() && tiles.find_best_focus_target(tiles.root(layout)).is_none() {
-        return EditResult::Unchanged;
-    }
     if amount == 0.0 {
         return EditResult::Unchanged;
     }
@@ -476,7 +473,7 @@ pub(super) fn resize_internal(
             _ => Some(r),
         })
         .unwrap_or(1.0);
-    let local_ratio = f64::from(screen_ratio)
+    let local_ratio = screen_ratio
         * f64::from(tiles.tree.map.children_total(resizing_node.parent(&tiles.tree.map).unwrap()))
         / exchange_rate;
     tiles.tree.map.take_share(resizing_node, sibling, local_ratio as f32);

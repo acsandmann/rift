@@ -2889,10 +2889,10 @@ impl LayoutEngine {
                 {
                     match command {
                         LayoutCommand::AdjustMasterRatio(delta) => {
-                            system.adjust_master_ratio(layout, delta)
+                            system.adjust_master_ratio(delta)
                         }
                         LayoutCommand::AdjustMasterCount { delta } => {
-                            system.adjust_master_count(layout, delta)
+                            system.adjust_master_count(delta)
                         }
                         LayoutCommand::PromoteToMaster => system.promote_to_master(layout),
                         LayoutCommand::SwapMasterStack => system.swap_master_stack(layout),

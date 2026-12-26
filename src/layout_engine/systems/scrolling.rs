@@ -16,7 +16,9 @@ use crate::common::config::{
     GapSettings, ScrollingAlignment, ScrollingFocusNavigationStyle, ScrollingLayoutSettings,
     WindowInsertionPoint,
 };
-use crate::layout_engine::systems::constraints::{AxisConstraints, solve_axis_lengths};
+use crate::layout_engine::systems::constraints::{
+    AxisConstraints, constrain_frame, solve_axis_lengths,
+};
 use crate::layout_engine::systems::{LayoutSystem, WindowLayoutConstraints};
 use crate::layout_engine::utils::compute_tiling_area;
 use crate::layout_engine::{Direction, LayoutId, ResizeOrientation, WindowDropAction};
@@ -498,18 +500,10 @@ impl Geometry {
             let mut y = tiling.origin.y;
             for (row, height) in active_rows.zip(heights) {
                 let wid = row.window;
-                let mut size = CGSize::new(width, height);
+                let slot = CGRect::new(CGPoint::new(x, y), CGSize::new(width, height));
                 let c = constraint(&wid);
-                size.width = c.fixed_for_axis(true).unwrap_or(width).max(c.min_width).min(width);
-                size.height =
-                    c.fixed_for_axis(false).unwrap_or(height).max(c.min_height).min(height);
-                if c.max_width > 0.0 {
-                    size.width = size.width.min(c.max_width);
-                }
-                if c.max_height > 0.0 {
-                    size.height = size.height.min(c.max_height);
-                }
-                frames.push((wid, CGRect::new(CGPoint::new(x, y), size)));
+                let frame = constrain_frame(slot, |axis| super::bsp::leaf_constraints(c, axis));
+                frames.push((wid, frame));
                 y += height + gaps.inner.vertical;
             }
             x += width + gaps.inner.horizontal;
@@ -538,13 +532,19 @@ impl Geometry {
         geometry
     }
 
-    fn same_projected_constraints(
+    fn reusable(
         &self,
+        screen: CGRect,
+        gaps: &GapSettings,
+        same_constraints: impl FnOnce() -> bool,
+        settings: &ScrollingLayoutSettings,
         current: &HashMap<WindowId, WindowLayoutConstraints>,
     ) -> bool {
-        self.frames
-            .iter()
-            .all(|(window, _)| self.constraints.get(window) == current.get(window))
+        self.screen == screen
+            && self.gaps == *gaps
+            && (same_constraints()
+                || (!settings.preserve_window_sizes
+                    && self.frames.iter().all(|(w, _)| self.constraints.get(w) == current.get(w))))
     }
 
     fn has_constraints(
@@ -1050,9 +1050,9 @@ impl LayoutState {
                 .is_some_and(|bookmark| self.restore(bookmark))
     }
 
-    fn active_column_width(&self) -> Option<f64> {
+    fn active_column_geometry(&self) -> Option<ColumnGeometry> {
         let column = self.arrangement.columns.get(self.arrangement.active_column)?;
-        self.geometry.as_ref()?.column(column.id).map(|c| c.width)
+        self.geometry.as_ref()?.column(column.id)
     }
 
     fn prepare_geometry(
@@ -1088,10 +1088,7 @@ impl LayoutState {
             }
         }
         if let Some(g) = self.geometry.as_mut()
-            && g.screen == screen
-            && g.gaps == *gaps
-            && (same_constraints
-                || (!settings.preserve_window_sizes && g.same_projected_constraints(constraints)))
+            && g.reusable(screen, gaps, || same_constraints, settings, constraints)
         {
             if !same_constraints {
                 // Edits may introduce a member before the next engine projection.
@@ -1100,7 +1097,7 @@ impl LayoutState {
             g.constraint_revision = revision;
             return;
         }
-        let old_active_width = self.active_column_width();
+        let old_active_width = self.active_column_geometry().map(|c| c.width);
         if self.camera.restored_view.is_none() {
             self.camera.restored_view = self.bookmark();
         }
@@ -1130,7 +1127,7 @@ impl LayoutState {
             }
             self.camera.viewport = Viewport::Static(self.camera.viewport.offset());
         } else if old_active_width
-            .zip(self.active_column_width())
+            .zip(self.active_column_geometry().map(|c| c.width))
             .is_some_and(|(old, new)| (old - new).abs() > f64::EPSILON)
             && !matches!(self.camera.viewport, Viewport::Gesture(_))
             && !self.arrangement.columns.get(self.arrangement.active_column).is_some_and(|c| {
@@ -1216,15 +1213,7 @@ impl LayoutState {
     }
 
     fn reveal(&mut self, settings: &ScrollingLayoutSettings) {
-        let Some(g) = &self.geometry else {
-            return;
-        };
-        let Some(column) = self
-            .arrangement
-            .columns
-            .get(self.arrangement.active_column)
-            .and_then(|c| g.column(c.id))
-        else {
+        let (Some(g), Some(column)) = (&self.geometry, self.active_column_geometry()) else {
             return;
         };
         let offset = if settings.focus_navigation_style == ScrollingFocusNavigationStyle::Anchored {
@@ -1233,11 +1222,7 @@ impl LayoutState {
                 settings.alignment,
             )
         } else {
-            let target = match &self.camera.viewport {
-                Viewport::Animation(s) => s.target,
-                _ => self.camera.viewport.offset(),
-            };
-            fit_offset(target, g.tiling.size.width, column)
+            fit_offset(self.camera.viewport.target(), g.tiling.size.width, column)
         };
         if matches!(&self.camera.viewport, Viewport::Animation(s) if s.target == offset) {
             return;
@@ -1320,6 +1305,7 @@ impl ScrollingLayoutSystem {
     pub fn update_settings(&mut self, settings: &ScrollingLayoutSettings) {
         let mut settings = settings.clone();
         settings.per_display.clear();
+        settings.preset_column_widths.retain(|r| r.is_finite() && *r > 0.0);
         if self.settings == settings {
             return;
         }
@@ -1478,11 +1464,13 @@ impl ScrollingLayoutSystem {
             return Vec::new();
         };
         if let Some(g) = &state.geometry
-            && g.screen == screen
-            && g.gaps == *gaps
-            && (g.has_constraints(constraints, revision)
-                || (!self.settings.preserve_window_sizes
-                    && g.same_projected_constraints(constraints)))
+            && g.reusable(
+                screen,
+                gaps,
+                || g.has_constraints(constraints, revision),
+                &self.settings,
+                constraints,
+            )
         {
             return Self::translate_frames(state, g, park).collect();
         }
@@ -1579,11 +1567,7 @@ impl ScrollingLayoutSystem {
         }
         let state = self.layouts.get_mut(layout)?;
         let g = state.geometry.as_ref()?;
-        let column = state
-            .arrangement
-            .columns
-            .get(state.arrangement.active_column)
-            .and_then(|c| g.column(c.id))?;
+        let column = state.active_column_geometry()?;
         let step = column.width + g.gaps.inner.horizontal;
         let raw = state.camera.viewport.offset() + delta * step;
         state.camera.viewport.set_target(raw.clamp(g.bounds.0, g.bounds.1));
@@ -1789,13 +1773,7 @@ impl ScrollingLayoutSystem {
         let Some(state) = self.layouts.get_mut(layout) else {
             return;
         };
-        if let Some(g) = &state.geometry
-            && let Some(column) = state
-                .arrangement
-                .columns
-                .get(state.arrangement.active_column)
-                .and_then(|c| g.column(c.id))
-        {
+        if let (Some(g), Some(column)) = (&state.geometry, state.active_column_geometry()) {
             state.camera.viewport.set_target(centered_offset(g.tiling.size.width, column));
         }
     }
@@ -1805,53 +1783,34 @@ impl ScrollingLayoutSystem {
         else {
             return false;
         };
-        let presets = self
-            .settings
-            .preset_column_widths
-            .iter()
-            .copied()
-            .filter(|r| r.is_finite() && *r > 0.0);
-        let Some(first) = presets.clone().next() else {
-            return false;
-        };
-        // The requested proportion remembers the preset even when geometry is constrained.
-        let known = match state.arrangement.columns[col].width {
-            ColumnWidth::Proportion(ratio) => {
-                presets.clone().position(|preset| (ratio - preset).abs() <= 1e-6)
-            }
-            _ => None,
-        };
-        let target = if let Some(index) = known {
-            let len = presets.clone().count();
-            let next = (index + if backwards { len - 1 } else { 1 }) % len;
-            presets.clone().nth(next).unwrap()
-        } else {
-            let Some(g) = &state.geometry else {
-                return false;
-            };
-            let Some(column) = g.column(state.arrangement.columns[col].id) else {
-                return false;
-            };
-            let resolved = |ratio| {
-                proportional_width(
-                    g.tiling.size.width,
-                    g.gaps.inner.horizontal,
-                    clamp_ratio(ratio, &self.settings),
-                )
-            };
-            // One logical pixel of allowance, separate from semantic ratio matching.
-            if backwards {
-                presets
-                    .clone()
-                    .rev()
-                    .find(|&r| resolved(r) + 1.0 < column.width)
-                    .unwrap_or_else(|| presets.clone().next_back().unwrap())
-            } else {
-                presets.clone().find(|&r| column.width + 1.0 < resolved(r)).unwrap_or(first)
-            }
-        };
-        if matches!(state.arrangement.columns[col].width, ColumnWidth::Proportion(r) if r == target)
+        let presets = &self.settings.preset_column_widths;
+        let Some(&first) = presets.first() else { return false };
+        let column = &state.arrangement.columns[col];
+        // Match the requested proportion even when constraints changed the actual width.
+        let target = if let ColumnWidth::Proportion(ratio) = column.width
+            && let Some(index) = presets.iter().position(|r| (ratio - r).abs() <= 1e-6)
         {
+            let len = presets.len();
+            presets[(index + if backwards { len - 1 } else { 1 }) % len]
+        } else {
+            let Some(g) = &state.geometry else { return false };
+            let Some(current) = g.column(column.id) else {
+                return false;
+            };
+            let view = g.tiling.size.width;
+            let gap = g.gaps.inner.horizontal;
+            let resolved = |r| proportional_width(view, gap, clamp_ratio(r, &self.settings));
+            // Allow one logical pixel for rounding.
+            let mut widths = presets.iter().copied();
+            if backwards {
+                widths
+                    .rfind(|&r| resolved(r) + 1.0 < current.width)
+                    .unwrap_or(presets[presets.len() - 1])
+            } else {
+                widths.find(|&r| current.width + 1.0 < resolved(r)).unwrap_or(first)
+            }
+        };
+        if matches!(column.width, ColumnWidth::Proportion(r) if r == target) {
             return false;
         }
         state.mutate(&self.settings, &self.inactive, |state| {
@@ -1880,13 +1839,7 @@ impl ScrollingLayoutSystem {
                 state.camera.fullscreen_restore = state.bookmark();
             }
             state.arrangement.fullscreen.insert(wid, mode);
-            if let Some(column) = state.geometry.as_ref().and_then(|g| {
-                state
-                    .arrangement
-                    .columns
-                    .get(state.arrangement.active_column)
-                    .and_then(|c| g.column(c.id))
-            }) {
+            if let Some(column) = state.active_column_geometry() {
                 state.camera.viewport.set_target(column.world_x);
             }
         }
@@ -2108,16 +2061,12 @@ impl LayoutSystem for ScrollingLayoutSystem {
             }
             WindowChange::Resize {
                 layout,
-                window,
-                old,
-                new,
+                window: wid,
+                old: old_frame,
+                new: new_frame,
                 screen,
                 gaps,
             } => {
-                let wid = window;
-                let old_frame = old;
-                let new_frame = new;
-
                 if !self.window_participates(wid) {
                     return;
                 }
@@ -2208,9 +2157,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
                     self.join_selection_with_direction(layout, direction)
                 })
             }
-            LayoutEdit::Group(GroupEdit::Stack(orientation)) => EditResult::Raise({
-                let _orientation = orientation;
-
+            LayoutEdit::Group(GroupEdit::Stack(_)) => EditResult::Raise({
                 let Some((state, col, _)) =
                     Self::selected_mut(&mut self.layouts, layout, &self.inactive)
                 else {
@@ -2235,9 +2182,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
                 });
                 moved
             }),
-            LayoutEdit::Group(GroupEdit::Unstack(orientation)) => EditResult::Raise({
-                let _orientation = orientation;
-
+            LayoutEdit::Group(GroupEdit::Unstack(_)) => EditResult::Raise({
                 let Some((state, col, _)) =
                     Self::selected_mut(&mut self.layouts, layout, &self.inactive)
                 else {
@@ -2395,9 +2340,6 @@ impl ScrollingLayoutSystem {
     ) -> bool {
         if !self.window_participates(source) || !self.window_participates(target) {
             return false;
-        }
-        if let WindowDropAction::Move(direction) = action {
-            return self.select_window(layout, source) && self.move_selection(layout, direction);
         }
         if action == WindowDropAction::Swap {
             return self.swap_windows(layout, source, target);

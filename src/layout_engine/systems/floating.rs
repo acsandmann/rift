@@ -403,35 +403,9 @@ impl FloatingLayoutSystem {
     }
 }
 impl LayoutSystem for FloatingLayoutSystem {
-    fn window_participates(&self, window: WindowId) -> bool {
-        self.groups.window_participates(window)
-    }
-
-    fn set_window_participation(&mut self, window: WindowId, participates: bool) -> bool {
-        self.groups.set_window_participation(window, participates)
-    }
-
-    fn contains_layout(&self, layout: LayoutId) -> bool { self.groups.contains_layout(layout) }
-
-    fn selected_window(&self, layout: LayoutId) -> Option<WindowId> {
-        self.groups.selected_window(layout)
-    }
-
-    fn selection_contains_window(&self, layout: LayoutId, window: WindowId) -> bool {
-        self.groups.selection_contains_window(layout, window)
-    }
-
-    fn contains_window(&self, layout: LayoutId, wid: WindowId) -> bool {
-        self.groups.contains_window(layout, wid)
-    }
-
-    fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool {
-        self.groups.has_any_fullscreen_node(layout)
-    }
+    super::groups::delegate_group_layouts!(groups);
 
     fn create_layout(&mut self) -> LayoutId { self.groups.create_layout() }
-
-    fn clone_layout(&mut self, layout: LayoutId) -> LayoutId { self.groups.clone_layout(layout) }
 
     fn remove_layout(&mut self, layout: LayoutId) {
         let windows = self.groups.windows(layout, WindowQuery::All);
@@ -484,18 +458,6 @@ impl LayoutSystem for FloatingLayoutSystem {
         self.focus_target(layout, direction)
     }
 
-    fn has_windows_for_app(&self, layout: LayoutId, pid: pid_t) -> bool {
-        self.groups.has_windows_for_app(layout, pid)
-    }
-
-    fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {
-        self.groups.parent_of_selection_is_stacked(layout)
-    }
-
-    fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
-        self.groups.windows(layout, query)
-    }
-
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
         match focus {
             Focus::Direction(direction) => {
@@ -534,15 +496,6 @@ impl LayoutSystem for FloatingLayoutSystem {
         match edit {
             LayoutEdit::Move { .. } => EditResult::Unchanged,
 
-            LayoutEdit::Fullscreen { within_gaps } => {
-                EditResult::Raise(self.groups.toggle_fullscreen(layout, within_gaps))
-            }
-            LayoutEdit::ExitFullscreen(window) => self.groups.exit_fullscreen(layout, window),
-            LayoutEdit::Swap(a, b) => EditResult::from(self.groups.swap_windows(layout, a, b)),
-            LayoutEdit::ReorderTab { window, target } => {
-                EditResult::from(self.groups.move_stack_tab(layout, window, target))
-            }
-            LayoutEdit::ToggleOrientation => self.groups.toggle_orientation(layout),
             LayoutEdit::Group(GroupEdit::Join(direction)) => {
                 EditResult::from(self.join_selection_with_direction(layout, direction))
             }
@@ -566,7 +519,7 @@ impl LayoutSystem for FloatingLayoutSystem {
                     let save = !self.groups.layout(container).is_stacked();
                     self.align_members(&members, focused, save);
                     self.groups.apply_stacking_to_parent_of_selection(layout, orientation);
-                    self.groups.focus(layout, Focus::Select(focused)).handled;
+                    self.groups.focus(layout, Focus::Select(focused));
                     self.groups.windows(layout, WindowQuery::Selection)
                 })
             }
@@ -574,7 +527,7 @@ impl LayoutSystem for FloatingLayoutSystem {
                 EditResult::Raise(self.unstack_parent_of_selection(layout, orientation))
             }
             LayoutEdit::Group(GroupEdit::Unjoin) => EditResult::from(self.unjoin_selection(layout)),
-            _ => EditResult::Unsupported,
+            _ => self.groups.edit(layout, edit),
         }
     }
 }
@@ -587,7 +540,7 @@ impl FloatingLayoutSystem {
     ) -> (Option<WindowId>, Vec<WindowId>) {
         let target = self.focus_target(layout, direction);
         if let Some(wid) = target {
-            self.groups.focus(layout, Focus::Select(wid)).handled;
+            self.groups.focus(layout, Focus::Select(wid));
         }
         (target, target.into_iter().collect())
     }
@@ -677,7 +630,7 @@ impl FloatingLayoutSystem {
             }
         }
         if let Some(wid) = focused {
-            self.groups.focus(layout, Focus::Select(wid)).handled;
+            self.groups.focus(layout, Focus::Select(wid));
         }
         visible
     }
@@ -715,7 +668,7 @@ mod tests {
             system.add_window_after_selection(layout, w(index));
             system.store_frame(w(index), rect(20. + (index - 1) as f64 * 250., 40.));
         }
-        system.focus(layout, Focus::Select(w(1))).handled;
+        system.focus(layout, Focus::Select(w(1)));
         (system, layout)
     }
     fn stack(system: &mut FloatingLayoutSystem, layout: LayoutId) {
@@ -737,7 +690,7 @@ mod tests {
         system.add_window_after_selection(layout, w(5));
         system.update(WindowChange::Add(layout, w(6), None));
         assert_eq!(system.windows(layout, WindowQuery::Visible).len(), 4);
-        system.focus(layout, Focus::Select(w(2))).handled;
+        system.focus(layout, Focus::Select(w(2)));
         system.store_frame(w(2), rect(100., 80.));
         system.store_frame(w(1), rect(999., 999.));
         assert_eq!(system.frame(w(1)), Some(rect(100., 80.)));
@@ -745,7 +698,7 @@ mod tests {
         system.unjoin_selection(layout);
         assert_eq!(system.frame(w(2)), Some(rect(270., 40.)));
         assert_eq!(system.frame(w(4)), Some(rect(770., 40.)));
-        system.focus(layout, Focus::Select(w(1))).handled;
+        system.focus(layout, Focus::Select(w(1)));
         system.unstack_parent_of_selection(layout, Default::default());
         assert_eq!(system.frame(w(1)), Some(rect(100., 80.)));
         assert_eq!(system.frame(w(3)), Some(rect(520., 40.)));
@@ -756,10 +709,10 @@ mod tests {
         let (mut system, layout) = fixture();
         system.join_selection_with_direction(layout, Direction::Right);
         stack(&mut system, layout);
-        system.focus(layout, Focus::Select(w(3))).handled;
+        system.focus(layout, Focus::Select(w(3)));
         system.join_selection_with_direction(layout, Direction::Right);
         stack(&mut system, layout);
-        system.focus(layout, Focus::Select(w(1))).handled;
+        system.focus(layout, Focus::Select(w(1)));
         system.join_selection_with_direction(layout, Direction::Right);
         assert_eq!(system.cycle_windows(layout), vec![w(1), w(2), w(3)]);
         assert_eq!(system.frame(w(4)), Some(rect(770., 40.)));

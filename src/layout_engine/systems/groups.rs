@@ -4,7 +4,7 @@ use objc2_core_foundation::CGRect;
 use serde::{Deserialize, Serialize};
 use slotmap::Key;
 
-use super::{EditResult, Focus, FocusResult, WindowQuery};
+use super::{EditResult, Focus, FocusResult, LayoutEdit, WindowQuery};
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::HashSet;
 use crate::layout_engine::utils::compute_tiling_area;
@@ -260,7 +260,69 @@ impl NodeMap {
     }
 }
 
+macro_rules! delegate_group_layouts {
+    ($field:ident) => {
+        fn has_windows_for_app(&self, layout: LayoutId, pid: pid_t) -> bool {
+            self.$field.has_windows_for_app(layout, pid)
+        }
+        fn window_participates(&self, window: WindowId) -> bool {
+            self.$field.window_participates(window)
+        }
+        fn set_window_participation(&mut self, window: WindowId, participates: bool) -> bool {
+            self.$field.set_window_participation(window, participates)
+        }
+        fn contains_layout(&self, layout: LayoutId) -> bool { self.$field.contains_layout(layout) }
+        fn selected_window(&self, layout: LayoutId) -> Option<WindowId> {
+            self.$field.selected_window(layout)
+        }
+        fn selection_contains_window(&self, layout: LayoutId, window: WindowId) -> bool {
+            self.$field.selection_contains_window(layout, window)
+        }
+        fn contains_window(&self, layout: LayoutId, wid: WindowId) -> bool {
+            self.$field.contains_window(layout, wid)
+        }
+        fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool {
+            self.$field.has_any_fullscreen_node(layout)
+        }
+        fn clone_layout(&mut self, layout: LayoutId) -> LayoutId {
+            self.$field.clone_layout(layout)
+        }
+        fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {
+            self.$field.parent_of_selection_is_stacked(layout)
+        }
+        fn focused_stack_orientation(
+            &self,
+            layout: LayoutId,
+        ) -> Option<crate::layout_engine::Orientation> {
+            self.$field.focused_stack_orientation(layout)
+        }
+        fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
+            self.$field.windows(layout, query)
+        }
+    };
+}
+pub(super) use delegate_group_layouts;
+
 impl GroupLayouts {
+    pub(super) fn all_inactive(&self, layout: LayoutId) -> bool {
+        !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none()
+    }
+
+    pub(super) fn edit(&mut self, layout: LayoutId, edit: LayoutEdit) -> EditResult {
+        match edit {
+            LayoutEdit::Fullscreen { within_gaps } => {
+                EditResult::Raise(self.toggle_fullscreen(layout, within_gaps))
+            }
+            LayoutEdit::ExitFullscreen(window) => self.exit_fullscreen(layout, window),
+            LayoutEdit::Swap(a, b) => self.swap_windows(layout, a, b).into(),
+            LayoutEdit::ReorderTab { window, target } => {
+                self.move_stack_tab(layout, window, target).into()
+            }
+            LayoutEdit::ToggleOrientation => self.toggle_orientation(layout),
+            _ => EditResult::Unsupported,
+        }
+    }
+
     pub(super) fn remove_window(&mut self, window: WindowId) -> Vec<WindowNodeInfo> {
         self.inactive.remove(&window);
         let removed = self.tree.window.take_window(window);
@@ -283,33 +345,18 @@ impl GroupLayouts {
     }
 
     pub(super) fn toggle_orientation(&mut self, layout: LayoutId) -> EditResult {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
+        if self.all_inactive(layout) {
             return EditResult::Unchanged;
         }
-        use crate::layout_engine::LayoutKind;
-
-        let map = self.map();
-        let selection_node = self.selection(layout);
-
-        let target_node = match selection_node.parent(map) {
-            Some(p) => p,
-            None => self.root(layout),
+        use LayoutKind::*;
+        let target_node =
+            self.selection(layout).parent(self.map()).unwrap_or_else(|| self.root(layout));
+        let new_kind = match self.layout(target_node) {
+            Horizontal => Vertical,
+            Vertical => Horizontal,
+            HorizontalStack | VerticalStack => return EditResult::Unchanged,
         };
-
-        let current_kind = self.layout(target_node);
-
-        if current_kind.is_group() {
-            return EditResult::Unchanged;
-        }
-
-        let new_kind = match current_kind {
-            LayoutKind::Horizontal => LayoutKind::Vertical,
-            LayoutKind::Vertical => LayoutKind::Horizontal,
-            other => other,
-        };
-
-        // Split weights are axis-independent. Rotating a container should preserve the
-        // user's ratios; `rebalance` is the explicit operation that resets them.
+        // Split weights are axis-independent, so rotation preserves the user's ratios.
         self.set_layout(target_node, new_kind);
         EditResult::Changed
     }
@@ -319,7 +366,7 @@ impl GroupLayouts {
         layout: LayoutId,
         within_gaps: bool,
     ) -> Vec<WindowId> {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
+        if self.all_inactive(layout) {
             return Vec::new();
         }
         let node = self.selection(layout);
@@ -350,7 +397,7 @@ impl GroupLayouts {
     }
 
     pub(super) fn split_selection(&mut self, layout: LayoutId, kind: LayoutKind) -> EditResult {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
+        if self.all_inactive(layout) {
             return EditResult::Unchanged;
         }
         let selection = self.selection(layout);
@@ -630,10 +677,9 @@ impl GroupLayouts {
     }
 
     pub(super) fn descend_selection(&mut self, layout: LayoutId) -> bool {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
-            return false;
-        }
-        if let Some(child) = self.tree.map.last_selection(self.selection(layout)) {
+        if !self.all_inactive(layout)
+            && let Some(child) = self.tree.map.last_selection(self.selection(layout))
+        {
             self.select(child);
             return true;
         }
@@ -672,7 +718,7 @@ impl GroupLayouts {
         layout: LayoutId,
         default_orientation: crate::common::config::StackDefaultOrientation,
     ) -> Vec<WindowId> {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
+        if self.all_inactive(layout) {
             return Vec::new();
         }
         let selection = self.selection(layout);
@@ -715,7 +761,7 @@ impl GroupLayouts {
         layout: LayoutId,
         default_orientation: crate::common::config::StackDefaultOrientation,
     ) -> Vec<WindowId> {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
+        if self.all_inactive(layout) {
             return Vec::new();
         }
         let Some(container) = self.stacked_selection_container(layout) else {
@@ -941,31 +987,24 @@ impl GroupLayouts {
 
     pub(super) fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
         match focus {
-            Focus::Select(window) => FocusResult::selection({
-                let wid = window;
-
-                if self.inactive.contains(&wid) {
-                    return FocusResult::selection(false);
-                }
-                if let Some(node) = self.tree.window.node_for(layout, wid) {
-                    self.select(node);
-                    true
-                } else {
-                    false
-                }
-            }),
-            Focus::Ascend => FocusResult::selection({
-                if !self.inactive.is_empty()
-                    && self.find_best_focus_target(self.root(layout)).is_none()
+            Focus::Select(wid) => {
+                if !self.inactive.contains(&wid)
+                    && let Some(node) = self.window_node(layout, wid)
                 {
-                    return FocusResult::selection(false);
+                    self.select(node);
+                    return FocusResult::selection(true);
                 }
-                if let Some(parent) = self.selection(layout).parent(self.map()) {
+                FocusResult::selection(false)
+            }
+            Focus::Ascend => {
+                if !self.all_inactive(layout)
+                    && let Some(parent) = self.selection(layout).parent(self.map())
+                {
                     self.select(parent);
                     return FocusResult::selection(true);
                 }
-                false
-            }),
+                FocusResult::selection(false)
+            }
             Focus::Descend => FocusResult::selection(self.descend_selection(layout)),
             Focus::Direction(direction) => {
                 FocusResult::movement(self.move_focus(layout, direction))

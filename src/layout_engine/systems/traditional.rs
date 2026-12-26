@@ -112,8 +112,6 @@ impl TraditionalLayoutSystem {
     }
 
     fn find_direct_sibling_target(&self, from: NodeId, direction: Direction) -> Option<NodeId> {
-        let _parent = from.parent(self.tiles.map())?;
-
         match direction {
             Direction::Right | Direction::Down => from.next_sibling(self.tiles.map()),
             Direction::Left | Direction::Up => from.prev_sibling(self.tiles.map()),
@@ -453,16 +451,11 @@ impl TraditionalLayoutSystem {
         {
             return false;
         }
-        if !self.tiles.inactive.is_empty() && self.tiles.focused_leaf(layout).is_none() {
-            return false;
-        }
-        self.move_node(layout, selection, direction)
+        !self.tiles.all_inactive(layout) && self.move_node(layout, selection, direction)
     }
 
     fn join_selection_with_direction(&mut self, layout: LayoutId, direction: Direction) -> bool {
-        if !self.tiles.inactive.is_empty()
-            && self.tiles.find_best_focus_target(self.tiles.root(layout)).is_none()
-        {
+        if self.tiles.all_inactive(layout) {
             return false;
         }
         let mut selection = self.tiles.selection(layout);
@@ -529,9 +522,7 @@ impl TraditionalLayoutSystem {
     }
 
     fn unjoin_selection(&mut self, layout: LayoutId) -> bool {
-        if !self.tiles.inactive.is_empty()
-            && self.tiles.find_best_focus_target(self.tiles.root(layout)).is_none()
-        {
+        if self.tiles.all_inactive(layout) {
             return false;
         }
         let map = &self.tiles.tree.map;
