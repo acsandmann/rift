@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::changes::SpaceChange;
 use super::parking_occluders::ParkingOccluders;
-use super::{Changes, Event, Presentation, WorkspaceSwitchOrigin};
+use super::{Changes, Event, Presentation, TransactionId, WorkspaceSwitchOrigin};
 use crate::actor;
 use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
 use crate::actor::reactor::Reactor;
@@ -22,6 +22,7 @@ use crate::model::broadcast::{BroadcastEvent, BroadcastSender};
 use crate::model::virtual_workspace::VirtualWorkspaceId;
 use crate::sys::geometry::Round;
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::WindowServerId;
 
 pub struct DragManager {
     pub actor: crate::actor::drag::DragActor,
@@ -138,6 +139,15 @@ pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
     pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
     auto_rollback: Option<AutoSwitchRollback>,
+    pub(super) held_parks: Vec<(SpaceId, HeldParks)>,
+}
+
+/// Writes hiding the workspace a switch left, held until its replacement has
+/// landed so the wallpaper never shows between the two.
+pub(super) struct HeldParks {
+    pub(super) reveals: Vec<(WindowServerId, TransactionId)>,
+    pub(super) parks: Vec<(WindowId, CGRect)>,
+    pub(super) deadline: Instant,
 }
 
 impl WorkspaceSwitchManager {

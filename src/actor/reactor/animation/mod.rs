@@ -13,7 +13,7 @@ pub use transition::Animation;
 pub use viewport::CameraAnimation;
 pub(super) use viewport::{ViewportHandle, scrolling_bounds};
 
-use super::managers::ScrollingDisplayBounds;
+use super::managers::{HeldParks, ScrollingDisplayBounds};
 use super::{Presentation, TransactionId};
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::reactor::Reactor;
@@ -518,8 +518,16 @@ impl AnimationManager {
         if presentation == Presentation::Animated && (animate || active_gesture) {
             Self::animate_layout(reactor, space, layout, animate, skip_wid, bounds, occluded)
         } else {
+            reactor.stop_camera(space);
+            reactor.cancel_window_presentations(
+                layout
+                    .iter()
+                    .map(|(wid, _)| *wid)
+                    .filter(|wid| Some(*wid) != skip_wid)
+                    .collect(),
+            );
             let changed =
-                Self::instant_layout(reactor, space, layout, skip_wid, bounds, presentation);
+                Self::instant_layout(reactor, space, layout, skip_wid, bounds, presentation, true);
             if active_gesture && presentation == Presentation::Resize {
                 let _ = reactor.present_camera(space, animate, None, skip_wid, bounds);
             }
@@ -627,6 +635,21 @@ impl AnimationManager {
             }
 
             let write = wsid.and_then(|id| reactor.window_tx_store.get(&id)).unwrap_or_default();
+            if let Some((_, held)) = reactor
+                .workspace_switch_manager
+                .held_parks
+                .iter_mut()
+                .find(|(s, _)| *s == space)
+            {
+                if is_active {
+                    held.parks.retain(|(id, _)| *id != wid);
+                } else if !write.covers(target_frame, current_frame) {
+                    anim.handled_windows.push(wid);
+                    any_frame_changed |= upsert_park(&mut held.parks, wid, target_frame);
+                    held.reveals.retain(|(id, _)| Some(*id) != wsid);
+                    continue;
+                }
+            }
             if write.covers(target_frame, current_frame) {
                 continue;
             }
@@ -733,19 +756,25 @@ impl AnimationManager {
         skip_wid: Option<WindowId>,
         bounds: Option<ScrollingDisplayBounds>,
         presentation: Presentation,
+        allow_hold: bool,
     ) -> bool {
         let force = presentation == Presentation::Force;
         let position_when_same_size = matches!(
             presentation,
             Presentation::WorkspaceSwitch | Presentation::Resize
         );
-        reactor.stop_camera(space);
-        reactor.cancel_window_presentations(
-            layout
-                .iter()
-                .map(|(wid, _)| *wid)
-                .filter(|wid| Some(*wid) != skip_wid)
-                .collect(),
+        let held = allow_hold
+            .then(|| {
+                let h = &mut reactor.workspace_switch_manager.held_parks;
+                h.iter().position(|(s, _)| *s == space).map(|i| h.swap_remove(i).1)
+            })
+            .flatten()
+            .filter(|_| !force);
+        let switching = allow_hold && presentation == Presentation::WorkspaceSwitch;
+        let hold_active = allow_hold && !force && (switching || held.is_some());
+        let (mut reveals, mut parks, deadline) = held.map_or_else(
+            || (Vec::new(), Vec::new(), None),
+            |h| (h.reveals, h.parks, Some(h.deadline)),
         );
         let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
         let mut per_app: HashMap<(pid_t, bool), [Vec<(WindowId, CGRect)>; 3]> = HashMap::default();
@@ -756,8 +785,12 @@ impl AnimationManager {
             if skip_wid == Some(wid) {
                 continue;
             }
+            let is_active = reactor.windows.workspace_for_window(wid) == active;
+            if is_active {
+                parks.retain(|(id, _)| *id != wid);
+            }
             let constrained = bounds.is_some()
-                && reactor.windows.workspace_for_window(wid) == active
+                && is_active
                 && !reactor.layout_manager.layout_engine.is_window_floating(wid);
             let Some(window) = reactor.windows.window_mut(wid) else {
                 continue;
@@ -770,6 +803,11 @@ impl AnimationManager {
                 .and_then(|id| reactor.window_tx_store.get(&id))
                 .unwrap_or_default();
             if !force && write.covers(target, current) {
+                continue;
+            }
+            if hold_active && !is_active {
+                reveals.retain(|(id, _)| Some(*id) != window.info.sys_id);
+                any_frame_changed |= upsert_park(&mut parks, wid, target);
                 continue;
             }
             any_frame_changed = true;
@@ -818,6 +856,9 @@ impl AnimationManager {
                         } else {
                             reactor.window_tx_store.insert_position(wsid, txid, frame);
                         }
+                        if switching {
+                            reveals.push((wsid, txid));
+                        }
                     }
                 }
                 batches[slot].push((
@@ -831,8 +872,80 @@ impl AnimationManager {
                 tracing::warn!(%error, "Failed to send instant layout frames");
             }
         }
+        if !parks.is_empty() {
+            if reveals.is_empty() {
+                any_frame_changed |= reactor.send_parks(space, parks);
+            } else {
+                // Only for an app that never answers: some apply a move 200 ms late (#659).
+                let now = Instant::now();
+                let deadline =
+                    deadline.filter(|_| !switching).unwrap_or(now + Duration::from_millis(300));
+                reactor.workspace_switch_manager.held_parks.push((space, HeldParks {
+                    reveals,
+                    parks,
+                    deadline,
+                }));
+                reactor.release_parks(now);
+            }
+        }
 
         any_frame_changed
+    }
+}
+
+fn upsert_park(parks: &mut Vec<(WindowId, CGRect)>, wid: WindowId, frame: CGRect) -> bool {
+    if let Some((_, existing)) = parks.iter_mut().find(|(id, _)| *id == wid) {
+        let changed = !existing.same_as(frame);
+        *existing = frame;
+        return changed;
+    }
+    parks.push((wid, frame));
+    true
+}
+
+impl Reactor {
+    /// Sends held parks once every reveal for that space has finished or timed out.
+    pub(super) fn release_parks(&mut self, now: Instant) {
+        if self.refreshes_blocked() || self.is_mission_control_active() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.workspace_switch_manager.held_parks.len() {
+            let held = &mut self.workspace_switch_manager.held_parks[i].1;
+            held.reveals.retain(|&(id, txid)| {
+                self.window_tx_store
+                    .get(&id)
+                    .is_some_and(|w| w.txid == txid && w.target().is_some())
+            });
+            if !held.parks.is_empty() && !held.reveals.is_empty() && now < held.deadline {
+                i += 1;
+            } else {
+                let (space, held) = self.workspace_switch_manager.held_parks.swap_remove(i);
+                self.send_parks(space, held.parks);
+            }
+        }
+    }
+
+    fn send_parks(&mut self, space: SpaceId, mut parks: Vec<(WindowId, CGRect)>) -> bool {
+        let active = self.layout_manager.layout_engine.workspaces().active_workspace(space);
+        let skip = self.drag_manager.actor.source().map(|s| s.window);
+        parks.retain(|(w, _)| {
+            skip != Some(*w)
+                && self.apps.contains_key(&w.pid)
+                && self.windows.can_place_window(*w)
+                && self.windows.workspace_for_window(*w) != active
+                && self.assigned_space_for_window_id(*w) == Some(space)
+        });
+        !parks.is_empty()
+            && AnimationManager::instant_layout(
+                self,
+                space,
+                &parks,
+                skip,
+                None,
+                Presentation::WorkspaceSwitch,
+                false,
+            )
     }
 }
 
