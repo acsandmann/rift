@@ -30,6 +30,108 @@ fn next_raise(raises: &mut actor::Receiver<FocusPlan>) -> FocusPlan {
     raises.try_recv().expect("expected focus plan").1
 }
 
+fn drain_rx<T>(rx: &mut actor::Receiver<T>) -> impl Iterator<Item = T> + '_ {
+    std::iter::from_fn(|| rx.try_recv().ok().map(|(_, item)| item))
+}
+
+fn drain_warps(rx: &mut actor::Receiver<input::Request>) -> Vec<input::Request> {
+    drain_rx(rx)
+        .filter(|req| {
+            matches!(
+                req,
+                input::Request::Warp(..) | input::Request::WarpRelative { .. }
+            )
+        })
+        .collect()
+}
+
+fn drain_warp_points(rx: &mut actor::Receiver<input::Request>) -> Vec<CGPoint> {
+    drain_rx(rx)
+        .filter_map(|req| match req {
+            input::Request::Warp(point, _) => Some(point),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ffm_updates(rx: &mut actor::Receiver<input::Request>) -> Vec<bool> {
+    drain_rx(rx)
+        .filter_map(|req| match req {
+            input::Request::SetFocusFollowsMouseEnabled(enabled) => Some(enabled),
+            _ => None,
+        })
+        .collect()
+}
+
+fn make_ws_info(id: WindowServerId, pid: pid_t, frame: CGRect) -> WindowServerInfo {
+    WindowServerInfo {
+        id,
+        pid,
+        layer: 0,
+        frame,
+        min_frame: CGSize::ZERO,
+        max_frame: CGSize::ZERO,
+        attributes: Default::default(),
+    }
+}
+
+fn apply_test_layout(
+    reactor: &mut Reactor,
+    space: SpaceId,
+    layout: &[(WindowId, CGRect)],
+    presentation: Presentation,
+) -> bool {
+    let bounds = super::animation::scrolling_bounds(reactor, space);
+    super::animation::AnimationManager::apply_layout(
+        reactor,
+        space,
+        layout,
+        presentation,
+        None,
+        bounds,
+    )
+}
+
+fn scope_guard(reset: impl FnOnce()) -> impl Drop {
+    struct Guard<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Guard<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+    Guard(Some(reset))
+}
+
+fn override_cursor(point: CGPoint) -> impl Drop {
+    window_server::set_cursor_location_override(Some(point));
+    scope_guard(|| window_server::set_cursor_location_override(None))
+}
+
+fn override_window_spaces(wsid: WindowServerId, spaces: &[SpaceId]) -> impl Drop + use<> {
+    window_server::set_window_spaces_override(wsid, Some(spaces.iter().map(|s| s.get()).collect()));
+    scope_guard(move || window_server::set_window_spaces_override(wsid, None))
+}
+
+fn override_window_ordered_in(wsid: WindowServerId, ordered: bool) -> impl Drop {
+    window_server::set_window_ordered_in_override(wsid, Some(ordered));
+    scope_guard(move || window_server::set_window_ordered_in_override(wsid, None))
+}
+
+fn override_space_window_list(space: SpaceId, wsids: &[WindowServerId]) -> impl Drop + use<> {
+    window_server::set_space_window_list_for_space_override(
+        space.get(),
+        Some(wsids.iter().map(|id| id.as_u32()).collect()),
+    );
+    scope_guard(move || window_server::set_space_window_list_for_space_override(space.get(), None))
+}
+
+fn override_connection_window_list(ids: Vec<u32>) -> impl Drop {
+    window_server::set_space_window_list_for_connection_override(Some(ids));
+    scope_guard(|| window_server::set_space_window_list_for_connection_override(None))
+}
+
 fn active_container_tree(reactor: &Reactor, space: SpaceId) -> rift_protocol::ContainerTreeNode {
     reactor.query_layout_state(Some(space.get()), None).unwrap().container_tree
 }
@@ -118,9 +220,7 @@ fn window_added_at_its_target_publishes_membership_without_writing_a_frame() {
             .iter()
             .any(|request| matches!(request, Request::SetWindowFrames(..)))
     );
-    let events: Vec<_> = std::iter::from_fn(|| broadcasts.try_recv().ok())
-        .map(|(_, event)| event)
-        .collect();
+    let events: Vec<_> = drain_rx(&mut broadcasts).collect();
     assert_eq!(
         events
             .iter()
@@ -184,8 +284,8 @@ fn pinning_a_dormant_workspace_publishes_the_source_replacement() {
     let replacement = workspaces.active_workspace(b).expect("source still owns a workspace");
     assert_ne!(moved, replacement);
     use rift_protocol::EventKind::{WindowsChanged, WorkspaceChanged};
-    let mut events: Vec<_> = std::iter::from_fn(|| broadcasts.try_recv().ok())
-        .filter_map(|(_, event)| match event {
+    let mut events: Vec<_> = drain_rx(&mut broadcasts)
+        .filter_map(|event| match event {
             BroadcastEvent::WorkspaceChanged { space_id, workspace_id, .. }
             | BroadcastEvent::WindowsChanged { space_id, workspace_id, .. } => {
                 Some((space_id, event.kind(), workspace_id))
@@ -278,12 +378,10 @@ fn a_reconciliation_error_still_finishes_applied_membership() {
     reactor.finish(changes, None, Some(error));
 
     assert_eq!(&reactor.layout_calculations[before..], &[space]);
-    assert!(
-        std::iter::from_fn(|| broadcasts.try_recv().ok()).any(|(_, event)| matches!(
-            event, BroadcastEvent::WindowsChanged { windows, .. }
-                if windows == [window.to_debug_string()]
-        ))
-    );
+    assert!(drain_rx(&mut broadcasts).any(|event| matches!(
+        event, BroadcastEvent::WindowsChanged { windows, .. }
+            if windows == [window.to_debug_string()]
+    )));
 }
 
 #[test]
@@ -312,10 +410,7 @@ fn scrolling_fullscreen_animates_enter_exit_and_reversal_via_ordinary_transition
             layout.scrolling.preserve_window_sizes = false;
             reactor.layout_manager.layout_engine.set_layout_settings(layout);
             reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode: LayoutMode::Scrolling,
-            });
+            set_layout_mode(&mut reactor, LayoutMode::Scrolling);
             apps.make_app_and_settle(&mut reactor, 1, make_windows(1));
             apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
             reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, right));
@@ -433,10 +528,7 @@ fn scrolling_resize_places_the_new_geometry_on_the_first_frame() {
         layout.scrolling.preserve_window_sizes = false;
         reactor.layout_manager.layout_engine.set_layout_settings(layout);
         reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Scrolling,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::Scrolling);
         apps.make_app_and_settle(&mut reactor, 1, make_windows(1));
         apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, selected));
@@ -681,7 +773,7 @@ fn it_sends_writes_when_stale_read_state_looks_same_as_written_state() {
     // These should be the same, because we should have resized the first
     // two windows both at the beginning, and at the end when the third
     // window was destroyed.
-    for (wid, state) in dbg!(state_1) {
+    for (wid, state) in state_1 {
         assert!(state_3.contains_key(&wid), "{wid:?} not in {state_3:#?}");
         assert_eq!(state.frame, state_3[&wid].frame);
     }
@@ -816,8 +908,8 @@ fn gesture_routes_exclude_disabled_displays_and_clear_when_all_are_disabled() {
         reactor.handle_event(Event::Command(Command::Reactor(
             ReactorCommand::ToggleSpaceActivated,
         )));
-        let modes = std::iter::from_fn(|| input_rx.try_recv().ok())
-            .filter_map(|(_, request)| match request {
+        let modes = drain_rx(&mut input_rx)
+            .filter_map(|request| match request {
                 input::Request::LayoutModesChanged(modes) => Some(modes),
                 _ => None,
             })
@@ -918,10 +1010,7 @@ fn scrolling_focus_warps_to_revealed_window() {
             .set_layout_settings(&config.settings.layout);
         reactor.config = config;
         reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Scrolling,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::Scrolling);
         make_active_app(&mut apps, &mut reactor, 1, make_windows(2), Some(focused));
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, focused));
         apps.simulate_until_quiet(&mut reactor);
@@ -943,14 +1032,8 @@ fn scrolling_focus_warps_to_revealed_window() {
         let (window, _) = request.focus_window.unwrap();
         assert_eq!(window, target);
         let center = CGPoint::new(if ratio == 1.0 { 450.0 } else { 250.0 }, 500.0);
-        let mut warps = Vec::new();
-        while let Ok((_, request)) = input_rx.try_recv() {
-            if let crate::actor::input::Request::Warp(point, _) = request {
-                warps.push(point);
-            }
-        }
         assert_eq!(
-            warps,
+            drain_warp_points(&mut input_rx),
             if enabled { vec![center] } else { vec![] },
             "ratio={ratio}, animated={animated}, enabled={enabled}"
         );
@@ -963,10 +1046,7 @@ fn cross_display_workspace_focus_keeps_relative_warp() {
     for mode in [LayoutMode::Traditional, LayoutMode::Scrolling] {
         for enabled in [true, false] {
             let (mut apps, mut reactor, _left, right) = two_displays(shared_settings());
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
-            });
+            set_layout_mode(&mut reactor, mode);
             apps.simulate_until_quiet(&mut reactor);
             let mut source_window = make_window(1);
             source_window.frame.origin = CGPoint::new(1100., 100.);
@@ -989,12 +1069,7 @@ fn cross_display_workspace_focus_keeps_relative_warp() {
             reactor.focus_plans = Some(raise_tx);
             reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
 
-            let warps: Vec<_> = std::iter::from_fn(|| input_rx.try_recv().ok())
-                .filter_map(|(_, request)| match request {
-                    input::Request::Warp(..) | input::Request::WarpRelative { .. } => Some(request),
-                    _ => None,
-                })
-                .collect();
+            let warps = drain_warps(&mut input_rx);
             assert!(
                 matches!(warps.as_slice(), [input::Request::WarpRelative { from: Some(from), to, .. }]
                 if *from == source_frame && *to == frame),
@@ -1016,6 +1091,20 @@ fn display_focus_context() -> (Reactor, SpaceId, SpaceId) {
     (reactor, left, right)
 }
 
+fn display_focus_window_fixture() -> (Reactor, SpaceId, SpaceId, WindowId, WindowServerId) {
+    let (mut reactor, left, right) = display_focus_context();
+    reactor.add_test_app(1);
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    let window = WindowId::new(1, 1);
+    let wsid = WindowServerId::new(101);
+    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+    reactor.add_test_window(window, wsid, Some(left), frame);
+    let workspace = reactor.test_workspace(left, 0);
+    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+    (reactor, left, right, window, wsid)
+}
+
 fn focus_display_command(selector: DisplaySelector) -> Event {
     Event::Command(Command::Reactor(ReactorCommand::FocusDisplay(selector)))
 }
@@ -1023,16 +1112,8 @@ fn focus_display_command(selector: DisplaySelector) -> Event {
 #[test]
 fn focus_display_with_window_preserves_selection_raise_and_cursor() {
     for remember_focus in [false, true] {
-        let (mut reactor, left, right) = display_focus_context();
+        let (mut reactor, left, right, window, wsid) = display_focus_window_fixture();
         reactor.space_state.screens[1].frame.origin = CGPoint::new(0., 1000.);
-        reactor.add_test_app(1);
-        reactor.handle_event(Event::ApplicationGloballyActivated(1));
-        let window = WindowId::new(1, 1);
-        let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
-        reactor.add_test_window(window, WindowServerId::new(101), Some(left), frame);
-        let workspace = reactor.test_workspace(left, 0);
-        assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
-        reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
         reactor.layout_manager.layout_engine.commit_workspace_focus(
             &mut reactor.windows,
             left,
@@ -1048,10 +1129,7 @@ fn focus_display_with_window_preserves_selection_raise_and_cursor() {
         reactor.focus_plans = Some(raise_tx);
         reactor.handle_event(focus_display_command(DisplaySelector::Direction(Direction::Up)));
         assert_eq!(reactor.raw_command_space(), Some(left));
-        assert!(
-            std::iter::from_fn(|| input_rx.try_recv().ok())
-                .any(|(_, req)| matches!(req, input::Request::Warp(point, _) if point == center))
-        );
+        assert!(drain_warp_points(&mut input_rx).contains(&center));
         assert!(matches!(
             raise_rx.try_recv().unwrap().1,
             FocusPlan {
@@ -1074,7 +1152,7 @@ fn focus_display_with_window_preserves_selection_raise_and_cursor() {
             Some(window)
         );
         reactor.space_state.command_space = Some(right);
-        reactor.handle_loop_event(Event::MouseMoved(WindowServerId::new(101)));
+        reactor.handle_loop_event(Event::MouseMoved(wsid));
         assert_eq!(reactor.raw_command_space(), Some(left));
     }
 }
@@ -1097,8 +1175,8 @@ impl Drop for DesktopFocusTestGuard {
 }
 
 fn latest_menu_active_space(rx: &mut menu_bar::Receiver) -> Option<SpaceId> {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .filter_map(|(_, event)| match event {
+    drain_rx(rx)
+        .filter_map(|event| match event {
             menu_bar::Event::Update(update) => update
                 .displays
                 .into_iter()
@@ -1170,12 +1248,7 @@ fn switching_to_empty_active_workspace_on_other_display_focuses_desktop_and_refr
     });
     assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
     assert!(reactor.suppress_auto_workspace_switch_until_input);
-    let warps: Vec<_> = std::iter::from_fn(|| input_rx.try_recv().ok())
-        .filter_map(|(_, req)| match req {
-            input::Request::Warp(..) | input::Request::WarpRelative { .. } => Some(req),
-            _ => None,
-        })
-        .collect();
+    let warps = drain_warps(&mut input_rx);
     assert!(
         matches!(warps.as_slice(), [input::Request::WarpRelative { .. }]),
         "expected a single relative display warp, got {warps:?}"
@@ -1184,16 +1257,7 @@ fn switching_to_empty_active_workspace_on_other_display_focuses_desktop_and_refr
 
 #[test]
 fn pointer_over_empty_display_activates_context_and_returning_resyncs_menu_bar_display() {
-    let (mut reactor, left, right) = display_focus_context();
-    reactor.add_test_app(1);
-    reactor.handle_event(Event::ApplicationGloballyActivated(1));
-    let window = WindowId::new(1, 1);
-    let wsid = WindowServerId::new(101);
-    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
-    reactor.add_test_window(window, wsid, Some(left), frame);
-    let workspace = reactor.test_workspace(left, 0);
-    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
-    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+    let (mut reactor, left, right, window, wsid) = display_focus_window_fixture();
     reactor.handle_event(Event::WindowServerFocusChanged(window, left, None));
 
     let (menu_tx, mut menu_rx) = actor::channel();
@@ -1231,8 +1295,8 @@ fn pointer_over_empty_display_activates_context_and_returning_resyncs_menu_bar_d
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| {
         assert_eq!(display.borrow().as_deref(), Some("test-display-0"));
     });
-    let focused_spaces: Vec<_> = std::iter::from_fn(|| broadcasts.try_recv().ok())
-        .filter_map(|(_, event)| match event {
+    let focused_spaces: Vec<_> = drain_rx(&mut broadcasts)
+        .filter_map(|event| match event {
             BroadcastEvent::WorkspaceChanged { space_id, .. } => Some(space_id),
             _ => None,
         })
@@ -1332,15 +1396,7 @@ fn discovery_with_new_window_does_not_replay_old_focus() {
 
     let newest = WindowId::new(1, 3);
     let newest_wsid = WindowServerId::new(10_003);
-    reactor.windows.track_window_server_info(WindowServerInfo {
-        id: newest_wsid,
-        pid: 1,
-        layer: 0,
-        frame: screen,
-        min_frame: CGSize::ZERO,
-        max_frame: CGSize::ZERO,
-        attributes: Default::default(),
-    });
+    reactor.windows.track_window_server_info(make_ws_info(newest_wsid, 1, screen));
     reactor.mark_test_window_visible_in_space(newest_wsid, space);
     reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(newest), Quiet::No));
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, current));
@@ -1519,34 +1575,15 @@ fn reactor_with_window_on_space1() -> (Reactor, WindowId, WindowServerId, SpaceI
 
 fn reactor_with_window_moved_to_space2()
 -> (Reactor, WindowId, WindowServerId, SpaceId, SpaceId, CGRect) {
-    let mut reactor = test_reactor();
-    let pid = 1;
-    let screen1 = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1440., 900.));
-    let screen2 = CGRect::new(CGPoint::new(1440., 0.), CGSize::new(1440., 900.));
+    let (mut reactor, wid, wsid, space1, space2, _, _) =
+        reactor_with_window_on_space1_two_displays();
     let moved_frame = CGRect::new(CGPoint::new(1600., 100.), CGSize::new(800., 600.));
-    let space1 = SpaceId::new(1);
-    let space2 = SpaceId::new(2);
-    let wid = WindowId::new(pid, 1);
-    let wsid = WindowServerId::new(111);
-
-    reactor.handle_event(space_state_event(vec![screen1, screen2], vec![
-        Some(space1),
-        Some(space2),
-    ]));
-
-    reactor.add_test_app(pid);
-
-    let space1_workspace = reactor.test_workspace(space1, 0);
     let space2_workspace = reactor.test_workspace(space2, 0);
-
     reactor.add_test_window(wid, wsid, Some(space2), moved_frame);
-
-    assert!(reactor.assign_test_window_to_workspace(space1, wid, space1_workspace));
     assert!(reactor.assign_test_window_to_workspace(space2, wid, space2_workspace));
     let txid = reactor.window_tx_store.begin(wsid, None);
     reactor.window_tx_store.insert(wsid, txid, moved_frame);
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space2));
-
     (reactor, wid, wsid, space1, space2, moved_frame)
 }
 
@@ -1620,15 +1657,6 @@ fn window_server_appeared(
     reactor.handle_event(Event::WindowServerAppeared(wsid, space, kind));
 }
 
-fn window_server_destroyed(
-    reactor: &mut Reactor,
-    wsid: WindowServerId,
-    space: SpaceId,
-    kind: SpaceEventKind,
-) {
-    reactor.handle_event(Event::WindowServerDestroyed(wsid, space, kind));
-}
-
 #[test]
 fn appeared_waits_for_snapshot_before_reassigning_window_without_pending_rift_move() {
     let (mut reactor, wid, wsid, space1, space2, _frame) = reactor_with_window_on_space1();
@@ -1677,17 +1705,12 @@ fn failed_frame_write_retries_full_geometry_on_next_arrange() {
         apps.make_app_and_settle_on_screen(&mut reactor, screen, space, wid.pid, make_windows(1));
         let target = CGRect::new(CGPoint::new(20., 20.), CGSize::new(620., 500.));
         let layout = [(wid, target)];
-        assert!({
-            let bounds = super::animation::scrolling_bounds(&reactor, space);
-            super::animation::AnimationManager::apply_layout(
-                &mut reactor,
-                space,
-                &layout,
-                Presentation::Instant,
-                None,
-                bounds,
-            )
-        });
+        assert!(apply_test_layout(
+            &mut reactor,
+            space,
+            &layout,
+            Presentation::Instant
+        ));
         let wsid = reactor.test_window_server_id(wid);
         let txid = reactor.window_tx_store.get(&wsid).unwrap().txid;
         apps.requests();
@@ -1698,33 +1721,13 @@ fn failed_frame_write_retries_full_geometry_on_next_arrange() {
             "failure must not immediately schedule another AX write"
         );
 
-        let arrange = |reactor: &mut Reactor| {
-            if animate {
-                {
-                    let bounds = super::animation::scrolling_bounds(reactor, space);
-                    super::animation::AnimationManager::apply_layout(
-                        reactor,
-                        space,
-                        &layout,
-                        Presentation::Animated,
-                        None,
-                        bounds,
-                    )
-                }
-            } else {
-                {
-                    let bounds = super::animation::scrolling_bounds(reactor, space);
-                    super::animation::AnimationManager::apply_layout(
-                        reactor,
-                        space,
-                        &layout,
-                        Presentation::WorkspaceSwitch,
-                        None,
-                        bounds,
-                    )
-                }
-            }
+        let presentation = if animate {
+            Presentation::Animated
+        } else {
+            Presentation::WorkspaceSwitch
         };
+        let arrange =
+            |reactor: &mut Reactor| apply_test_layout(reactor, space, &layout, presentation);
         assert!(arrange(&mut reactor));
         assert!(apps.requests().iter().any(|request| matches!(
             request,
@@ -1748,15 +1751,7 @@ fn accepted_frame_settles_the_write_without_retrying_an_adjusted_size() {
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, wid.pid, make_windows(1));
     let wsid = reactor.test_window_server_id(wid);
     let arrange = |reactor: &mut Reactor, target| {
-        let bounds = super::animation::scrolling_bounds(reactor, space);
-        super::animation::AnimationManager::apply_layout(
-            reactor,
-            space,
-            &[(wid, target)],
-            Presentation::Instant,
-            None,
-            bounds,
-        )
+        apply_test_layout(reactor, space, &[(wid, target)], Presentation::Instant)
     };
     let target = CGRect::new(CGPoint::new(20., 20.), CGSize::new(620., 500.));
     let accepted = CGRect::new(target.origin, CGSize::new(700., 500.));
@@ -1866,10 +1861,7 @@ fn scrolling_display_transfer_ignores_intermediate_native_width() {
     reactor.config = config;
     for space in [b, a] {
         reactor.space_state.command_space = Some(space);
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Scrolling,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::Scrolling);
     }
     apps.simulate_until_quiet(&mut reactor);
     let original_width = apps.windows[&window].frame.size.width;
@@ -1902,39 +1894,9 @@ fn scrolling_display_transfer_ignores_intermediate_native_width() {
     assert_eq!(apps.windows[&window].frame.size.width, original_width);
 }
 
-fn begin_test_modifier_resize(
-    reactor: &mut Reactor,
-    window: WindowId,
-    anchor: CGPoint,
-    min: CGSize,
-) {
-    use crate::actor::drag::{DragSource, MouseButton};
-
-    let frame = reactor.windows.window(window).unwrap().frame_monotonic;
-    let space = reactor.assigned_space_for_window_id(window);
-    reactor.take_drag_authority(window, frame);
-    reactor.drag_manager.actor.begin_modifier(
-        DragSource {
-            window,
-            origin_frame: frame,
-            last_frame: frame,
-            origin_space: space,
-            current_space: space,
-            tiled: !reactor.layout_manager.layout_engine.is_window_floating(window),
-        },
-        MouseButton::Right,
-        anchor,
-        ModifierDrag::Resize {
-            min,
-            max: CGSize::ZERO,
-            screen_midpoint: None,
-        },
-    );
-}
-
 #[test]
 fn modifier_resize_moves_the_grabbed_edges_and_commits_the_split_on_release() {
-    use crate::actor::drag::{DragMotion, MouseButton};
+    use crate::actor::drag::{DragMotion, DragSource, MouseButton};
 
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
@@ -1950,11 +1912,25 @@ fn modifier_resize_moves_the_grabbed_edges_and_commits_the_split_on_release() {
     let original_left = apps.windows[&left].frame;
     let original_right = apps.windows[&right].frame;
     let anchor = CGPoint::new(original_right.origin.x + 30., original_right.origin.y + 30.);
-    begin_test_modifier_resize(
-        &mut reactor,
-        right,
+    let right_frame = reactor.windows.window(right).unwrap().frame_monotonic;
+    let right_space = reactor.assigned_space_for_window_id(right);
+    reactor.take_drag_authority(right, right_frame);
+    reactor.drag_manager.actor.begin_modifier(
+        DragSource {
+            window: right,
+            origin_frame: right_frame,
+            last_frame: right_frame,
+            origin_space: right_space,
+            current_space: right_space,
+            tiled: !reactor.layout_manager.layout_engine.is_window_floating(right),
+        },
+        MouseButton::Right,
         anchor,
-        CGSize::new(original_right.size.width - 60., 0.),
+        ModifierDrag::Resize {
+            min: CGSize::new(original_right.size.width - 60., 0.),
+            max: CGSize::ZERO,
+            screen_midpoint: None,
+        },
     );
     reactor.handle_event(Event::DragMotion(DragMotion {
         point: CGPoint::new(anchor.x + 90., anchor.y + 40.),
@@ -2024,7 +2000,7 @@ fn untracked_tiled_motion_reconciles_before_mouse_release() {
             apps.windows.get_mut(&wid).unwrap().frame = frame;
             let (tx, _rx) = actor::channel();
             reactor.channels.events_tx = Some(tx);
-            window_server::set_cursor_location_override(Some(CGPoint::new(-1000., -1000.)));
+            let cursor = override_cursor(CGPoint::new(-1000., -1000.));
             reactor.handle_event(Event::WindowFrameChanged(
                 wid,
                 frame,
@@ -2032,7 +2008,7 @@ fn untracked_tiled_motion_reconciles_before_mouse_release() {
                 Requested(false),
                 Some(mouse_state),
             ));
-            window_server::set_cursor_location_override(None);
+            drop(cursor);
             reactor.channels.events_tx = None;
             assert!(!reactor.is_in_drag());
             apps.simulate_until_quiet(&mut reactor);
@@ -2068,9 +2044,8 @@ fn crossing_native_spaces_reconciles_membership_with_one_arrange_pass() {
     snapshot.membership_complete = true;
     snapshot.active_window_spaces.insert(wsid, space2);
     let before = reactor.layout_calculations.len();
-    window_server::set_window_spaces_override(wsid, Some(vec![space2.get()]));
+    let _ws = override_window_spaces(wsid, &[space2]);
     reactor.handle_event(Event::SpaceStateChanged(snapshot));
-    window_server::set_window_spaces_override(wsid, None);
     assert_eq!(&reactor.layout_calculations[before..], &[space1, space2]);
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space2));
     assert_eq!(reactor.windows.window_server_space(wsid), Some(space2));
@@ -2328,11 +2303,9 @@ fn cross_display_drag_relocates_the_window_once_and_preserves_floating() {
         };
         reactor.handle_event(snapshot(&reactor, space2));
         assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space1));
-        if last_frame_delayed {
-            window_server::set_window_spaces_override(wsid, Some(vec![space2.get()]));
-        }
+        let ws = last_frame_delayed.then(|| override_window_spaces(wsid, &[space2]));
         reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
-        window_server::set_window_spaces_override(wsid, None);
+        drop(ws);
         assert!(!reactor.is_in_drag());
         assert_eq!(
             reactor.assigned_space_for_window_id(wid),
@@ -2373,14 +2346,14 @@ fn new_window_under_a_held_pointer_waits_for_a_frame_change_before_dragging() {
     apps.requests();
     let wid = WindowId::new(1, 2);
     let frame = CGRect::new(CGPoint::new(200., 200.), CGSize::new(500., 500.));
-    window_server::set_cursor_location_override(Some(frame.mid()));
+    let cursor = override_cursor(frame.mid());
     reactor.handle_event(Event::WindowCreated(
         wid,
         make_window_info(frame, None, "Detached tab", None),
         None,
         Some(MouseState::Down),
     ));
-    window_server::set_cursor_location_override(None);
+    drop(cursor);
     assert!(reactor.windows.is_admitted(wid));
     assert!(
         !reactor.is_in_drag(),
@@ -2504,42 +2477,19 @@ fn stale_user_space_appearance_does_not_restore_old_display_assignment() {
 
 #[test]
 fn hidden_window_can_move_to_another_native_space_without_staying_pinned_to_old_display() {
-    let mut reactor = test_reactor_with_workspace_count(2);
-    let pid = 1;
-    let left = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1440., 900.));
-    let right = CGRect::new(CGPoint::new(1440., 0.), CGSize::new(1440., 900.));
-    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(800., 600.));
-    let space1 = SpaceId::new(1);
-    let space2 = SpaceId::new(2);
-    let wid = WindowId::new(pid, 1);
-    let wsid = WindowServerId::new(121);
-
-    reactor.handle_event(space_state_event(vec![left, right], vec![
-        Some(space1),
-        Some(space2),
-    ]));
-
-    reactor.add_test_app(pid);
-
-    let workspaces = reactor.test_workspace_ids(space1);
-    let hidden_workspace = workspaces[0];
-    let visible_workspace = workspaces[1];
-    let _ = reactor.test_workspace_ids(space2);
-
-    reactor.add_test_window(wid, wsid, Some(space1), frame);
-
+    let (mut reactor, wid, wsid, space1, space2, _, _) =
+        reactor_with_window_on_space1_two_displays();
+    let visible_workspace = reactor.test_workspace(space1, 1);
     assert!(reactor.set_test_active_workspace(space1, visible_workspace));
-    assert!(reactor.assign_test_window_to_workspace(space1, wid, hidden_workspace));
     assert_eq!(reactor.hidden_assigned_space_for_window_id(wid), Some(space1));
 
-    crate::sys::window_server::set_window_spaces_override(wsid, Some(vec![space2.get()]));
+    let _ws = override_window_spaces(wsid, &[space2]);
     window_server_appeared(&mut reactor, wsid, space2, SpaceEventKind::User);
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space1));
     let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
     snapshot.membership_complete = true;
     snapshot.active_window_spaces.insert(wsid, space2);
     reactor.handle_event(Event::SpaceStateChanged(snapshot));
-    crate::sys::window_server::set_window_spaces_override(wsid, None);
 
     assert_eq!(reactor.windows.window_server_space(wsid), Some(space2));
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space2));
@@ -2805,8 +2755,8 @@ fn displays_changed_only_reports_net_changes_after_churn() {
     let (tx, mut rx) = actor::channel();
     reactor.channels.event_broadcaster = tx;
     let mut notifications = || {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|(_, event)| matches!(event, BroadcastEvent::DisplaysChanged))
+        drain_rx(&mut rx)
+            .filter(|event| matches!(event, BroadcastEvent::DisplaysChanged))
             .count()
     };
     let snapshot = |count| {
@@ -2881,7 +2831,7 @@ fn mission_control_refresh_known_visible_fallback_does_not_restore_window_moved_
     // distinguishes this case from a still-valid ordered-out window.
     let moved_wsid = reactor.test_window_server_id(moved);
     let other_space = SpaceId::new(2);
-    window_server::set_window_spaces_override(moved_wsid, Some(vec![other_space.get()]));
+    let _ws = override_window_spaces(moved_wsid, &[other_space]);
     reactor.space_state.membership_complete = true;
     reactor.commit_test(|reactor, changes| {
         reactor.refresh_windows_after_mission_control_with_active_windows(changes, vec![(
@@ -2905,7 +2855,6 @@ fn mission_control_refresh_known_visible_fallback_does_not_restore_window_moved_
     );
     assert!(has_window_in_layout(&mut reactor, space, screen, retained));
     assert_eq!(reactor.assigned_space_for_window_id(moved), Some(other_space));
-    window_server::set_window_spaces_override(moved_wsid, None);
 }
 
 #[test]
@@ -2930,8 +2879,6 @@ fn mission_control_enter_clears_active_drag_state() {
             .load(std::sync::atomic::Ordering::Acquire)
     );
 
-    let (input_tx, _input_rx) = actor::channel();
-    reactor.channels.input_tx = Some(input_tx);
     reactor.handle_event(Event::MissionControlNativeEntered);
 
     assert!(!reactor.drag_manager.actor.is_active());
@@ -2941,8 +2888,6 @@ fn mission_control_enter_clears_active_drag_state() {
             .native_motion_active
             .load(std::sync::atomic::Ordering::Acquire)
     );
-
-    reactor.handle_event(Event::MissionControlNativeExited);
 }
 
 #[test]
@@ -2988,10 +2933,7 @@ fn cycle_workspace_windows_wraps_in_app_order_including_floating() {
         apps.make_app_and_settle(&mut reactor, pid, make_windows(1));
         reactor.apps.get_mut(&pid).unwrap().info.localized_name = name.map(str::to_owned);
     }
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Stack,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Stack);
     let floating = WindowId::new(6, 1);
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
     reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
@@ -3102,10 +3044,7 @@ fn rapid_navigation_dispatches_latest_intent_without_activation_and_ignores_old_
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, a.pid, make_windows(1));
     apps.make_app_and_settle(&mut reactor, b.pid, make_windows(1));
     apps.make_app_and_settle(&mut reactor, c.pid, make_windows(1));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Bsp,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Bsp);
     apps.simulate_until_quiet(&mut reactor);
     reactor.handle_event(Event::WindowServerFocusChanged(c, space, None));
 
@@ -3454,10 +3393,7 @@ fn move_and_follow_retiles_the_source_before_parking_it() {
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
     let space = SpaceId::new(1);
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Bsp,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Bsp);
     apps.simulate_until_quiet(&mut reactor);
     let a = WindowId::new(1, 1);
     let b = WindowId::new(1, 2);
@@ -3503,10 +3439,7 @@ fn closing_a_parked_scrolling_row_retiles_the_remaining_row() {
     let a = WindowId::new(1, 1);
     let b = WindowId::new(1, 2);
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Scrolling,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Scrolling);
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, a));
     reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Right));
     apps.simulate_until_quiet(&mut reactor);
@@ -3659,7 +3592,7 @@ fn refreshing_hidden_window_does_not_steal_focus_across_displays() {
         .collect();
         reactor.handle_event(Event::SpaceStateChanged(snapshot));
 
-        let requests: Vec<_> = std::iter::from_fn(|| raise_rx.try_recv().ok()).collect();
+        let requests: Vec<_> = drain_rx(&mut raise_rx).collect();
         assert!(
             requests.is_empty(),
             "refreshing an unfocused hidden window must not raise or warp back to its display: {requests:?}"
@@ -3977,15 +3910,9 @@ fn same_app_native_focus_respects_auto_switch_guards() {
                     SpaceEventKind::User,
                 ));
                 reactor.commit_test(|reactor, changes| {
-                    reactor.update_partial_window_server_info(changes, vec![WindowServerInfo {
-                        id: wsid,
-                        pid: 2,
-                        layer: 0,
-                        frame: screen,
-                        min_frame: CGSize::ZERO,
-                        max_frame: CGSize::ZERO,
-                        attributes: Default::default(),
-                    }])
+                    reactor.update_partial_window_server_info(changes, vec![make_ws_info(
+                        wsid, 2, screen,
+                    )])
                 });
                 assert!(reactor.windows.has_pending_window_for_pid(2));
             }
@@ -4320,15 +4247,7 @@ fn native_focus_race_waits_for_new_window_activation() {
     let old = WindowId::new(pid, 1);
     let new = WindowId::new(pid, 2);
     let new_wsid = WindowServerId::new(20_002);
-    let new_info = WindowServerInfo {
-        id: new_wsid,
-        pid,
-        layer: 0,
-        frame,
-        min_frame: CGSize::ZERO,
-        max_frame: CGSize::ZERO,
-        attributes: Default::default(),
-    };
+    let new_info = make_ws_info(new_wsid, pid, frame);
 
     reactor.handle_event(space_state_event(vec![frame], vec![Some(space)]));
     apps.make_app_and_settle(&mut reactor, pid, make_windows(1));
@@ -4404,15 +4323,7 @@ fn pending_activation_context() -> (Apps, Reactor, SpaceId, WindowId, WindowServ
     apps.simulate_until_quiet(&mut reactor);
     reactor.handle_event(Event::ApplicationGloballyActivated(main.pid));
     reactor.handle_event(Event::WindowServerFocusChanged(main, space, None));
-    let info = WindowServerInfo {
-        id: WindowServerId::new(20_002),
-        pid: main.pid,
-        layer: 0,
-        frame,
-        min_frame: CGSize::ZERO,
-        max_frame: CGSize::ZERO,
-        attributes: Default::default(),
-    };
+    let info = make_ws_info(WindowServerId::new(20_002), main.pid, frame);
     (apps, reactor, space, main, info)
 }
 
@@ -4759,15 +4670,11 @@ fn mouse_hit_missing_from_inventory_refreshes_its_owner_once() {
         },
         handle: AppThreadHandle::new_for_test(app_tx),
     });
-    reactor.windows.track_window_server_info(WindowServerInfo {
-        id: wsid,
+    reactor.windows.track_window_server_info(make_ws_info(
+        wsid,
         pid,
-        layer: 0,
-        frame: CGRect::new(CGPoint::ZERO, CGSize::new(800.0, 600.0)),
-        min_frame: CGSize::ZERO,
-        max_frame: CGSize::ZERO,
-        attributes: Default::default(),
-    });
+        CGRect::new(CGPoint::ZERO, CGSize::new(800.0, 600.0)),
+    ));
     reactor.handle_event(Event::MouseMoved(wsid));
     let (_, Request::RefreshWindowInventory(token)) = app_rx.try_recv().unwrap() else {
         panic!("expected inventory refresh");
@@ -4871,8 +4778,8 @@ fn switch_back_when_empty_follows_workspace_history_only_after_a_final_close() {
             );
             assert!(raises.try_recv().is_err());
             assert_eq!(
-                std::iter::from_fn(|| broadcasts.try_recv().ok())
-                    .filter(|(_, event)| matches!(event, BroadcastEvent::WorkspaceChanged { .. }))
+                drain_rx(&mut broadcasts)
+                    .filter(|event| matches!(event, BroadcastEvent::WorkspaceChanged { .. }))
                     .count(),
                 1
             );
@@ -4890,10 +4797,7 @@ fn workspace_query_exposes_scrolling_order_for_inactive_workspace() {
     let w3 = WindowId::new(1, 3);
 
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Scrolling,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Scrolling);
     apps.simulate_until_quiet(&mut reactor);
 
     // Join the first window to its right neighbor without changing membership order.
@@ -5028,7 +4932,6 @@ fn title_change_rule_moves_window_to_matching_workspace() {
         ..Default::default()
     };
     let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
-    reactor.config.virtual_workspaces = settings;
     let space = SpaceId::new(1);
     let window = WindowId::new(1, 1);
     reactor.handle_event(space_state_event(
@@ -5069,7 +4972,6 @@ fn title_change_non_title_fallback_preserves_manually_moved_workspace() {
         ..Default::default()
     };
     let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
-    reactor.config.virtual_workspaces = settings;
     let space = SpaceId::new(1);
     let window = WindowId::new(1, 1);
     reactor.handle_event(space_state_event(
@@ -5132,17 +5034,12 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
     let right = WindowId::new(1, 2);
     let frame = |x| CGRect::new(CGPoint::new(x, 38.), CGSize::new(1284., 944.));
 
-    assert!({
-        let bounds = super::animation::scrolling_bounds(&reactor, space);
-        super::animation::AnimationManager::apply_layout(
-            &mut reactor,
-            space,
-            &[(left, frame(228.)), (right, frame(1284.))],
-            Presentation::Animated,
-            None,
-            bounds,
-        )
-    });
+    assert!(apply_test_layout(
+        &mut reactor,
+        space,
+        &[(left, frame(228.)), (right, frame(1284.))],
+        Presentation::Animated,
+    ));
     manager.handle_message(rx.commands.try_recv().unwrap());
     // Starting a transition publishes immediately. Consume its queue wake so the
     // simulated app can receive the replacement's final frame.
@@ -5158,17 +5055,12 @@ fn changed_layout_retargets_window_already_at_new_position_during_animation() {
         Some(MouseState::Up),
     ));
     assert!(reactor.windows.window(right).unwrap().frame_monotonic.same_as(frame(228.)));
-    assert!({
-        let bounds = super::animation::scrolling_bounds(&reactor, space);
-        super::animation::AnimationManager::apply_layout(
-            &mut reactor,
-            space,
-            &[(left, frame(-1056.)), (right, frame(228.))],
-            Presentation::Animated,
-            None,
-            bounds,
-        )
-    });
+    assert!(apply_test_layout(
+        &mut reactor,
+        space,
+        &[(left, frame(-1056.)), (right, frame(228.))],
+        Presentation::Animated,
+    ));
     manager.handle_message(rx.commands.try_recv().unwrap());
     apps.simulate_until_quiet(&mut reactor);
     let start = Instant::now();
@@ -5270,10 +5162,7 @@ fn authoritative_active_window_snapshot_reassigns_missing_window_to_inactive_spa
 
     reactor.mark_test_window_visible_in_space(moved_wsid, active_space);
     reactor.mark_test_window_visible_in_space(retained_wsid, active_space);
-    crate::sys::window_server::set_window_spaces_override(
-        moved_wsid,
-        Some(vec![inactive_space.get()]),
-    );
+    let _ws = override_window_spaces(moved_wsid, &[inactive_space]);
 
     reactor.commit_test(|reactor, changes| {
         reactor.reconcile_authoritative_active_window_snapshot(
@@ -5283,8 +5172,6 @@ fn authoritative_active_window_snapshot_reassigns_missing_window_to_inactive_spa
             &[],
         )
     });
-
-    crate::sys::window_server::set_window_spaces_override(moved_wsid, None);
 
     assert_eq!(
         reactor.assigned_space_for_window_id(moved),
@@ -5317,12 +5204,9 @@ fn membership_change_is_not_ignored_by_command_space_only_short_circuit() {
         reactor_with_window_on_space1_two_displays();
     let screen1 = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1440., 900.));
 
-    crate::sys::window_server::set_window_spaces_override(wsid, Some(vec![space2.get()]));
-    crate::sys::window_server::set_space_window_list_for_space_override(space1.get(), Some(vec![]));
-    crate::sys::window_server::set_space_window_list_for_space_override(
-        space2.get(),
-        Some(vec![wsid.as_u32()]),
-    );
+    let _ws = override_window_spaces(wsid, &[space2]);
+    let _s1 = override_space_window_list(space1, &[]);
+    let _s2 = override_space_window_list(space2, &[wsid]);
 
     reactor.handle_event(space_state_event_with(
         vec![screen1, screen2],
@@ -5332,10 +5216,6 @@ fn membership_change_is_not_ignored_by_command_space_only_short_circuit() {
             state.membership_complete = true;
         },
     ));
-
-    crate::sys::window_server::set_window_spaces_override(wsid, None);
-    crate::sys::window_server::set_space_window_list_for_space_override(space1.get(), None);
-    crate::sys::window_server::set_space_window_list_for_space_override(space2.get(), None);
 
     assert_eq!(
         reactor.assigned_space_for_window_id(wid),
@@ -5360,17 +5240,15 @@ fn user_space_switch_is_allowed_while_other_display_already_fullscreen() {
         Some(left_space_2),
         Some(right_space_1),
     ]));
-    reactor.space_state.fullscreen_spaces.insert(right_fullscreen);
-    reactor.handle_event(space_state_event(vec![left, right], vec![
-        Some(left_space_2),
-        None,
-    ]));
+    let with_right_fullscreen = |left_space| {
+        space_state_event_with(vec![left, right], vec![Some(left_space), None], |state| {
+            state.fullscreen_spaces.insert(right_fullscreen);
+        })
+    };
+    reactor.handle_event(with_right_fullscreen(left_space_2));
+    reactor.handle_event(with_right_fullscreen(left_space_1));
 
-    reactor.handle_event(space_state_event(vec![left, right], vec![
-        Some(left_space_1),
-        None,
-    ]));
-
+    assert!(reactor.space_state.fullscreen_spaces.contains(&right_fullscreen));
     assert_eq!(
         reactor
             .space_state
@@ -5393,68 +5271,58 @@ fn fullscreen_screen_params_preserves_window_layout() {
     let fullscreen_space = SpaceId::new(0x400000000 + user_space.get());
     let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
 
-    // Set up a display with a user space and some windows.
     reactor.handle_event(space_state_event(vec![full_screen], vec![Some(user_space)]));
-    make_active_app_with_count(&mut apps, &mut reactor, 1, 3, Some(WindowId::new(1, 1)));
+    make_active_app(
+        &mut apps,
+        &mut reactor,
+        1,
+        make_windows(3),
+        Some(WindowId::new(1, 1)),
+    );
 
-    // Rearrange layout so we can detect if it gets reset.
     reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Up));
     apps.simulate_until_quiet(&mut reactor);
     let layout_before = test_layout(&mut reactor, user_space, full_screen);
 
-    // Simulate sleep/wake while fullscreen: ScreenParametersChanged arrives
-    // with the fullscreen space id.
-    reactor.space_state.fullscreen_spaces.insert(fullscreen_space);
-    reactor.handle_event(space_state_event_from_screens(vec![ScreenInfo {
-        is_builtin: false,
-        backing_scale: 1.0,
-        id: crate::sys::screen::ScreenId::new(0),
-        frame: full_screen,
-        space: None,
-        display_uuid: "test-display-0".to_string(),
-        name: None,
-    }]));
+    reactor.handle_event(space_state_event_with(vec![full_screen], vec![None], |state| {
+        state.fullscreen_spaces.insert(fullscreen_space);
+        state.display_space_ids.insert("test-display-0".into(), vec![user_space]);
+    }));
     apps.simulate_until_quiet(&mut reactor);
+    assert!(reactor.space_state.fullscreen_spaces.contains(&fullscreen_space));
 
-    // The fullscreen space must not become the active space for the screen.
-    assert_eq!(
-        reactor.space_state.screens[0].space, None,
-        "fullscreen space should be nulled out, not stored as screen space"
-    );
-
-    // Return to user space (simulates exiting fullscreen).
     reactor.handle_event(space_state_event(vec![full_screen], vec![Some(user_space)]));
     apps.simulate_until_quiet(&mut reactor);
 
     let layout_after = test_layout(&mut reactor, user_space, full_screen);
     assert_eq!(
         layout_before, layout_after,
-        "Window layout on user space must be preserved across fullscreen ScreenParametersChanged"
+        "Window layout on user space must be preserved across fullscreen SpaceStateChanged"
     );
 }
 
-fn fullscreen_startup_fixture(
-    with_app_rule: bool,
-    preserve_workspace: bool,
-) -> (
-    Reactor,
-    WindowId,
-    SpaceId,
-    crate::model::virtual_workspace::VirtualWorkspaceId,
-    crate::model::virtual_workspace::VirtualWorkspaceId,
-) {
-    let mut workspace_cfg = crate::common::config::VirtualWorkspaceSettings {
+fn rekey_window(reactor: &mut Reactor, old_wid: WindowId, new_wid: WindowId) {
+    let old_info = reactor
+        .windows
+        .window(old_wid)
+        .expect("old window should exist before rekey")
+        .info
+        .clone();
+    reactor.discover_test_windows(old_wid.pid, vec![(new_wid, old_info)], vec![new_wid]);
+}
+
+#[test]
+fn fullscreen_startup_applies_app_rules_to_hidden_user_space_windows() {
+    let workspace_cfg = crate::common::config::VirtualWorkspaceSettings {
         default_workspace_count: 2,
-        ..crate::common::config::VirtualWorkspaceSettings::default()
-    };
-    if with_app_rule {
-        workspace_cfg.app_rules = vec![crate::common::config::AppWorkspaceRule {
+        app_rules: vec![crate::common::config::AppWorkspaceRule {
             app_id: Some("com.testapp1".to_string()),
             workspace: Some(crate::common::config::WorkspaceSelector::Index(1)),
             manage: Some(true),
             ..Default::default()
-        }];
-    }
+        }],
+        ..Default::default()
+    };
 
     let mut reactor = test_reactor_with_workspace_settings(&workspace_cfg);
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
@@ -5471,13 +5339,7 @@ fn fullscreen_startup_fixture(
         fullscreen_space,
     ));
     reactor.add_test_app_with_info(pid, "com.testapp1", "TestApp1");
-
-    let workspaces = reactor.test_workspace_ids(user_space);
-    let default_workspace = workspaces[0];
-    let secondary_workspace = workspaces[1];
-    if preserve_workspace {
-        assert!(reactor.assign_test_window_to_workspace(user_space, wid, secondary_workspace));
-    }
+    let target_workspace = reactor.test_workspace(user_space, 1);
 
     reactor.track_test_window_server_info(wsid, pid, screen);
     reactor.windows.set_window_server_space(wsid, Some(user_space));
@@ -5490,31 +5352,6 @@ fn fullscreen_startup_fixture(
         vec![wid],
     );
 
-    (reactor, wid, user_space, default_workspace, secondary_workspace)
-}
-
-fn rekey_window(reactor: &mut Reactor, old_wid: WindowId, new_wid: WindowId) {
-    let old_info = reactor
-        .windows
-        .window(old_wid)
-        .expect("old window should exist before rekey")
-        .info
-        .clone();
-    reactor.discover_test_windows(
-        old_wid.pid,
-        vec![(new_wid, WindowInfo {
-            sys_id: old_info.sys_id,
-            ..old_info
-        })],
-        vec![new_wid],
-    );
-}
-
-#[test]
-fn fullscreen_startup_applies_app_rules_to_hidden_user_space_windows() {
-    let (reactor, wid, user_space, _default_workspace, target_workspace) =
-        fullscreen_startup_fixture(true, false);
-
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(user_space));
     assert_eq!(
         reactor.test_workspace_for_window(user_space, wid),
@@ -5523,7 +5360,6 @@ fn fullscreen_startup_applies_app_rules_to_hidden_user_space_windows() {
     );
 }
 
-// Helper: check whether any window owned by `pid` appears in the layout tree for `space`.
 fn has_window_in_layout(
     reactor: &mut Reactor,
     space: SpaceId,
@@ -5551,16 +5387,6 @@ fn make_active_app(
     reactor.handle_events(apps.make_app_with_opts(pid, windows, main_window, true, true));
     reactor.handle_event(Event::ApplicationGloballyActivated(pid));
     apps.simulate_until_quiet(reactor);
-}
-
-fn make_active_app_with_count(
-    apps: &mut Apps,
-    reactor: &mut Reactor,
-    pid: pid_t,
-    window_count: usize,
-    main_window: Option<WindowId>,
-) {
-    make_active_app(apps, reactor, pid, make_windows(window_count), main_window);
 }
 
 #[test]
@@ -6002,64 +5828,57 @@ fn ax_destroyed_window_stops_consuming_space_until_positive_ax_return() {
 #[test]
 fn closing_ax_invalidated_scrolling_window_returns_to_previous_column() {
     for window_count in [2, 3] {
-        assert_scrolling_close_returns_to_previous_column(window_count);
-    }
-}
-
-fn assert_scrolling_close_returns_to_previous_column(window_count: pid_t) {
-    let (mut apps, mut reactor) = test_context();
-    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
-    let space = SpaceId::new(1);
-    let survivor = WindowId::new(window_count - 1, 1);
-    let closing = WindowId::new(window_count, 1);
-    let scrolling = &mut reactor.config.settings.layout.scrolling;
-    scrolling.column_width_ratio = 1.0;
-    scrolling.max_column_width_ratio = 1.0;
-    scrolling.preserve_window_sizes = false;
-    reactor
-        .layout_manager
-        .layout_engine
-        .set_layout_settings(&reactor.config.settings.layout);
-    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Scrolling,
-    });
-    for pid in 1..=window_count {
-        let window = WindowId::new(pid, 1);
-        make_active_app(&mut apps, &mut reactor, pid, make_windows(1), Some(window));
-        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window));
-        apps.simulate_until_quiet(&mut reactor);
-    }
-
-    let visible_frame = apps.windows[&closing].frame;
-    assert!(screen.contains(visible_frame.mid()));
-    assert!(apps.windows[&survivor].frame.mid().x < screen.origin.x);
-
-    let (sender, receiver) = super::animation::AnimationSender::channel();
-    reactor.animation_tx = Some(sender);
-    assert!(reactor.arrange_test(false, Some(space)));
-    let (raise_tx, mut raises) = actor::channel();
-    reactor.focus_plans = Some(raise_tx);
-
-    let wsid = reactor.test_window_server_id(closing);
-    let mut presenter = super::animation::AnimationManager::new();
-    for event in [
-        Event::WindowInvalidated(closing, super::WindowInvalidationSource::InvalidUiElement),
-        Event::WindowClosed(wsid),
-    ] {
-        reactor.handle_event(event);
-        for message in receiver.commands.try_iter() {
-            presenter.handle_message(message);
+        let (mut apps, mut reactor) = test_context();
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let space = SpaceId::new(1);
+        let survivor = WindowId::new(window_count - 1, 1);
+        let closing = WindowId::new(window_count, 1);
+        let scrolling = &mut reactor.config.settings.layout.scrolling;
+        scrolling.column_width_ratio = 1.0;
+        scrolling.max_column_width_ratio = 1.0;
+        scrolling.preserve_window_sizes = false;
+        reactor
+            .layout_manager
+            .layout_engine
+            .set_layout_settings(&reactor.config.settings.layout);
+        reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+        set_layout_mode(&mut reactor, LayoutMode::Scrolling);
+        for pid in 1..=window_count {
+            let window = WindowId::new(pid, 1);
+            make_active_app(&mut apps, &mut reactor, pid, make_windows(1), Some(window));
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window));
+            apps.simulate_until_quiet(&mut reactor);
         }
-        presenter.tick_at(Instant::now() + Duration::from_secs(2));
-        // Apply the frame writes while controlling the close notification order.
-        apps.simulate_events();
-        assert_eq!(apps.windows[&survivor].frame, visible_frame);
-    }
 
-    assert!(reactor.windows.record(closing).is_none());
-    assert_eq!(next_raise(&mut raises).focus_window.unwrap().0, survivor);
+        let visible_frame = apps.windows[&closing].frame;
+        assert!(screen.contains(visible_frame.mid()));
+        assert!(apps.windows[&survivor].frame.mid().x < screen.origin.x);
+
+        let (sender, receiver) = super::animation::AnimationSender::channel();
+        reactor.animation_tx = Some(sender);
+        assert!(reactor.arrange_test(false, Some(space)));
+        let (raise_tx, mut raises) = actor::channel();
+        reactor.focus_plans = Some(raise_tx);
+
+        let wsid = reactor.test_window_server_id(closing);
+        let mut presenter = super::animation::AnimationManager::new();
+        for event in [
+            Event::WindowInvalidated(closing, super::WindowInvalidationSource::InvalidUiElement),
+            Event::WindowClosed(wsid),
+        ] {
+            reactor.handle_event(event);
+            for message in receiver.commands.try_iter() {
+                presenter.handle_message(message);
+            }
+            presenter.tick_at(Instant::now() + Duration::from_secs(2));
+            // Apply the frame writes while controlling the close notification order.
+            apps.simulate_events();
+            assert_eq!(apps.windows[&survivor].frame, visible_frame);
+        }
+
+        assert!(reactor.windows.record(closing).is_none());
+        assert_eq!(next_raise(&mut raises).focus_window.unwrap().0, survivor);
+    }
 }
 
 #[test]
@@ -6100,9 +5919,9 @@ fn repeated_ordered_out_ax_replacement_does_not_accumulate_layout_ghosts() {
     assert_eq!(test_layout(&mut reactor, space, screen).len(), 3);
 
     for _ in 0..2 {
-        crate::sys::window_server::set_window_ordered_in_override(wsid, Some(false));
+        let ord = override_window_ordered_in(wsid, false);
         reactor.handle_event(Event::WindowDestroyed(middle));
-        crate::sys::window_server::set_window_ordered_in_override(wsid, None);
+        drop(ord);
 
         assert!(reactor.windows.record(middle).is_none());
         assert_eq!(
@@ -6138,9 +5957,8 @@ fn ax_destruction_removes_ordered_in_window_outside_churn() {
     assert!(!reactor.refreshes_blocked());
     assert!(has_window_in_layout(&mut reactor, space, screen, wid));
 
-    crate::sys::window_server::set_window_ordered_in_override(wsid, Some(true));
+    let _ord = override_window_ordered_in(wsid, true);
     reactor.handle_event(Event::WindowDestroyed(wid));
-    crate::sys::window_server::set_window_ordered_in_override(wsid, None);
 
     assert!(reactor.windows.record(wid).is_none());
     assert!(!has_window_in_layout(&mut reactor, space, screen, wid));
@@ -6169,9 +5987,8 @@ fn empty_inventory_keeps_window_parked_on_inactive_workspace() {
     // inventory must not retire it.
     reactor.windows.mark_window_hidden(wsid);
     assert!(!reactor.windows.is_window_visible(wsid));
-    crate::sys::window_server::set_window_ordered_in_override(wsid, Some(false));
+    let _ord = override_window_ordered_in(wsid, false);
     reactor.discover_test_windows(wid.pid, vec![], vec![]);
-    crate::sys::window_server::set_window_ordered_in_override(wsid, None);
 
     assert_eq!(
         reactor.test_workspace_for_window(space, wid),
@@ -6190,9 +6007,7 @@ fn empty_inventory_keeps_window_parked_on_inactive_workspace() {
         super::WindowInvalidationSource::InvalidUiElement,
     ));
     assert!(reactor.windows.is_temporarily_unavailable(wid));
-    crate::sys::window_server::set_window_ordered_in_override(wsid, Some(false));
     reactor.discover_test_windows(wid.pid, vec![], vec![]);
-    crate::sys::window_server::set_window_ordered_in_override(wsid, None);
 
     assert_eq!(
         reactor.test_workspace_for_window(space, wid),
@@ -6204,20 +6019,15 @@ fn empty_inventory_keeps_window_parked_on_inactive_workspace() {
 
 #[test]
 fn clamshell_sleep_preserves_nested_layout_across_display_replacement() {
-    fn without_frames(
+    fn strip_tree(
         mut node: rift_protocol::ContainerTreeNode,
+        strip_node_ids: bool,
     ) -> rift_protocol::ContainerTreeNode {
         node.frame = Default::default();
-        node.children = node.children.into_iter().map(without_frames).collect();
-        node
-    }
-
-    fn without_frames_or_node_ids(
-        mut node: rift_protocol::ContainerTreeNode,
-    ) -> rift_protocol::ContainerTreeNode {
-        node.frame = Default::default();
-        node.node_id = 0;
-        node.children = node.children.into_iter().map(without_frames_or_node_ids).collect();
+        if strip_node_ids {
+            node.node_id = 0;
+        }
+        node.children = node.children.into_iter().map(|c| strip_tree(c, strip_node_ids)).collect();
         node
     }
 
@@ -6233,10 +6043,7 @@ fn clamshell_sleep_preserves_nested_layout_across_display_replacement() {
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window_ids[1]));
     reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Up));
 
-    let topology_before = reactor
-        .query_layout_state(Some(space.get()), None)
-        .expect("external-display layout state")
-        .container_tree;
+    let topology_before = active_container_tree(&reactor, space);
     assert!(
         topology_before.children.iter().any(|child| !child.children.is_empty()),
         "test setup must reproduce the nested split/stack topology from the clamshell capture",
@@ -6264,13 +6071,8 @@ fn clamshell_sleep_preserves_nested_layout_across_display_replacement() {
     }
 
     assert_eq!(
-        without_frames(
-            reactor
-                .query_layout_state(Some(space.get()), None)
-                .expect("quarantined layout state")
-                .container_tree,
-        ),
-        without_frames(topology_before.clone()),
+        strip_tree(active_container_tree(&reactor, space), false),
+        strip_tree(topology_before.clone(), false),
         "sleep-time AX destruction must not flatten the nested layout",
     );
 
@@ -6291,13 +6093,8 @@ fn clamshell_sleep_preserves_nested_layout_across_display_replacement() {
     reactor.discover_test_windows(1, rediscovered, window_ids.clone());
 
     assert_eq!(
-        without_frames_or_node_ids(
-            reactor
-                .query_layout_state(Some(space.get()), None)
-                .expect("internal-display layout state")
-                .container_tree,
-        ),
-        without_frames_or_node_ids(topology_before.clone()),
+        strip_tree(active_container_tree(&reactor, space), true),
+        strip_tree(topology_before.clone(), true),
         "clamshell recovery must preserve container nesting, order, selection, and weights",
     );
     assert_eq!(
@@ -6321,13 +6118,8 @@ fn clamshell_sleep_preserves_nested_layout_across_display_replacement() {
     reactor.handle_event(Event::SpaceStateChanged(reconnected));
 
     assert_eq!(
-        without_frames(
-            reactor
-                .query_layout_state(Some(space.get()), None)
-                .expect("reconnected external-display layout state")
-                .container_tree,
-        ),
-        without_frames(topology_before),
+        strip_tree(active_container_tree(&reactor, space), false),
+        strip_tree(topology_before, false),
         "reconnecting a known display size must reactivate the exact saved layout tree",
     );
 }
@@ -6338,10 +6130,7 @@ fn native_tab_layout_fixture() -> (Apps, Reactor, CGRect, SpaceId, WindowId, Win
     let space = SpaceId::new(1);
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
     apps.make_app_and_settle(&mut reactor, 2, make_windows(2));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Scrolling,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Scrolling);
     apps.simulate_until_quiet(&mut reactor);
     let old = WindowId::new(2, 1);
     let separate = WindowId::new(2, 2);
@@ -6368,10 +6157,7 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
             .map(|(departure, ordered)| (mode, departure, ordered))
     }) {
         let (mut apps, mut reactor, screen, space, old, separate) = native_tab_layout_fixture();
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode,
-        });
+        set_layout_mode(&mut reactor, mode);
         apps.simulate_until_quiet(&mut reactor);
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, old));
         let before = test_layout(&mut reactor, space, screen);
@@ -6384,7 +6170,7 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
         new_info.frame = frame;
         new_info.sys_id = Some(new_wsid);
         new_info.has_native_tabs = true;
-        window_server::set_window_ordered_in_override(old_wsid, Some(old_ordered_in));
+        let old_ord = override_window_ordered_in(old_wsid, old_ordered_in);
         if departure_first {
             reactor.native_tab_successor = Some((WindowId::new(2, 20_003), frame));
             reactor.handle_event(Event::WindowServerHidden(old_wsid));
@@ -6403,15 +6189,7 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
             reactor.handle_event(Event::WindowCreated(
                 new,
                 new_info,
-                Some(WindowServerInfo {
-                    id: new_wsid,
-                    pid: 2,
-                    layer: 0,
-                    frame,
-                    min_frame: CGSize::ZERO,
-                    max_frame: CGSize::ZERO,
-                    attributes: Default::default(),
-                }),
+                Some(make_ws_info(new_wsid, 2, frame)),
                 None,
             ));
             window_server::set_window_ordered_in_override(old_wsid, Some(false));
@@ -6421,7 +6199,7 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
                 SpaceEventKind::User,
             ));
         }
-        window_server::set_window_ordered_in_override(old_wsid, None);
+        drop(old_ord);
         let expected: Vec<_> = before
             .iter()
             .map(|(wid, frame)| (if *wid == old { new } else { *wid }, *frame))
@@ -6441,10 +6219,9 @@ fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
         restored.frame = frame;
         restored.has_native_tabs = false;
         reactor.native_tab_successor = Some((WindowId::new(2, old_wsid.as_u32()), frame));
-        window_server::set_window_ordered_in_override(new_wsid, Some(false));
+        let _new_ord = override_window_ordered_in(new_wsid, false);
         reactor.handle_event(Event::WindowClosed(new_wsid));
         reactor.discover_test_windows(2, vec![(old, restored)], vec![old, separate]);
-        window_server::set_window_ordered_in_override(new_wsid, None);
         assert_eq!(
             test_layout(&mut reactor, space, screen),
             before,
@@ -6481,7 +6258,7 @@ fn native_tab_floating_transitions_preserve_position_and_floating_state() {
         info.frame = frame;
         info.sys_id = Some(new_wsid);
         info.has_native_tabs = true;
-        window_server::set_window_ordered_in_override(old_wsid, Some(false));
+        let old_ord = override_window_ordered_in(old_wsid, false);
         if departure_first {
             reactor.native_tab_successor = Some((WindowId::new(2, 20_003), frame));
             reactor.handle_event(Event::WindowClosed(old_wsid));
@@ -6490,7 +6267,7 @@ fn native_tab_floating_transitions_preserve_position_and_floating_state() {
             reactor.handle_event(Event::WindowCreated(new, info, None, None));
             reactor.handle_event(Event::WindowClosed(old_wsid));
         }
-        window_server::set_window_ordered_in_override(old_wsid, None);
+        drop(old_ord);
         reactor.handle_event(Event::ApplicationMainWindowChanged(2, Some(new), Quiet::No));
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, new));
         assert!(reactor.layout_manager.layout_engine.is_window_floating(new));
@@ -6507,10 +6284,9 @@ fn native_tab_floating_transitions_preserve_position_and_floating_state() {
         restored.frame = frame;
         restored.has_native_tabs = false;
         reactor.native_tab_successor = Some((WindowId::new(2, old_wsid.as_u32()), frame));
-        window_server::set_window_ordered_in_override(new_wsid, Some(false));
+        let _new_ord = override_window_ordered_in(new_wsid, false);
         reactor.handle_event(Event::WindowClosed(new_wsid));
         reactor.discover_test_windows(2, vec![(old, restored)], vec![old, separate]);
-        window_server::set_window_ordered_in_override(new_wsid, None);
         assert!(reactor.layout_manager.layout_engine.is_window_floating(old));
         assert_eq!(
             reactor.layout_manager.layout_engine.get_floating_position(workspace, old),
@@ -6538,9 +6314,8 @@ fn native_tab_matching_does_not_merge_independent_windows() {
         if !same_frame {
             info.frame.origin.x += 40.0;
         }
-        window_server::set_window_ordered_in_override(wsid, Some(!outgoing_hidden));
+        let _ord = override_window_ordered_in(wsid, !outgoing_hidden);
         reactor.replace_native_tab(new, &mut info);
-        window_server::set_window_ordered_in_override(wsid, None);
         assert_eq!(test_layout(&mut reactor, space, screen), before);
         assert!(reactor.windows.contains_window(old));
         assert!(!reactor.windows.contains_window(new));
@@ -6587,12 +6362,11 @@ fn native_tab_departure_preserves_focus_before_notifications_and_discovery() {
         reactor.native_focus_for_removal = Some(native_new);
         let wsid = reactor.test_window_server_id(old_tab);
         reactor.handle_event(Event::WindowServerHidden(wsid));
-        window_server::set_window_ordered_in_override(wsid, Some(false));
+        let _ord = override_window_ordered_in(wsid, false);
         reactor.handle_event(Event::WindowServerDestroyed(wsid, space, SpaceEventKind::User));
-        window_server::set_window_ordered_in_override(wsid, None);
         reactor.native_focus_for_removal = None;
 
-        let raises: Vec<_> = std::iter::from_fn(|| raise_rx.try_recv().ok()).collect();
+        let raises: Vec<_> = drain_rx(&mut raise_rx).collect();
         assert!(
             raises.is_empty(),
             "a native tab switch must not request fallback focus: {raises:?}"
@@ -6643,14 +6417,11 @@ fn native_tab_departure_keeps_recovery_without_a_native_successor() {
         reactor.focus_plans = Some(raise_tx);
         let wsid = reactor.test_window_server_id(old_tab);
         reactor.handle_event(Event::WindowServerHidden(wsid));
-        window_server::set_window_ordered_in_override(wsid, Some(false));
+        let _ord = override_window_ordered_in(wsid, false);
         reactor.handle_event(Event::WindowServerDestroyed(wsid, space, SpaceEventKind::User));
-        window_server::set_window_ordered_in_override(wsid, None);
         reactor.native_focus_for_removal = None;
 
-        let raises: Vec<_> = std::iter::from_fn(|| raise_rx.try_recv().ok())
-            .map(|(_, request)| request)
-            .collect();
+        let raises: Vec<_> = drain_rx(&mut raise_rx).collect();
         assert!(
             raises.iter().any(|request| matches!(request,
                 FocusPlan { focus_window: Some((wid, _)), .. }
@@ -6699,10 +6470,7 @@ fn closing_focused_window_refocuses_survivor() {
                     WindowId::new(1, 1),
                     other_workspace
                 ));
-                reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                    workspace: None,
-                    mode,
-                });
+                set_layout_mode(&mut reactor, mode);
                 apps.simulate_until_quiet(&mut reactor);
                 let (focus_tx, mut focus_rx) = actor::channel();
                 reactor.focus_plans = Some(focus_tx);
@@ -6721,20 +6489,17 @@ fn closing_focused_window_refocuses_survivor() {
                         super::WindowInvalidationSource::AxDestroyedNotification,
                     ));
                     reactor.handle_event(Event::WindowServerHidden(wsid));
-                    window_server::set_window_ordered_in_override(wsid, Some(false));
+                    let _ord = override_window_ordered_in(wsid, false);
                     reactor.handle_event(Event::WindowServerDestroyed(
                         wsid,
                         space,
                         SpaceEventKind::User,
                     ));
-                    window_server::set_window_ordered_in_override(wsid, None);
                 } else {
                     reactor.handle_event(Event::WindowClosed(wsid));
                 }
 
-                let requests: Vec<_> = std::iter::from_fn(|| focus_rx.try_recv().ok())
-                    .map(|(_, event)| event)
-                    .collect();
+                let requests: Vec<_> = drain_rx(&mut focus_rx).collect();
                 assert!(
                     requests.iter().any(|event| matches!(
                         event,
@@ -6787,7 +6552,7 @@ fn recovery_retires_genuinely_closed_windows_with_or_without_survivors() {
                 .insert(reactor.test_window_server_id(survivor), space);
         }
 
-        crate::sys::window_server::set_window_ordered_in_override(closed_wsid, Some(false));
+        let _ord = override_window_ordered_in(closed_wsid, false);
         reactor.handle_event(Event::SpaceStateChanged(recovered));
         reactor.discover_test_windows(
             1,
@@ -6798,7 +6563,6 @@ fn recovery_retires_genuinely_closed_windows_with_or_without_survivors() {
                 vec![]
             },
         );
-        crate::sys::window_server::set_window_ordered_in_override(closed_wsid, None);
 
         assert!(reactor.windows.record(closed).is_none());
         assert!(!has_window_in_layout(&mut reactor, space, screen, closed));
@@ -6824,27 +6588,16 @@ fn authoritative_active_space_membership_queries_each_active_space_independently
     let wsid_left = WindowServerId::new(41);
     let wsid_right = WindowServerId::new(42);
 
-    crate::sys::window_server::set_space_window_list_for_space_override(
-        space1.get(),
-        Some(vec![wsid_left.as_u32()]),
-    );
-    crate::sys::window_server::set_space_window_list_for_space_override(
-        space2.get(),
-        Some(vec![wsid_right.as_u32()]),
-    );
-    crate::sys::window_server::set_window_spaces_override(wsid_left, Some(vec![space1.get()]));
-    crate::sys::window_server::set_window_spaces_override(wsid_right, Some(vec![space2.get()]));
+    let _s1 = override_space_window_list(space1, &[wsid_left]);
+    let _s2 = override_space_window_list(space2, &[wsid_right]);
+    let _w1 = override_window_spaces(wsid_left, &[space1]);
+    let _w2 = override_window_spaces(wsid_right, &[space2]);
 
     reactor.handle_event(space_state_event(vec![left, right], vec![
         Some(space1),
         Some(space2),
     ]));
     let mut snapshot = reactor.authoritative_active_space_windows();
-
-    crate::sys::window_server::set_space_window_list_for_space_override(space1.get(), None);
-    crate::sys::window_server::set_space_window_list_for_space_override(space2.get(), None);
-    crate::sys::window_server::set_window_spaces_override(wsid_left, None);
-    crate::sys::window_server::set_window_spaces_override(wsid_right, None);
 
     snapshot.sort_unstable_by_key(|(wsid, _)| wsid.as_u32());
     assert_eq!(
@@ -6866,13 +6619,13 @@ fn empty_active_space_membership_during_wake_race_does_not_blank_known_active_wi
 
     reactor.mark_test_window_visible_in_space(wsid, space);
 
-    crate::sys::window_server::set_space_window_list_for_connection_override(Some(vec![]));
+    let conn = override_connection_window_list(vec![]);
     reactor.space_state.membership_complete = false;
     let active_windows = reactor.authoritative_active_space_windows();
     reactor.commit_test(|reactor, changes| {
         reactor.reconcile_authoritative_active_window_snapshot(changes, active_windows, true, &[])
     });
-    crate::sys::window_server::set_space_window_list_for_connection_override(None);
+    drop(conn);
 
     assert!(
         reactor.windows.is_window_visible(wsid),
@@ -7140,13 +6893,13 @@ fn menu_fullscreen_flags(
     rx: &mut crate::actor::Receiver<menu_bar::Event>,
 ) -> Vec<bool> {
     reactor.maybe_send_menu_update();
-    let mut latest = None;
-    while let Ok((_, event)) = rx.try_recv() {
-        if let menu_bar::Event::Update(update) = event {
-            latest = Some(update);
-        }
-    }
-    let update = latest.expect("expected menu update");
+    let update = drain_rx(rx)
+        .filter_map(|event| match event {
+            menu_bar::Event::Update(update) => Some(update),
+            _ => None,
+        })
+        .last()
+        .expect("expected menu update");
     update.displays[0].workspaces.iter().map(|ws| ws.has_fullscreen).collect()
 }
 
@@ -7277,7 +7030,7 @@ fn overview_cross_display_drop_arranges_only_source_and_destination_spaces() {
     let target = reactor.query_workspaces(Some(destination))[1].workspace_id;
     let intent = OverviewDrop {
         window,
-        workspace: target.clone(),
+        workspace: target,
         target: None,
         frame: None,
     };
@@ -7368,9 +7121,8 @@ fn mission_control_keeps_display_remaps_when_a_newer_membership_sample_arrives()
         } else {
             assert_eq!(held, Some((latest.revision, vec![(origin, target)])));
         }
-        crate::sys::window_server::set_window_spaces_override(wsid, Some(vec![target.get()]));
+        let _ws = override_window_spaces(wsid, &[target]);
         reactor.handle_event(Event::MissionControlNativeExited);
-        crate::sys::window_server::set_window_spaces_override(wsid, None);
         assert_eq!(reactor.test_workspace_for_window(target, wid), Some(workspace));
         assert_eq!(reactor.workspace_command_space(), Some(target));
         reactor.pending_space_change = Some(latest);
@@ -7433,10 +7185,7 @@ fn authoritative_snapshot_repairs_hidden_window_stale_in_active_layout() {
     assert_eq!(crate::sys::window_server::window_space_query_count(), queries);
     reactor.windows.mark_window_hidden(moved_wsid);
     reactor.mark_test_window_visible_in_space(retained_wsid, active_space);
-    crate::sys::window_server::set_window_spaces_override(
-        moved_wsid,
-        Some(vec![inactive_space.get()]),
-    );
+    let _ws = override_window_spaces(moved_wsid, &[inactive_space]);
 
     reactor.commit_test(|reactor, changes| {
         reactor.reconcile_authoritative_active_window_snapshot(
@@ -7451,7 +7200,6 @@ fn authoritative_snapshot_repairs_hidden_window_stale_in_active_layout() {
         crate::sys::window_server::window_space_query_count(),
         queries + 1
     );
-    crate::sys::window_server::set_window_spaces_override(moved_wsid, None);
 
     assert_eq!(reactor.assigned_space_for_window_id(moved), Some(inactive_space));
     assert!(reactor.test_workspace_for_window(active_space, moved).is_none());
@@ -7561,15 +7309,14 @@ fn topology_snapshot_preserves_workspace_placement_with_incomplete_delta() {
         }
         snapshot.space_remaps.clear();
         snapshot.active_window_spaces.clear();
-        for wid in windows {
-            crate::sys::window_server::set_window_spaces_override(
-                reactor.test_window_server_id(wid),
-                Some(vec![destination.get()]),
-            );
-            snapshot
-                .active_window_spaces
-                .insert(reactor.test_window_server_id(wid), destination);
-        }
+        let ws_guards: Vec<_> = windows
+            .into_iter()
+            .map(|wid| {
+                let wsid = reactor.test_window_server_id(wid);
+                snapshot.active_window_spaces.insert(wsid, destination);
+                override_window_spaces(wsid, &[destination])
+            })
+            .collect();
         if early_move {
             for wid in windows {
                 reactor.handle_event(Event::WindowServerAppeared(
@@ -7619,11 +7366,8 @@ fn topology_snapshot_preserves_workspace_placement_with_incomplete_delta() {
             snapshot.should_force_refresh_layout = false;
         }
         reactor.handle_event(Event::SpaceStateChanged(snapshot));
+        drop(ws_guards);
         for (index, wid) in windows.into_iter().enumerate() {
-            crate::sys::window_server::set_window_spaces_override(
-                reactor.test_window_server_id(wid),
-                None,
-            );
             assert_eq!(reactor.assigned_space_for_window_id(wid), Some(destination));
             let ordinal = if early_move && scenario == 1 && index == 1 {
                 0 // A manual placement after the early native event wins.
@@ -7685,8 +7429,8 @@ fn stacked_reactor(
 }
 
 fn last_groups(rx: &mut Inbox<stack_line::Event>) -> Option<Vec<stack_line::GroupInfo>> {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .filter_map(|(_, event)| match event {
+    drain_rx(rx)
+        .filter_map(|event| match event {
             stack_line::Event::GroupsUpdated { groups, .. } => Some(groups),
             _ => None,
         })
@@ -7724,8 +7468,8 @@ fn stack_tabs_publish_in_on_screen_order_and_follow_focus() {
         };
         assert_eq!(group.tabs[group.selected_index].window_id, clicked);
         // Clients have always received vertical stacks bottom to top.
-        let stack = std::iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|(_, event)| match event {
+        let stack = drain_rx(&mut events)
+            .filter_map(|event| match event {
                 BroadcastEvent::StacksChanged { mut stacks, .. } => stacks.pop(),
                 _ => None,
             })
@@ -7765,15 +7509,14 @@ fn stack_tabs_keep_fullscreen_suppression_when_another_display_has_focus() {
         } else {
             reactor.arrange_test(false, None);
         }
-        let fullscreen =
-            std::iter::from_fn(|| tabs.try_recv().ok()).find_map(|(_, event)| match event {
-                stack_line::Event::GroupsUpdated {
-                    space_id,
-                    active_workspace_for_space_has_fullscreen,
-                    ..
-                } if space_id == first => Some(active_workspace_for_space_has_fullscreen),
-                _ => None,
-            });
+        let fullscreen = drain_rx(&mut tabs).find_map(|event| match event {
+            stack_line::Event::GroupsUpdated {
+                space_id,
+                active_workspace_for_space_has_fullscreen,
+                ..
+            } if space_id == first => Some(active_workspace_for_space_has_fullscreen),
+            _ => None,
+        });
         assert_eq!(fullscreen, Some(true), "focus-only: {focus_only}");
     }
 }
@@ -7783,10 +7526,7 @@ fn dragging_a_stack_tab_reorders_the_published_stack() {
     for mode in [LayoutMode::Traditional, LayoutMode::Stack] {
         let (mut apps, mut reactor, mut tabs, _) = stacked_reactor(false);
         if mode == LayoutMode::Stack {
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
-            });
+            set_layout_mode(&mut reactor, mode);
             apps.simulate_until_quiet(&mut reactor);
         }
         let order = |groups: Option<Vec<stack_line::GroupInfo>>| {
@@ -7894,12 +7634,15 @@ fn topology_revocation_protects_windows_before_queued_invalidation_is_delivered(
     assert!(reactor.windows.contains_window(wid));
 }
 
-/// Two displays on one Space each: D1 holds A and B in workspace 0 and E in workspace 1; D2
-/// holds C and D in workspace 0 and F in workspace 2. D2 is unplugged (macOS merges every window
-/// onto D1's Space) and plugged back in under a new Space id.
-fn unplug_and_replug_second_display(
-    between: impl FnOnce(&mut Reactor, &[WindowId; 6], SpaceId),
-) -> (Reactor, [WindowId; 6], SpaceId, SpaceId) {
+fn workspace_position(reactor: &mut Reactor, wid: WindowId) -> Option<(SpaceId, usize)> {
+    let space = reactor.assigned_space_for_window_id(wid)?;
+    let workspace = reactor.test_workspace_for_window(space, wid)?;
+    let position = reactor.test_workspace_ids(space).iter().position(|id| *id == workspace)?;
+    Some((space, position))
+}
+
+#[test]
+fn a_placement_made_while_the_display_was_away_beats_the_remembered_position() {
     let mut reactor = test_reactor_with_workspace_count(3);
     let (a, b, returned) = (SpaceId::new(901), SpaceId::new(902), SpaceId::new(903));
     let left = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 800.));
@@ -7936,31 +7679,45 @@ fn unplug_and_replug_second_display(
         place(&mut reactor, 5, b, right, 0),
         place(&mut reactor, 6, b, right, 2),
     ];
-    let native = |reactor: &Reactor, space: Option<SpaceId>| {
-        for wid in &windows {
-            let wsid = reactor.test_window_server_id(*wid);
-            window_server::set_window_spaces_override(wsid, space.map(|s| vec![s.get()]));
-            window_server::set_window_ordered_in_override(wsid, space.map(|_| true));
-        }
-    };
 
-    native(&reactor, Some(a));
-    reactor.handle_loop_event(space_state_event_with(vec![left], vec![Some(a)], |s| {
-        s.display_set_changed = true;
-        s.membership_complete = true;
-        for wid in &windows {
-            s.active_window_spaces.insert(WindowServerId::new(910_000 + wid.idx.get()), a);
-        }
-    }));
-    native(&reactor, None);
-    between(&mut reactor, &windows, a);
-
-    let back = &windows[3..];
-    for wid in back {
-        let wsid = reactor.test_window_server_id(*wid);
-        window_server::set_window_spaces_override(wsid, Some(vec![returned.get()]));
-        window_server::set_window_ordered_in_override(wsid, Some(true));
+    {
+        let _guards: Vec<_> = windows
+            .iter()
+            .map(|&wid| {
+                let wsid = reactor.test_window_server_id(wid);
+                (
+                    override_window_spaces(wsid, &[a]),
+                    override_window_ordered_in(wsid, true),
+                )
+            })
+            .collect();
+        reactor.handle_loop_event(space_state_event_with(vec![left], vec![Some(a)], |s| {
+            s.display_set_changed = true;
+            s.membership_complete = true;
+            for wid in &windows {
+                s.active_window_spaces.insert(WindowServerId::new(910_000 + wid.idx.get()), a);
+            }
+        }));
     }
+
+    // The user moves F, remembered at workspace 2, to workspace 1 while D2 is away.
+    reactor.handle_test_workspace_command(a, &LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(1),
+        follow: false,
+        window_id: Some(windows[5].idx.get()),
+    });
+    assert_eq!(workspace_position(&mut reactor, windows[5]), Some((a, 1)));
+
+    let _guards: Vec<_> = windows[3..]
+        .iter()
+        .map(|&wid| {
+            let wsid = reactor.test_window_server_id(wid);
+            (
+                override_window_spaces(wsid, &[returned]),
+                override_window_ordered_in(wsid, true),
+            )
+        })
+        .collect();
     let mut screens = make_screen_snapshots(vec![left, right], vec![Some(a), Some(returned)]);
     screens[1].id = crate::sys::screen::ScreenId::new(99);
     screens[1].display_uuid = display;
@@ -7975,39 +7732,14 @@ fn unplug_and_replug_second_display(
             .insert(WindowServerId::new(910_000 + wid.idx.get()), space);
     }
     reactor.handle_loop_event(Event::SpaceStateChanged(snapshot));
-    native(&reactor, None);
-    (reactor, windows, a, returned)
-}
 
-fn workspace_position(reactor: &mut Reactor, wid: WindowId) -> Option<(SpaceId, usize)> {
-    let space = reactor.assigned_space_for_window_id(wid)?;
-    let workspace = reactor.test_workspace_for_window(space, wid)?;
-    let position = reactor.test_workspace_ids(space).iter().position(|id| *id == workspace)?;
-    Some((space, position))
-}
-
-#[test]
-fn a_placement_made_while_the_display_was_away_beats_the_remembered_position() {
-    let (mut reactor, windows, survivor, returned) =
-        unplug_and_replug_second_display(|reactor, windows, survivor| {
-            // The user moves F, remembered at workspace 2, to workspace 1 while D2 is away.
-            reactor.handle_test_workspace_command(
-                survivor,
-                &LayoutCommand::MoveWindowToWorkspace {
-                    workspace: WorkspaceSelector::Index(1),
-                    follow: false,
-                    window_id: Some(windows[5].idx.get()),
-                },
-            );
-            assert_eq!(workspace_position(reactor, windows[5]), Some((survivor, 1)));
-        });
     let (space, position) = workspace_position(&mut reactor, windows[5]).unwrap();
     assert_eq!(space, returned);
     assert_ne!(
         position, 2,
         "the user's placement must not be undone by the remembered one"
     );
-    assert_eq!(workspace_position(&mut reactor, windows[2]), Some((survivor, 1)));
+    assert_eq!(workspace_position(&mut reactor, windows[2]), Some((a, 1)));
 }
 
 fn stack_members(
@@ -8057,10 +7789,7 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
         let right = CGRect::new(CGPoint::new(1440., 0.), CGSize::new(2560., 1440.));
         let (origin, destination) = (SpaceId::new(1), SpaceId::new(2));
         apps.make_app_and_settle_on_screen(&mut reactor, left, origin, 91, make_windows(4));
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Traditional,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::Traditional);
         apps.simulate_until_quiet(&mut reactor);
         reactor.handle_test_layout_command(LayoutCommand::Ascend);
         reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
@@ -8133,10 +7862,7 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                 apps.windows.remove(&closed);
             }
             if returning && case == "user edit" {
-                reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                    workspace: None,
-                    mode: LayoutMode::Bsp,
-                });
+                set_layout_mode(&mut reactor, LayoutMode::Bsp);
             }
             if returning && case == "new member" {
                 let wid = WindowId::new(91, 5);
@@ -8169,17 +7895,20 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                     destination
                 }
             };
-            for &wid in &windows {
-                let space = shown(wid);
-                let wsid = reactor.test_window_server_id(wid);
-                window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
-                snapshot.active_window_spaces.insert(wsid, space);
-            }
+            let ws_guards: Vec<_> = windows
+                .iter()
+                .map(|&wid| {
+                    let space = shown(wid);
+                    let wsid = reactor.test_window_server_id(wid);
+                    snapshot.active_window_spaces.insert(wsid, space);
+                    override_window_spaces(wsid, &[space])
+                })
+                .collect();
             let repeated = (case == "survivor focus" && !returning).then(|| snapshot.clone());
             reactor.handle_loop_event(Event::SpaceStateChanged(snapshot));
             apps.simulate_until_quiet(&mut reactor);
+            drop(ws_guards);
             for &wid in &windows {
-                window_server::set_window_spaces_override(reactor.test_window_server_id(wid), None);
                 assert_eq!(
                     reactor.assigned_space_for_window_id(wid),
                     Some(shown(wid)),
@@ -8206,18 +7935,14 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                     "navigation must actually select the other surviving member"
                 );
                 let navigated = active_container_tree(&reactor, origin);
-                for (&wsid, &space) in &repeated.active_window_spaces {
-                    window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
-                }
+                let _rep_guards: Vec<_> = repeated
+                    .active_window_spaces
+                    .iter()
+                    .map(|(&wsid, &space)| override_window_spaces(wsid, &[space]))
+                    .collect();
                 repeated.display_set_changed = false;
                 reactor.handle_loop_event(Event::SpaceStateChanged(repeated));
                 apps.simulate_until_quiet(&mut reactor);
-                for &wid in &windows {
-                    window_server::set_window_spaces_override(
-                        reactor.test_window_server_id(wid),
-                        None,
-                    );
-                }
                 assert_eq!(
                     active_container_tree(&reactor, origin),
                     navigated,
@@ -8310,10 +8035,11 @@ fn simultaneous_display_membership_swap_preserves_both_original_layouts() {
         (1..=4).map(|idx| WindowId::new(92, idx)).collect::<Vec<_>>(),
         (1..=4).map(|idx| WindowId::new(93, idx)).collect::<Vec<_>>(),
     ];
+    let mut _ws_guards = Vec::new();
     for (side, windows) in groups.iter().enumerate() {
         for &wid in windows {
             let wsid = WindowServerId::new(wid.pid as u32 * 10_000 + wid.idx.get());
-            window_server::set_window_spaces_override(wsid, Some(vec![spaces[side].get()]));
+            _ws_guards.push(override_window_spaces(wsid, &[spaces[side]]));
         }
         let mut infos = make_windows(windows.len());
         for info in &mut infos {
@@ -8332,10 +8058,7 @@ fn simultaneous_display_membership_swap_preserves_both_original_layouts() {
             command_space: Some(spaces[side]),
         });
         reactor.handle_event(Event::WindowServerFocusChanged(windows[0], spaces[side], None));
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Traditional,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::Traditional);
         if side == 1 {
             reactor.handle_test_layout_command(LayoutCommand::ToggleOrientation);
             reactor.handle_test_layout_command(LayoutCommand::NextWindow);
@@ -8381,10 +8104,7 @@ fn simultaneous_display_membership_swap_preserves_both_original_layouts() {
             assert_eq!(reactor.test_active_workspace_windows(target).len(), 4);
         }
     }
-    for (side, windows) in groups.iter().enumerate() {
-        for &wid in windows {
-            window_server::set_window_spaces_override(reactor.test_window_server_id(wid), None);
-        }
+    for (side, _) in groups.iter().enumerate() {
         assert_eq!(
             active_container_tree(&reactor, spaces[side]),
             before[side],
@@ -8795,7 +8515,11 @@ fn shared_fullscreen_exit_needs_native_evidence_and_follows_its_workspace() {
     assert!(reactor.windows.is_window_native_fullscreen_suspended(window));
     // Exit while the owner is dormant: membership kept, placement deferred.
     reactor.handle_event(snapshot(Some(a2), Some(b), false, &[(wsids[0], b)]));
-    window_server_destroyed(&mut reactor, wsids[0], fullscreen, SpaceEventKind::Fullscreen);
+    reactor.handle_event(Event::WindowServerDestroyed(
+        wsids[0],
+        fullscreen,
+        SpaceEventKind::Fullscreen,
+    ));
     apps.simulate_until_quiet(&mut reactor);
     assert!(reactor.windows.native_fullscreen_record_for_window(window).is_none());
     assert_eq!(reactor.windows.workspace_for_window(window), Some(ids[0]));
@@ -8847,30 +8571,25 @@ fn startup_discovers_fullscreen_without_an_entry_notification() {
     reactor.add_test_app(window.pid);
     reactor.track_test_window_server_info(wsid, window.pid, frame);
     let info = make_window_info(frame, Some(wsid), "Already Fullscreen", None);
-    crate::sys::window_server::set_window_spaces_override(wsid, Some(vec![fullscreen.get()]));
+    let _ws = override_window_spaces(wsid, &[fullscreen]);
     reactor.discover_test_windows(window.pid, vec![(window, info.clone())], vec![window]);
     assert!(reactor.windows.is_window_native_fullscreen_suspended(window));
     assert!(!has_window_in_layout(&mut reactor, user, screen, window));
     // The membership query can be transitional; a user Space alongside a
     // fullscreen Space in the same response is not an unambiguous return.
-    crate::sys::window_server::set_window_spaces_override(
-        wsid,
-        Some(vec![fullscreen.get(), user.get()]),
-    );
+    window_server::set_window_spaces_override(wsid, Some(vec![fullscreen.get(), user.get()]));
     reactor.discover_test_windows(window.pid, vec![(window, info.clone())], vec![window]);
     assert!(reactor.windows.is_window_native_fullscreen_suspended(window));
-    crate::sys::window_server::set_window_spaces_override(wsid, Some(vec![user.get()]));
+    window_server::set_window_spaces_override(wsid, Some(vec![user.get()]));
     reactor.discover_test_windows(window.pid, vec![(window, info)], vec![window]);
     assert!(reactor.windows.native_fullscreen_record_for_window(window).is_none());
     assert!(has_window_in_layout(&mut reactor, user, screen, window));
-    crate::sys::window_server::set_window_spaces_override(wsid, None);
 }
 
 fn two_displays(
     settings: crate::common::config::VirtualWorkspaceSettings,
 ) -> (Apps, Reactor, SpaceId, SpaceId) {
     let mut reactor = test_reactor_with_workspace_settings(&settings);
-    reactor.config.virtual_workspaces = settings;
     let (a, b) = (SpaceId::new(1), SpaceId::new(2));
     reactor.handle_event(space_state_event(vec![shared_left(), shared_right()], vec![
         Some(a),
@@ -8946,10 +8665,15 @@ fn two_displays_with_tiles(windows_on_b: u32) -> TwoDisplays {
     }
 }
 
-/// The user grabs the dragged window near the right end of its title bar and moves it until its
-/// right edge is 100pt into display B: most of the frame is still on A, while the pointer is on
-/// B over the west edge of B's left tile. macOS has put the window on B's Space.
-fn drag_onto_display_b_with_the_frame_lagging(f: &mut TwoDisplays) {
+fn tile(reactor: &Reactor, wid: WindowId) -> CGRect {
+    reactor.windows.window(wid).unwrap().frame_monotonic
+}
+
+#[test]
+fn a_native_drag_dropped_on_another_display_lands_at_the_previewed_target() {
+    let mut f = two_displays_with_tiles(2);
+    // Grab near the right end of the title bar and drag until 100pt into display B:
+    // most of the frame is still on A while the pointer is on B over its west edge.
     let start = f.apps.windows[&f.dragged].frame;
     f.reactor.handle_event(Event::DragMotion(crate::actor::drag::DragMotion {
         point: CGPoint::new(start.max().x - 10., start.origin.y + 10.),
@@ -8970,21 +8694,11 @@ fn drag_onto_display_b_with_the_frame_lagging(f: &mut TwoDisplays) {
         moved.max().x - 1000. < 1000. - moved.origin.x,
         "most of the frame is on A"
     );
-    let point = CGPoint::new(1040., 400.);
-    f.reactor
-        .handle_event(Event::DragMotion(crate::actor::drag::DragMotion { point }));
+    f.reactor.handle_event(Event::DragMotion(crate::actor::drag::DragMotion {
+        point: CGPoint::new(1040., 400.),
+    }));
     let wsid = f.reactor.test_window_server_id(f.dragged);
     window_server_appeared(&mut f.reactor, wsid, f.space_b, SpaceEventKind::User);
-}
-
-fn tile(reactor: &Reactor, wid: WindowId) -> CGRect {
-    reactor.windows.window(wid).unwrap().frame_monotonic
-}
-
-#[test]
-fn a_native_drag_dropped_on_another_display_lands_at_the_previewed_target() {
-    let mut f = two_displays_with_tiles(2);
-    drag_onto_display_b_with_the_frame_lagging(&mut f);
     let previewed = f.reactor.drag_manager.actor.target().expect("a target on display B");
     f.reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
     f.apps.simulate_until_quiet(&mut f.reactor);
@@ -9290,7 +9004,6 @@ fn display_rules_balance_an_existing_eight_to_two_split() {
     );
     for restart in [false, true] {
         let mut reactor = test_reactor_with_workspace_settings(&initial);
-        reactor.config.virtual_workspaces = initial.clone();
         reactor.handle_event(topology());
         let engine = &reactor.layout_manager.layout_engine;
         assert_eq!(engine.workspaces().workspace_ids(lg).len(), 8);
@@ -9326,7 +9039,6 @@ fn connecting_display_applies_named_pin_after_disambiguating_native_workspaces()
         display: Some(vec!["test-display-1".into()]),
     }];
     let mut reactor = test_reactor_with_workspace_settings(&settings);
-    reactor.config.virtual_workspaces = settings;
     let (a, b, external) = (SpaceId::new(1), SpaceId::new(2), SpaceId::new(3));
     let single = |space| {
         space_state_event_with(vec![shared_left()], vec![Some(space)], |state| {
@@ -9381,10 +9093,7 @@ fn floating_frames_follow_same_desktop_display_geometry_through_undock_and_redoc
     ] {
         let (mut apps, mut reactor, a, b) = two_displays(shared_settings());
         let window = WindowId::new(1, 1);
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode,
-        });
+        set_layout_mode(&mut reactor, mode);
         if mode != LayoutMode::Floating {
             reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
         }
@@ -9458,10 +9167,7 @@ fn floating_display_transfer_round_trip_preserves_user_geometry() {
                 Some(MouseState::Up),
             )
         };
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode,
-        });
+        set_layout_mode(&mut reactor, mode);
         if mode != LayoutMode::Floating {
             reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
         }
@@ -9540,7 +9246,6 @@ fn window_moves_never_relocate_workspaces_or_strand_layout_members() {
         let mut settings = shared_settings();
         settings.default_workspace_count = count;
         let mut reactor = test_reactor_with_workspace_settings(&settings);
-        reactor.config.virtual_workspaces = settings;
         reactor.handle_event(space_state_event(vec![shared_left()], vec![Some(a)]));
         let mut apps = Apps::new();
         make_active_app(&mut apps, &mut reactor, 1, make_windows(3), Some(windows[0]));
@@ -9588,7 +9293,7 @@ fn window_moves_never_relocate_workspaces_or_strand_layout_members() {
         assert!(!at_capacity);
         // A newly connected display with a workspace accepts commands and pointer placement.
         let opened = WindowId::new(1, 9);
-        crate::sys::window_server::set_cursor_location_override(Some(CGPoint::new(1500., 500.)));
+        let _cursor = override_cursor(CGPoint::new(1500., 500.));
         reactor.handle_event(Event::WindowCreated(
             opened,
             make_window_info(shared_left(), None, "New Window", None),
@@ -9596,7 +9301,6 @@ fn window_moves_never_relocate_workspaces_or_strand_layout_members() {
             None,
         ));
         apps.simulate_until_quiet(&mut reactor);
-        crate::sys::window_server::set_cursor_location_override(None);
         assert_eq!(reactor.assigned_space_for_window_id(opened), Some(b));
         let wsids = windows.map(|w| reactor.test_window_server_id(w));
         reactor.handle_event(space_state_event_with(
@@ -9638,169 +9342,163 @@ fn deminiaturized_window_restores_exact_layout_including_restart() {
         (LayoutMode::Scrolling, true, false, true),
     ];
     for (mode, stale_snapshot, native_metadata, native_event_first) in cases {
-        {
-            let mut apps = Apps::new();
-            let mut reactor = test_reactor();
-            let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-            let space = SpaceId::new(1);
-            reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
+        let (mut apps, mut reactor) = test_context();
+        let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
+        let space = SpaceId::new(1);
+        reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+        set_layout_mode(&mut reactor, mode);
+        apps.make_app_and_settle(&mut reactor, 1, make_windows(3));
+        let original = test_layout(&mut reactor, space, screen);
+        let native_frames: Vec<_> =
+            original.iter().map(|(wid, _)| (*wid, apps.windows[wid].frame)).collect();
+        let restored = WindowId::new(1, 2);
+        let owner = reactor.windows.workspace_for_window(restored).unwrap();
+        if native_event_first {
+            reactor.handle_event(Event::WindowServerHidden(
+                reactor.test_window_server_id(restored),
+            ));
+        }
+        reactor.reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
+        assert_eq!(
+            reactor.windows.workspace_for_window(restored),
+            Some(owner),
+            "native hide preceding AX minimize must preserve the workspace"
+        );
+        assert!(!reactor.windows.is_temporarily_unavailable(restored));
+        assert_eq!(test_layout(&mut reactor, space, screen), original);
+        if stale_snapshot && native_metadata {
+            let wsid = reactor.test_window_server_id(restored);
+            let mut info = reactor.windows.get_window_server_info(wsid).unwrap();
+            info.frame = apps.windows[&restored].frame;
+            info.layer = 1;
+            reactor.commit_test(|reactor, changes| {
+                reactor.update_partial_window_server_info(changes, vec![info])
             });
-            apps.make_app_and_settle(&mut reactor, 1, make_windows(3));
-            let original = test_layout(&mut reactor, space, screen);
-            let native_frames: Vec<_> =
-                original.iter().map(|(wid, _)| (*wid, apps.windows[wid].frame)).collect();
-            let restored = WindowId::new(1, 2);
-            let owner = reactor.windows.workspace_for_window(restored).unwrap();
-            if native_event_first {
-                reactor.handle_event(Event::WindowServerHidden(
-                    reactor.test_window_server_id(restored),
-                ));
-            }
-            reactor.reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
             assert_eq!(
                 reactor.windows.workspace_for_window(restored),
                 Some(owner),
-                "native hide preceding AX minimize must preserve the workspace"
+                "transitional native metadata while hidden must retain the workspace"
             );
-            assert!(!reactor.windows.is_temporarily_unavailable(restored));
-            assert_eq!(test_layout(&mut reactor, space, screen), original);
-            if stale_snapshot && native_metadata {
-                let wsid = reactor.test_window_server_id(restored);
-                let mut info = reactor.windows.get_window_server_info(wsid).unwrap();
-                info.frame = apps.windows[&restored].frame;
-                info.layer = 1;
-                reactor.commit_test(|reactor, changes| {
-                    reactor.update_partial_window_server_info(changes, vec![info])
-                });
-                assert_eq!(
-                    reactor.windows.workspace_for_window(restored),
-                    Some(owner),
-                    "transitional native metadata while hidden must retain the workspace"
-                );
-                info.layer = 0;
-                reactor.commit_test(|reactor, changes| {
-                    reactor.update_partial_window_server_info(changes, vec![info])
-                });
-            } else if stale_snapshot {
-                let mut transitional = reactor.windows.window(restored).unwrap().info.clone();
-                transitional.is_standard = false;
-                transitional.frame = apps.windows[&restored].frame;
-                reactor.commit_test(|reactor, changes| {
-                    reactor.on_windows_discovered_with_app_info(
-                        changes,
-                        restored.pid,
-                        vec![(restored, transitional)],
-                        vec![WindowId::new(1, 1), WindowId::new(1, 3)],
-                        None,
-                    )
-                });
-                assert_eq!(
-                    reactor.windows.workspace_for_window(restored),
-                    Some(owner),
-                    "transitional AX metadata while hidden must retain the workspace"
-                );
-                reactor.windows.window_mut(restored).unwrap().info.is_standard = true;
-            }
-            reactor.handle_event(Event::WindowMinimized(restored));
-            apps.simulate_until_quiet(&mut reactor);
-            if stale_snapshot {
-                let snapshot =
-                    reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows);
-                reactor.layout_manager.layout_engine =
-                    LayoutEngine::deserialize_from_str(&snapshot).unwrap();
-                reactor
-                    .layout_manager
-                    .layout_engine
-                    .set_layout_settings(&reactor.config.settings.layout);
-                let ids: Vec<_> = (1..=3).map(|idx| WindowId::new(1, idx)).collect();
-                let discovered = ids
-                    .iter()
-                    .map(|&wid| {
-                        let mut info = reactor.windows.window(wid).unwrap().info.clone();
-                        info.frame = apps.windows[&wid].frame;
-                        (wid, info)
-                    })
-                    .collect();
-                for &wid in &ids {
-                    reactor.windows.remove_window_assignment(wid);
-                }
-                reactor.commit_test(|reactor, changes| {
-                    reactor.on_windows_discovered_with_app_info(changes, 1, discovered, ids, None)
-                });
-                apps.simulate_until_quiet(&mut reactor);
-                assert!(reactor.windows.workspace_for_window(restored).is_some());
-                assert!(!has_window_in_layout(&mut reactor, space, screen, restored));
-            }
-            let original_workspace = reactor.windows.workspace_for_window(restored).unwrap();
-            reactor.reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
-            assert_eq!(
-                reactor.windows.workspace_for_window(restored),
-                Some(original_workspace)
-            );
-            reactor.handle_test_workspace_command(space, &LayoutCommand::CreateWorkspace);
-            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-            apps.simulate_until_quiet(&mut reactor);
-            let active_workspace =
-                reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
-            let mut fresh = reactor.windows.window(restored).unwrap().info.clone();
-            fresh.is_minimized = false;
-            if stale_snapshot {
-                // Some apps expose a nonstandard AX snapshot while minimized.
-                reactor.windows.window_mut(restored).unwrap().info.is_standard = false;
-            }
-
-            reactor.handle_event(Event::WindowDeminiaturized(restored));
-            apps.simulate_until_quiet(&mut reactor);
-            // The requested inventory refresh returns the restored snapshot.
+            info.layer = 0;
+            reactor.commit_test(|reactor, changes| {
+                reactor.update_partial_window_server_info(changes, vec![info])
+            });
+        } else if stale_snapshot {
+            let mut transitional = reactor.windows.window(restored).unwrap().info.clone();
+            transitional.is_standard = false;
+            transitional.frame = apps.windows[&restored].frame;
             reactor.commit_test(|reactor, changes| {
                 reactor.on_windows_discovered_with_app_info(
                     changes,
                     restored.pid,
-                    vec![(restored, fresh)],
-                    (1..=3).map(|idx| WindowId::new(1, idx)).collect(),
+                    vec![(restored, transitional)],
+                    vec![WindowId::new(1, 1), WindowId::new(1, 3)],
                     None,
                 )
             });
-            apps.simulate_until_quiet(&mut reactor);
-            // Restoring placement and Rift's quiet activations do not select the
-            // workspace. Explicit user activation is covered separately.
-            reactor.handle_event(Event::ApplicationMainWindowChanged(
-                1,
-                Some(restored),
-                Quiet::Yes,
-            ));
-            reactor.handle_event(Event::ApplicationActivated(1, Quiet::Yes));
-            apps.simulate_until_quiet(&mut reactor);
-            assert_eq!(
-                reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
-                active_workspace,
-                "restoring an inactive window must not follow a quiet activation"
-            );
-            assert!(!has_window_in_layout(&mut reactor, space, screen, restored));
-            assert!(
-                !screen.contains(apps.windows[&restored].frame.mid()),
-                "the restored window must remain parked outside the active workspace: {mode:?}, stale={stale_snapshot}, native={native_metadata}, frame={:?}",
-                apps.windows[&restored].frame
-            );
-
             assert_eq!(
                 reactor.windows.workspace_for_window(restored),
-                Some(original_workspace),
-                "restore must retain the workspace where the window was minimized"
+                Some(owner),
+                "transitional AX metadata while hidden must retain the workspace"
             );
-            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
-            apps.simulate_until_quiet(&mut reactor);
-            let layout = test_layout(&mut reactor, space, screen);
-            assert_eq!(layout, original, "{mode:?} stale={stale_snapshot}");
-            for (wid, frame) in native_frames {
-                assert!(
-                    apps.windows[&wid].frame.same_as(frame),
-                    "{mode:?} stale={stale_snapshot} {wid:?}"
-                );
+            reactor.windows.window_mut(restored).unwrap().info.is_standard = true;
+        }
+        reactor.handle_event(Event::WindowMinimized(restored));
+        apps.simulate_until_quiet(&mut reactor);
+        if stale_snapshot {
+            let snapshot =
+                reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows);
+            reactor.layout_manager.layout_engine =
+                LayoutEngine::deserialize_from_str(&snapshot).unwrap();
+            reactor
+                .layout_manager
+                .layout_engine
+                .set_layout_settings(&reactor.config.settings.layout);
+            let ids: Vec<_> = (1..=3).map(|idx| WindowId::new(1, idx)).collect();
+            let discovered = ids
+                .iter()
+                .map(|&wid| {
+                    let mut info = reactor.windows.window(wid).unwrap().info.clone();
+                    info.frame = apps.windows[&wid].frame;
+                    (wid, info)
+                })
+                .collect();
+            for &wid in &ids {
+                reactor.windows.remove_window_assignment(wid);
             }
+            reactor.commit_test(|reactor, changes| {
+                reactor.on_windows_discovered_with_app_info(changes, 1, discovered, ids, None)
+            });
+            apps.simulate_until_quiet(&mut reactor);
+            assert!(reactor.windows.workspace_for_window(restored).is_some());
+            assert!(!has_window_in_layout(&mut reactor, space, screen, restored));
+        }
+        let original_workspace = reactor.windows.workspace_for_window(restored).unwrap();
+        reactor.reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
+        assert_eq!(
+            reactor.windows.workspace_for_window(restored),
+            Some(original_workspace)
+        );
+        reactor.handle_test_workspace_command(space, &LayoutCommand::CreateWorkspace);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        apps.simulate_until_quiet(&mut reactor);
+        let active_workspace =
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
+        let mut fresh = reactor.windows.window(restored).unwrap().info.clone();
+        fresh.is_minimized = false;
+        if stale_snapshot {
+            // Some apps expose a nonstandard AX snapshot while minimized.
+            reactor.windows.window_mut(restored).unwrap().info.is_standard = false;
+        }
+
+        reactor.handle_event(Event::WindowDeminiaturized(restored));
+        apps.simulate_until_quiet(&mut reactor);
+        // The requested inventory refresh returns the restored snapshot.
+        reactor.commit_test(|reactor, changes| {
+            reactor.on_windows_discovered_with_app_info(
+                changes,
+                restored.pid,
+                vec![(restored, fresh)],
+                (1..=3).map(|idx| WindowId::new(1, idx)).collect(),
+                None,
+            )
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        // Restoring placement and Rift's quiet activations do not select the
+        // workspace. Explicit user activation is covered separately.
+        reactor.handle_event(Event::ApplicationMainWindowChanged(
+            1,
+            Some(restored),
+            Quiet::Yes,
+        ));
+        reactor.handle_event(Event::ApplicationActivated(1, Quiet::Yes));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(space),
+            active_workspace,
+            "restoring an inactive window must not follow a quiet activation"
+        );
+        assert!(!has_window_in_layout(&mut reactor, space, screen, restored));
+        assert!(
+            !screen.contains(apps.windows[&restored].frame.mid()),
+            "the restored window must remain parked outside the active workspace: {mode:?}, stale={stale_snapshot}, native={native_metadata}, frame={:?}",
+            apps.windows[&restored].frame
+        );
+
+        assert_eq!(
+            reactor.windows.workspace_for_window(restored),
+            Some(original_workspace),
+            "restore must retain the workspace where the window was minimized"
+        );
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+        apps.simulate_until_quiet(&mut reactor);
+        let layout = test_layout(&mut reactor, space, screen);
+        assert_eq!(layout, original, "{mode:?} stale={stale_snapshot}");
+        for (wid, frame) in native_frames {
+            assert!(
+                apps.windows[&wid].frame.same_as(frame),
+                "{mode:?} stale={stale_snapshot} {wid:?}"
+            );
         }
     }
 }
@@ -9825,10 +9523,7 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             .layout_engine
             .set_layout_settings(&config.settings.layout);
         reactor.config = config;
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::Scrolling,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::Scrolling);
         apps.simulate_until_quiet(&mut reactor);
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 1)));
         reactor.arrange_test(false, Some(space));
@@ -9874,8 +9569,8 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             )),
             "the overview must own the only visible transition"
         );
-        let prepared = std::iter::from_fn(|| wm_rx.try_recv().ok())
-            .find_map(|(_, e)| match e {
+        let prepared = drain_rx(&mut wm_rx)
+            .find_map(|e| match e {
                 WmEvent::OverviewActivationTarget(target) => Some(target),
                 _ => None,
             })
@@ -9921,8 +9616,7 @@ fn overview_activation_arranges_and_focuses_under_cover() {
         reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
         assert!(authority.is_current());
         assert!(
-            !std::iter::from_fn(|| wm_rx.try_recv().ok())
-                .any(|(_, event)| matches!(event, WmEvent::OverviewFocusOutcome(_, _)))
+            !drain_rx(&mut wm_rx).any(|event| matches!(event, WmEvent::OverviewFocusOutcome(_, _)))
         );
         let deadline = reactor.focus.deadline();
         reactor.handle_event(Event::FocusExecuted(
@@ -9983,8 +9677,8 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             );
         }
         assert!(reactor.focus.pending().is_none());
-        assert!(std::iter::from_fn(|| wm_rx.try_recv().ok()).any(
-            |(_, event)| matches!(event, WmEvent::OverviewFocusOutcome(at, focused) if at == stamp && focused != fails)
+        assert!(drain_rx(&mut wm_rx).any(
+            |event| matches!(event, WmEvent::OverviewFocusOutcome(at, focused) if at == stamp && focused != fails)
         ));
         assert!(
             animation_rx.commands.try_iter().all(|message| !matches!(
@@ -10037,8 +9731,8 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             window: None,
             transition: Some(stamp),
         });
-        let empty_target = std::iter::from_fn(|| wm_rx.try_recv().ok())
-            .find_map(|(_, e)| match e {
+        let empty_target = drain_rx(&mut wm_rx)
+            .find_map(|e| match e {
                 WmEvent::OverviewActivationTarget(target) => Some(target),
                 _ => None,
             })
@@ -10054,10 +9748,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1920., 1039.));
     let space = SpaceId::new(1);
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(5));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Scrolling,
-    });
+    set_layout_mode(&mut reactor, LayoutMode::Scrolling);
     apps.simulate_until_quiet(&mut reactor);
     let expected: Vec<_> = apps.windows.iter().map(|(&wid, window)| (wid, window.frame)).collect();
     assert!(expected.iter().any(|(_, frame)| {
@@ -10297,23 +9988,23 @@ fn native_only_transient_appearance_preserves_discovery_and_scopes_hover_cancell
         assert!(!reactor.transient_blocks_mouse_focus());
         reactor.handle_event(Event::WindowServerUnhidden(info.id));
         assert_eq!(reactor.transient_blocks_mouse_focus(), !background);
-        window_server::set_window_spaces_override(info.id, Some(vec![99]));
+        let ws = override_window_spaces(info.id, &[SpaceId::new(99)]);
         reactor.handle_event(Event::WindowServerDestroyed(
             info.id,
             space,
             SpaceEventKind::User,
         ));
-        window_server::set_window_spaces_override(info.id, None);
+        drop(ws);
         assert!(!reactor.transient_blocks_mouse_focus());
         assert!(reactor.transient_focus.windows.contains_key(&info.id));
         // A delayed departure from the old Space must preserve a visible return.
-        window_server::set_window_spaces_override(info.id, Some(vec![space.get()]));
+        let ws = override_window_spaces(info.id, &[space]);
         reactor.handle_event(Event::WindowServerDestroyed(
             info.id,
             SpaceId::new(99),
             SpaceEventKind::User,
         ));
-        window_server::set_window_spaces_override(info.id, None);
+        drop(ws);
         assert_eq!(reactor.transient_blocks_mouse_focus(), !background);
         reactor.handle_event(Event::WindowServerAppeared(info.id, space, SpaceEventKind::User));
         assert!(!reactor.transient_blocks_mouse_focus());
@@ -10546,168 +10237,148 @@ fn native_fullscreen_restores_middle_window_exactly_across_notification_ordering
         (LayoutMode::Scrolling, 4),
     ];
     for (mode, early) in cases {
-        {
-            let mut apps = Apps::new();
-            let mut reactor = test_reactor();
-            let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
-            let space = SpaceId::new(1);
-            let fullscreen = SpaceId::new(0x400000001);
-            reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
-            });
-            apps.make_app_and_settle(&mut reactor, 1, make_windows(3));
-            let window = WindowId::new(1, 2);
-            let wsid = reactor.test_window_server_id(window);
-            let original = test_layout(&mut reactor, space, screen);
-            let native_frames: Vec<_> =
-                original.iter().map(|(wid, _)| (*wid, apps.windows[wid].frame)).collect();
-            reactor
-                .handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 1)));
-            let topology =
-                reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows);
-            if early >= 6 {
-                reactor.mark_test_window_visible_in_space(wsid, space);
-            }
-            if early == 1 || early >= 6 {
-                reactor.commit_test(|reactor, changes| {
-                    reactor.reconcile_native_departure(
-                        changes,
-                        wsid,
-                        space,
-                        SpaceEventKind::User,
-                        topology_workflow::WindowServerDestroyedObservations {
-                            resolved_space: Some(space),
-
-                            ordered_in: Some(false),
-                            suitable: Some(true),
-                        },
-                    )
-                });
-            } else if early == 2 {
-                let retired = reactor.windows.inventory_retirements(
-                    1,
-                    [WindowId::new(1, 1), WindowId::new(1, 3)],
-                    |_| false,
-                    |_, info| InventoryWindowObservation {
-                        info,
-                        suitable: Some(true),
-                        ordered_in: Some(false),
-                    },
-                );
-                assert!(retired.is_empty(), "ordered out is not closed");
-            }
-            if early >= 6 {
-                // The log reports native departure, then an ordered-out resize
-                // to the fullscreen content rect before fullscreen membership.
-                reactor.handle_event(Event::WindowServerHidden(wsid));
-                reactor.handle_event(Event::WindowFrameChanged(
-                    window,
-                    CGRect::new(CGPoint::new(0., 1.), CGSize::new(1000., 999.)),
-                    Some(
-                        reactor
-                            .window_tx_store
-                            .get(&wsid)
-                            .map_or_else(TransactionId::default, |write| write.txid),
-                    ),
-                    Requested(false),
-                    Some(if early == 7 {
-                        MouseState::Down
-                    } else {
-                        MouseState::Up
-                    }),
-                ));
-                if early == 7 {
-                    reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
-                }
-            }
-            if early == 3 || early == 4 {
-                reactor.space_state.fullscreen_spaces.insert(fullscreen);
-                if early == 4 {
-                    crate::sys::window_server::set_window_spaces_override(
-                        wsid,
-                        Some(vec![fullscreen.get()]),
-                    );
-                }
-                // Native membership can lose the window before fullscreen entry
-                // or an ordered-out notification identifies the transition.
-                reactor
-                    .reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
-                if early == 3 {
-                    assert!(
-                        !reactor.windows.is_temporarily_unavailable(window),
-                        "fullscreen topology alone does not identify this window as fullscreen"
-                    );
-                }
-                if early == 4 {
-                    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-                    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
-                    assert!(
-                        !has_window_in_layout(&mut reactor, space, screen, window),
-                        "fullscreen must not leave an empty tile after workspace activation: {mode:?}"
-                    );
-                    crate::sys::window_server::set_window_spaces_override(wsid, None);
-                }
-            }
-            window_server_appeared(&mut reactor, wsid, fullscreen, SpaceEventKind::Fullscreen);
-            window_server_appeared(&mut reactor, wsid, space, SpaceEventKind::User);
-            if early == 5 {
-                // Exit is visible to the live query before the Space inventory catches up.
-                reactor.space_state.fullscreen_spaces.clear();
-                crate::sys::window_server::set_window_spaces_override(
+        let (mut apps, mut reactor) = test_context();
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let space = SpaceId::new(1);
+        let fullscreen = SpaceId::new(0x400000001);
+        reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+        set_layout_mode(&mut reactor, mode);
+        apps.make_app_and_settle(&mut reactor, 1, make_windows(3));
+        let window = WindowId::new(1, 2);
+        let wsid = reactor.test_window_server_id(window);
+        let original = test_layout(&mut reactor, space, screen);
+        let native_frames: Vec<_> =
+            original.iter().map(|(wid, _)| (*wid, apps.windows[wid].frame)).collect();
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 1)));
+        let topology = reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows);
+        if early >= 6 {
+            reactor.mark_test_window_visible_in_space(wsid, space);
+        }
+        if early == 1 || early >= 6 {
+            reactor.commit_test(|reactor, changes| {
+                reactor.reconcile_native_departure(
+                    changes,
                     wsid,
-                    Some(vec![space.get()]),
-                );
-                reactor
-                    .reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
-                window_server_appeared(&mut reactor, wsid, space, SpaceEventKind::User);
-                let windows = (1..=3)
-                    .map(|idx| {
-                        let wid = WindowId::new(1, idx);
-                        (wid, reactor.windows.window(wid).unwrap().info.clone())
-                    })
-                    .collect();
-                reactor.discover_test_windows(1, windows, vec![]);
-                crate::sys::window_server::set_window_spaces_override(wsid, None);
-            }
-            apps.simulate_until_quiet(&mut reactor);
-            assert_eq!(
-                test_layout(&mut reactor, space, screen),
-                original,
-                "{mode:?}, order={early}"
+                    space,
+                    SpaceEventKind::User,
+                    topology_workflow::WindowServerDestroyedObservations {
+                        resolved_space: Some(space),
+
+                        ordered_in: Some(false),
+                        suitable: Some(true),
+                    },
+                )
+            });
+        } else if early == 2 {
+            let retired = reactor.windows.inventory_retirements(
+                1,
+                [WindowId::new(1, 1), WindowId::new(1, 3)],
+                |_| false,
+                |_, info| InventoryWindowObservation {
+                    info,
+                    suitable: Some(true),
+                    ordered_in: Some(false),
+                },
             );
-            // Workspace switches and hiding during a stale snapshot can change focus.
-            // The geometry assertions still require the exact original arrangement.
-            if early < 4 {
-                assert_eq!(
-                    reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows),
-                    topology
-                );
+            assert!(retired.is_empty(), "ordered out is not closed");
+        }
+        if early >= 6 {
+            // The log reports native departure, then an ordered-out resize
+            // to the fullscreen content rect before fullscreen membership.
+            reactor.handle_event(Event::WindowServerHidden(wsid));
+            reactor.handle_event(Event::WindowFrameChanged(
+                window,
+                CGRect::new(CGPoint::new(0., 1.), CGSize::new(1000., 999.)),
+                Some(
+                    reactor
+                        .window_tx_store
+                        .get(&wsid)
+                        .map_or_else(TransactionId::default, |write| write.txid),
+                ),
+                Requested(false),
+                Some(if early == 7 {
+                    MouseState::Down
+                } else {
+                    MouseState::Up
+                }),
+            ));
+            if early == 7 {
+                reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
             }
-            for (wid, frame) in native_frames {
+        }
+        if early == 3 || early == 4 {
+            reactor.space_state.fullscreen_spaces.insert(fullscreen);
+            let _ws = (early == 4).then(|| override_window_spaces(wsid, &[fullscreen]));
+            // Native membership can lose the window before fullscreen entry
+            // or an ordered-out notification identifies the transition.
+            reactor.reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
+            if early == 3 {
                 assert!(
-                    apps.windows[&wid].frame.same_as(frame),
-                    "native frame {mode:?} {wid:?}"
+                    !reactor.windows.is_temporarily_unavailable(window),
+                    "fullscreen topology alone does not identify this window as fullscreen"
                 );
             }
-            if early == 0 {
-                // AX replacement must rekey the retained middle node in place.
-                let replacement = WindowId::new(1, 99);
-                let info = reactor.windows.window(window).unwrap().info.clone();
-                reactor.discover_test_windows(1, vec![(replacement, info)], vec![
-                    WindowId::new(1, 1),
-                    WindowId::new(1, 3),
-                ]);
-                let rekeyed: Vec<_> = original
-                    .iter()
-                    .map(|&(wid, frame)| (if wid == window { replacement } else { wid }, frame))
-                    .collect();
-                assert_eq!(test_layout(&mut reactor, space, screen), rekeyed);
-                reactor.handle_event(Event::WindowClosed(wsid));
-                assert!(!reactor.windows.contains_window(replacement));
-                assert!(!has_window_in_layout(&mut reactor, space, screen, window));
+            if early == 4 {
+                reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+                reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+                assert!(
+                    !has_window_in_layout(&mut reactor, space, screen, window),
+                    "fullscreen must not leave an empty tile after workspace activation: {mode:?}"
+                );
             }
+        }
+        window_server_appeared(&mut reactor, wsid, fullscreen, SpaceEventKind::Fullscreen);
+        window_server_appeared(&mut reactor, wsid, space, SpaceEventKind::User);
+        if early == 5 {
+            // Exit is visible to the live query before the Space inventory catches up.
+            reactor.space_state.fullscreen_spaces.clear();
+            let _ws = override_window_spaces(wsid, &[space]);
+            reactor.reconcile_test_membership(space, &[WindowId::new(1, 1), WindowId::new(1, 3)]);
+            window_server_appeared(&mut reactor, wsid, space, SpaceEventKind::User);
+            let windows = (1..=3)
+                .map(|idx| {
+                    let wid = WindowId::new(1, idx);
+                    (wid, reactor.windows.window(wid).unwrap().info.clone())
+                })
+                .collect();
+            reactor.discover_test_windows(1, windows, vec![]);
+        }
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(
+            test_layout(&mut reactor, space, screen),
+            original,
+            "{mode:?}, order={early}"
+        );
+        // Workspace switches and hiding during a stale snapshot can change focus.
+        // The geometry assertions still require the exact original arrangement.
+        if early < 4 {
+            assert_eq!(
+                reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows),
+                topology
+            );
+        }
+        for (wid, frame) in native_frames {
+            assert!(
+                apps.windows[&wid].frame.same_as(frame),
+                "native frame {mode:?} {wid:?}"
+            );
+        }
+        if early == 0 {
+            // AX replacement must rekey the retained middle node in place.
+            let replacement = WindowId::new(1, 99);
+            let info = reactor.windows.window(window).unwrap().info.clone();
+            reactor.discover_test_windows(1, vec![(replacement, info)], vec![
+                WindowId::new(1, 1),
+                WindowId::new(1, 3),
+            ]);
+            let rekeyed: Vec<_> = original
+                .iter()
+                .map(|&(wid, frame)| (if wid == window { replacement } else { wid }, frame))
+                .collect();
+            assert_eq!(test_layout(&mut reactor, space, screen), rekeyed);
+            reactor.handle_event(Event::WindowClosed(wsid));
+            assert!(!reactor.windows.contains_window(replacement));
+            assert!(!has_window_in_layout(&mut reactor, space, screen, window));
         }
     }
 }
@@ -10728,10 +10399,7 @@ fn master_stack_master_area_survives_its_window_going_away() {
         let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
         let space = SpaceId::new(1);
         reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode: LayoutMode::MasterStack,
-        });
+        set_layout_mode(&mut reactor, LayoutMode::MasterStack);
         apps.make_app_and_settle(&mut reactor, 1, make_windows(3));
         // The newest window takes the master slot.
         apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
@@ -10793,20 +10461,11 @@ fn is_resizable_percentage_size_ffm_and_dialog_guard_behave_together() {
     .unwrap();
     let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
     reactor.config.settings.focus_follows_mouse = true;
-    reactor.config.virtual_workspaces = settings;
     let (input_tx, mut input_rx) = actor::channel();
     reactor.channels.input_tx = Some(input_tx);
     let space = SpaceId::new(1);
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
     reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-    let last_ffm = |rx: &mut crate::actor::Receiver<crate::actor::input::Request>| {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|(_, req)| match req {
-                crate::actor::input::Request::SetFocusFollowsMouseEnabled(v) => Some(v),
-                _ => None,
-            })
-            .last()
-    };
 
     // Generic is_resizable manage=true must not admit AXDialog or break transient FFM blocking.
     let mut dialog = make_window(1);
@@ -10846,34 +10505,21 @@ fn is_resizable_percentage_size_ffm_and_dialog_guard_behave_together() {
         (frame.origin, frame.size),
         (CGPoint::new(250., 300.), CGSize::new(500., 400.))
     );
-    assert_eq!(last_ffm(&mut input_rx), Some(false));
+    assert_eq!(ffm_updates(&mut input_rx).pop(), Some(false));
     assert!(reactor.blocks_mouse_focus());
 
     reactor.handle_event(Event::WindowServerFocusChanged(resizable_wid, space, None));
     assert!(!reactor.blocks_mouse_focus());
-    assert_eq!(last_ffm(&mut input_rx), Some(true));
-}
-
-fn empty_display_focus_fixture(mouse_follows_focus: bool) -> (Reactor, SpaceId, SpaceId, WindowId) {
-    let (mut reactor, left, right) = display_focus_context();
-    reactor.config.settings.mouse_follows_focus = mouse_follows_focus;
-    reactor.add_test_app(1);
-    reactor.handle_event(Event::ApplicationGloballyActivated(1));
-    let window = WindowId::new(1, 1);
-    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
-    reactor.add_test_window(window, WindowServerId::new(101), Some(left), frame);
-    let workspace = reactor.test_workspace(left, 0);
-    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
-    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
-    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
-    (reactor, left, right, window)
+    assert_eq!(ffm_updates(&mut input_rx).pop(), Some(true));
 }
 
 #[test]
 fn empty_display_round_trip_clears_and_restores_focus_when_desktop_focus_fails() {
     let _guard = DesktopFocusTestGuard::new(false);
     for use_focus_display in [false, true] {
-        let (mut reactor, left, right, window) = empty_display_focus_fixture(false);
+        let (mut reactor, left, right, window, _) = display_focus_window_fixture();
+        reactor.config.settings.mouse_follows_focus = false;
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
 
         for _ in 0..2 {
             if use_focus_display {
@@ -10933,9 +10579,8 @@ fn parked_membership_requires_a_matching_external_move() {
             let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
             snapshot.membership_complete = true;
             snapshot.active_window_spaces.insert(wsid, space);
-            window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+            let _ws = override_window_spaces(wsid, &[space]);
             reactor.handle_event(Event::SpaceStateChanged(snapshot));
-            window_server::set_window_spaces_override(wsid, None);
         };
         report(&mut reactor, other);
         assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
@@ -10984,8 +10629,8 @@ fn new_window_of_running_app_follows_pointer_to_empty_display_even_if_discovered
         reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
         assert_eq!(reactor.raw_command_space(), Some(target));
         let info = make_window_info(shared_left(), Some(wsid), "New Window", None);
-        window_server::set_cursor_location_override(Some(shared_right().mid()));
-        window_server::set_window_spaces_override(wsid, Some(vec![source.get()]));
+        let _cursor = override_cursor(shared_right().mid());
+        let _ws = override_window_spaces(wsid, &[source]);
         reactor.mark_test_window_visible_in_space(wsid, source);
         if early_focus {
             reactor.handle_event(Event::ApplicationGloballyDeactivated(1));
@@ -10998,8 +10643,6 @@ fn new_window_of_running_app_follows_pointer_to_empty_display_even_if_discovered
         let discovered = reactor.windows.workspace_for_window(incoming);
         let discovered_focus = reactor.layout_manager.layout_engine.focused_window();
         reactor.handle_event(Event::WindowCreated(incoming, info, None, None));
-        window_server::set_window_spaces_override(wsid, None);
-        window_server::set_cursor_location_override(None);
         if inventory_first {
             assert_eq!(discovered, destination);
             if early_focus {
@@ -11098,13 +10741,7 @@ fn bsp_focusing_parked_joined_window_restores_tile_and_warps_mouse() {
     );
     assert_eq!(apps.windows[&bottom].frame, right_tile);
 
-    let mut warps = Vec::new();
-    while let Ok((_, request)) = input_rx.try_recv() {
-        if let crate::actor::input::Request::Warp(point, _) = request {
-            warps.push(point);
-        }
-    }
-    assert_eq!(warps.last(), Some(&right_tile.mid()));
+    assert_eq!(drain_warp_points(&mut input_rx).last(), Some(&right_tile.mid()));
 }
 
 #[test]

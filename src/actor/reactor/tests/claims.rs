@@ -35,32 +35,6 @@ fn layout_updates(reactor: &mut Reactor, change: impl FnOnce(&mut Reactor)) -> u
     reactor.layout_calculations.len() - before
 }
 
-fn focus(
-    reactor: &mut Reactor,
-    window: WindowId,
-    space: SpaceId,
-) -> actor::Receiver<input::Request> {
-    let (input_tx, input_rx) = actor::channel();
-    reactor.channels.input_tx = Some(input_tx);
-    let _ = reactor
-        .main_window_tracker
-        .handle_event(&Event::ApplicationGloballyActivated(window.pid));
-    let _ = reactor
-        .main_window_tracker
-        .handle_event(&Event::WindowServerFocusChanged(window, space, None));
-    assert_eq!(reactor.main_window(), Some(window));
-    input_rx
-}
-
-fn ffm_updates(rx: &mut actor::Receiver<input::Request>) -> Vec<bool> {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .filter_map(|(_, request)| match request {
-            input::Request::SetFocusFollowsMouseEnabled(enabled) => Some(enabled),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn claim_detaches_without_destroying_and_release_restores_the_slot() {
     let (mut apps, mut reactor, space) = settled(3);
@@ -119,9 +93,8 @@ fn ownership_is_exclusive_idempotent_and_validated() {
     let (_, mut reactor, _) = settled(2);
     assert_eq!(reactor.claim_window(wid(1), OWNER, NONE), Ok(()));
     assert_eq!(reactor.claim_window(wid(1), OWNER, NONE), Ok(()));
-    let owned_elsewhere = Err("Window owned by another external manager");
-    assert_eq!(reactor.claim_window(wid(1), OTHER, NONE), owned_elsewhere);
-    assert_eq!(reactor.release_window(wid(1), OTHER), owned_elsewhere);
+    assert_eq!(reactor.claim_window(wid(1), OTHER, NONE), Err(OWNED_ELSEWHERE));
+    assert_eq!(reactor.release_window(wid(1), OTHER), Err(OWNED_ELSEWHERE));
     assert_eq!(
         reactor.claim_window(wid(1), OWNER, WindowClaimFlags::from_bits_retain(2)),
         Err("Unsupported window claim flags")
@@ -201,7 +174,9 @@ fn claim_cancels_drag_animation_and_pending_geometry() {
         None
     );
     assert!(
-        std::iter::from_fn(|| animation_rx.commands.try_recv().ok())
+        animation_rx
+            .commands
+            .try_iter()
             .any(|message| matches!(message, animation::Message::Stop(ids) if ids == [wid]))
     );
 
@@ -349,7 +324,15 @@ fn suppression_applies_only_while_the_flagged_claim_is_focused() {
     let (mut reactor, window, _, space, _, frame) = reactor_with_window_on_space1();
     let other = WindowId::new(window.pid, 2);
     reactor.add_test_window(other, WindowServerId::new(102), Some(space), frame);
-    let mut rx = focus(&mut reactor, window, space);
+    let (input_tx, mut rx) = actor::channel();
+    reactor.channels.input_tx = Some(input_tx);
+    let _ = reactor
+        .main_window_tracker
+        .handle_event(&Event::ApplicationGloballyActivated(window.pid));
+    let _ = reactor
+        .main_window_tracker
+        .handle_event(&Event::WindowServerFocusChanged(window, space, None));
+    assert_eq!(reactor.main_window(), Some(window));
 
     reactor.claim_window(other, OWNER, SUPPRESS).unwrap();
     assert!(

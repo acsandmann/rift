@@ -308,10 +308,12 @@ pub fn test_reactor() -> Reactor {
 pub fn test_reactor_with_workspace_settings(
     workspace_settings: &crate::common::config::VirtualWorkspaceSettings,
 ) -> Reactor {
-    Reactor::new_for_test(LayoutEngine::new(
+    let mut reactor = Reactor::new_for_test(LayoutEngine::new(
         workspace_settings,
         &crate::common::config::LayoutSettings::default(),
-    ))
+    ));
+    reactor.config.virtual_workspaces = workspace_settings.clone();
+    reactor
 }
 
 pub fn test_reactor_with_workspace_count(count: usize) -> Reactor {
