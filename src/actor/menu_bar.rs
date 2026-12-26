@@ -352,9 +352,6 @@ impl Menu {
                 Self::open_path_or_url("https://github.com/sponsors/acsandmann");
             }
             MenuAction::OpenSettings => self.open_settings(),
-            MenuAction::OpenConfig => {
-                Self::open_path_or_url(common::config::config_file());
-            }
             MenuAction::ReloadConfig => self.reload_config(),
             MenuAction::RefreshLayoutFiles => {
                 if let Some(icon) = &mut self.icon {

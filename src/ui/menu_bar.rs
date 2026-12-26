@@ -11,9 +11,9 @@ use cgs::ui::drawing::Canvas;
 use cgs::ui::image::Symbol;
 use cgs::ui::menu::{Menu, MenuItem, StatusItem};
 use cgs::ui::window::{OpenPanel, SavePanel};
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{AnyThread, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSCompositingOperation,
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont,
@@ -86,7 +86,6 @@ pub enum MenuAction {
     OpenDocumentation,
     OpenMatrix,
     OpenSponsor,
-    OpenConfig,
     OpenSettings,
     ReloadConfig,
     QuitRift,
@@ -245,23 +244,22 @@ impl MenuIcon {
 
         let shortcuts = MenuShortcuts::from_hotkeys(hotkeys);
         for workspace in workspaces {
-            let item = make_menu_item(
+            let index = workspace.index;
+            let native = self.menu_handler.add(
+                &self.workspace_submenu,
                 self.mtm,
                 &workspace_menu_title(workspace),
-                Some(MenuActionHandler::on_switch_workspace),
-                Some(&self.menu_handler),
+                move |h| h.emit(MenuAction::SwitchToWorkspace(index)),
             );
-            item.ns_menu_item().setTag(workspace.index as isize);
-            set_menu_item_checked(item.ns_menu_item(), workspace.is_active);
+            set_menu_item_checked(&native, workspace.is_active);
             set_menu_item_hotkey(
-                item.ns_menu_item(),
+                &native,
                 shortcuts
                     .switch_workspace_by_index
                     .get(&workspace.index)
                     .or_else(|| shortcuts.switch_workspace_by_name.get(&workspace.name)),
             );
-            let native = item.ns_menu_item().retain();
-            self.workspace_submenu.add(item);
+
             self.workspace_items.push(WorkspaceMenuItem {
                 identity: workspace.id.clone(),
                 index: workspace.index,
@@ -288,28 +286,28 @@ impl MenuIcon {
     }
 
     pub fn refresh_layout_library(&mut self) {
-        let files = layout_library_files_in(&self.layout_folder);
-        self.menu_handler
-            .set_layout_files(files.iter().map(|(_, path)| path.clone()).collect());
-
-        rebuild_restore_menu(
-            self.mtm,
-            &self.menu_handler,
-            &self.restore_workspace_menu,
-            &files,
-            MenuActionHandler::on_restore_master_file_workspace,
-            MenuActionHandler::on_restore_library_workspace,
-            MenuActionHandler::on_restore_workspace,
-        );
-        rebuild_restore_menu(
-            self.mtm,
-            &self.menu_handler,
-            &self.restore_space_menu,
-            &files,
-            MenuActionHandler::on_restore_master_file_space,
-            MenuActionHandler::on_restore_library_space,
-            MenuActionHandler::on_restore_space,
-        );
+        let files = Rc::new(layout_library_files_in(&self.layout_folder));
+        let handler = &self.menu_handler;
+        for (menu, scope) in [
+            (&self.restore_workspace_menu, RestoreScope::Workspace),
+            (&self.restore_space_menu, RestoreScope::Space),
+        ] {
+            menu.clear();
+            handler.add(menu, self.mtm, "Master Layout", move |h| h.restore_master(scope));
+            if !files.is_empty() {
+                menu.add_separator();
+                for (index, (name, _)) in files.iter().enumerate() {
+                    let files = files.clone();
+                    handler.add(menu, self.mtm, name, move |h| {
+                        h.restore_layout(Some(files[index].1.clone()), scope)
+                    });
+                }
+            }
+            menu.add_separator();
+            handler.add(menu, self.mtm, "Choose Layout File…", move |h| {
+                h.restore_layout(h.choose_layout_path(), scope)
+            });
+        }
     }
 
     pub fn update_status_icon(
@@ -350,13 +348,7 @@ impl MenuIcon {
         }
 
         if render_changed || self.rendered_binding_mode != binding_mode {
-            let mut layout = build_layout(&render_inputs, self.view.text_attrs.as_ref());
-            if let Some(line) = build_cached_text_line(binding_mode, self.view.text_attrs.as_ref())
-            {
-                let x = layout.size.width + SEPARATOR_SPACING;
-                layout.size.width = x + line.width;
-                layout.binding_mode = Some((x, line));
-            }
+            let layout = build_layout(&render_inputs, &self.view.text_attrs, binding_mode);
             self.rendered_binding_mode.clear();
             self.rendered_binding_mode.push_str(binding_mode);
             self.view.set_layout(layout);
@@ -862,22 +854,7 @@ impl MenuIconRenderKey {
                     .unwrap_or_default(),
                 window_frames: input
                     .show_windows
-                    .then(|| {
-                        input
-                            .workspace
-                            .windows
-                            .iter()
-                            .map(|window| {
-                                let frame = *window;
-                                [
-                                    frame.origin.x.to_bits(),
-                                    frame.origin.y.to_bits(),
-                                    frame.size.width.to_bits(),
-                                    frame.size.height.to_bits(),
-                                ]
-                            })
-                            .collect()
-                    })
+                    .then(|| input.workspace.windows.iter().map(frame_bits).collect())
                     .unwrap_or_default(),
             })
             .collect();
@@ -897,18 +874,11 @@ impl MenuIconRenderKey {
                     && (!input.show_windows || key.window_count == input.workspace.window_count)
                     && (!input.show_windows
                         || (key.window_frames.len() == input.workspace.windows.len()
-                            && key.window_frames.iter().zip(&input.workspace.windows).all(
-                                |(frame_key, window)| {
-                                    let frame = *window;
-                                    *frame_key
-                                        == [
-                                            frame.origin.x.to_bits(),
-                                            frame.origin.y.to_bits(),
-                                            frame.size.width.to_bits(),
-                                            frame.size.height.to_bits(),
-                                        ]
-                                },
-                            )))
+                            && key.window_frames.iter().copied().eq(input
+                                .workspace
+                                .windows
+                                .iter()
+                                .map(frame_bits))))
             })
     }
 }
@@ -967,7 +937,14 @@ fn layout_title(mode: &LayoutMode) -> &'static str {
     }
 }
 
-type MenuCallback = fn(&MenuActionHandler, Option<&NSMenuItem>);
+fn frame_bits(frame: &CGRect) -> [u64; 4] {
+    [
+        frame.origin.x.to_bits(),
+        frame.origin.y.to_bits(),
+        frame.size.width.to_bits(),
+        frame.size.height.to_bits(),
+    ]
+}
 
 fn make_menu(mtm: MainThreadMarker, title: &str) -> Rc<Menu> {
     let menu = Menu::new(&Ui::new(mtm));
@@ -975,32 +952,20 @@ fn make_menu(mtm: MainThreadMarker, title: &str) -> Rc<Menu> {
     Rc::new(menu)
 }
 
-fn make_menu_item(
-    mtm: MainThreadMarker,
-    title: &str,
-    action: Option<MenuCallback>,
-    target: Option<&Rc<MenuActionHandler>>,
-) -> MenuItem {
-    let item = MenuItem::new(&Ui::new(mtm), title);
-    if let (Some(action), Some(target)) = (action, target) {
-        let target = target.clone();
-        item.on_activate(move |sender| action(&target, Some(sender)))
-    } else {
-        item
+impl MenuActionHandler {
+    fn add(
+        self: &Rc<Self>,
+        menu: &Menu,
+        mtm: MainThreadMarker,
+        title: &str,
+        action: impl Fn(&Self) + 'static,
+    ) -> Retained<NSMenuItem> {
+        let handler = self.clone();
+        let item = MenuItem::new(&Ui::new(mtm), title).on_activate(move |_| action(&handler));
+        let native = item.ns_menu_item().retain();
+        menu.add(item);
+        native
     }
-}
-
-fn add_action_item(
-    menu: &Menu,
-    mtm: MainThreadMarker,
-    handler: &Rc<MenuActionHandler>,
-    title: &str,
-    action: MenuCallback,
-) -> Retained<NSMenuItem> {
-    let item = make_menu_item(mtm, title, Some(action), Some(handler));
-    let native = item.ns_menu_item().retain();
-    menu.add(item);
-    native
 }
 
 fn add_submenu(
@@ -1014,8 +979,6 @@ fn add_submenu(
     menu.add(item);
     (native, submenu)
 }
-
-fn add_separator(menu: &Menu) { menu.add_separator(); }
 
 fn set_menu_item_checked(item: &NSMenuItem, checked: bool) {
     let state = if checked {
@@ -1042,30 +1005,6 @@ fn workspace_menu_title(workspace: &Workspace) -> String {
     } else {
         format!("{} ({})", workspace.name, workspace.index + 1)
     }
-}
-
-fn rebuild_restore_menu(
-    mtm: MainThreadMarker,
-    handler: &Rc<MenuActionHandler>,
-    menu: &Menu,
-    files: &[(String, PathBuf)],
-    master_action: MenuCallback,
-    library_action: MenuCallback,
-    picker_action: MenuCallback,
-) {
-    menu.clear();
-    add_action_item(menu, mtm, handler, "Master Layout", master_action);
-
-    if !files.is_empty() {
-        add_separator(menu);
-        for (index, (name, _)) in files.iter().enumerate() {
-            let item = add_action_item(menu, mtm, handler, name, library_action);
-            item.setTag(index as isize);
-        }
-    }
-
-    add_separator(menu);
-    add_action_item(menu, mtm, handler, "Choose Layout File…", picker_action);
 }
 
 fn layout_file_title(path: &Path) -> Option<String> {
@@ -1115,136 +1054,93 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     // Focus-follows-mouse must stand down while this menu tracks, or the
     // pointer raises whatever window sits underneath and dismisses it.
     let reactor = handler.reactor_tx.clone();
+    let pid = std::process::id() as i32;
     let menu = Rc::new(Menu::new(&Ui::new(mtm)).on_tracking(move |open| {
         reactor.send(if open {
-            ReactorEvent::MenuOpened(own_pid())
+            ReactorEvent::MenuOpened(pid)
         } else {
-            ReactorEvent::MenuClosed(own_pid())
+            ReactorEvent::MenuClosed(pid)
         });
     }));
     menu.ns_menu().setTitle(&NSString::from_str("Rift"));
 
-    let tiling_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Tiling",
-        MenuActionHandler::on_toggle_space_activation,
-    );
+    let tiling_item = handler.add(&menu, mtm, "Tiling", |h| {
+        h.emit(MenuAction::ToggleSpaceActivated)
+    });
     set_menu_item_checked(&tiling_item, false);
-    add_separator(&menu);
+    menu.add_separator();
 
     let (workspace_item, workspace_submenu) = add_submenu(&menu, mtm, "Workspace");
-    let next_workspace_item = add_action_item(
-        &workspace_submenu,
-        mtm,
-        handler,
-        "Next Workspace",
-        MenuActionHandler::on_next_workspace,
-    );
-    let prev_workspace_item = add_action_item(
-        &workspace_submenu,
-        mtm,
-        handler,
-        "Previous Workspace",
-        MenuActionHandler::on_prev_workspace,
-    );
-    add_separator(&workspace_submenu);
+    let next_workspace_item = handler.add(&workspace_submenu, mtm, "Next Workspace", |h| {
+        h.emit(MenuAction::NextWorkspace)
+    });
+    let prev_workspace_item = handler.add(&workspace_submenu, mtm, "Previous Workspace", |h| {
+        h.emit(MenuAction::PrevWorkspace)
+    });
+    workspace_submenu.add_separator();
     workspace_item.setEnabled(false);
 
     let (_, layout_submenu) = add_submenu(&menu, mtm, "Layout");
-    let mut layout_items = Vec::with_capacity(5);
-    for mode in [
+    let modes = [
         LayoutMode::Traditional,
         LayoutMode::Bsp,
         LayoutMode::Floating,
         LayoutMode::Stack,
         LayoutMode::MasterStack,
         LayoutMode::Scrolling,
-    ] {
-        let action = match mode {
-            LayoutMode::Traditional => MenuActionHandler::on_set_layout_traditional,
-            LayoutMode::Bsp => MenuActionHandler::on_set_layout_bsp,
-            LayoutMode::Floating => MenuActionHandler::on_set_layout_floating,
-            LayoutMode::Stack => MenuActionHandler::on_set_layout_stack,
-            LayoutMode::MasterStack => MenuActionHandler::on_set_layout_master_stack,
-            LayoutMode::Scrolling => MenuActionHandler::on_set_layout_scrolling,
-        };
-        let item = add_action_item(&layout_submenu, mtm, handler, layout_title(&mode), action);
+    ];
+    let mut layout_items = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let item = handler.add(&layout_submenu, mtm, layout_title(&mode), move |h| {
+            h.emit(MenuAction::SetLayout(mode))
+        });
         set_menu_item_checked(&item, false);
         layout_items.push((mode, item));
     }
 
     let (_, saved_layouts_menu) = add_submenu(&menu, mtm, "Saved Layouts");
-    add_action_item(
+    handler.add(&saved_layouts_menu, mtm, "Save Layout As…", |h| {
+        if let Some(path) = h.choose_save_path() {
+            h.emit(MenuAction::SaveLayout(path));
+        }
+    });
+    handler.add(&saved_layouts_menu, mtm, "Update Master Layout", |h| {
+        h.emit(MenuAction::SaveMasterFile)
+    });
+    handler.add(
         &saved_layouts_menu,
         mtm,
-        handler,
-        "Save Layout As…",
-        MenuActionHandler::on_save_layout,
-    );
-    add_action_item(
-        &saved_layouts_menu,
-        mtm,
-        handler,
-        "Update Master Layout",
-        MenuActionHandler::on_save_master_file,
-    );
-    add_action_item(
-        &saved_layouts_menu,
-        mtm,
-        handler,
         "Restore Master Layout on All Displays",
-        MenuActionHandler::on_restore_master_file_displays,
+        |h| h.restore_master(RestoreScope::Displays),
     );
-    add_separator(&saved_layouts_menu);
+    saved_layouts_menu.add_separator();
     let (_, restore_workspace_menu) = add_submenu(&saved_layouts_menu, mtm, "Restore Workspace");
     let (_, restore_space_menu) = add_submenu(&saved_layouts_menu, mtm, "Restore Space");
 
-    add_separator(&menu);
-    let reload_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Reload Config",
-        MenuActionHandler::on_reload_config,
-    );
-    let settings_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Settings…",
-        MenuActionHandler::on_open_settings,
-    );
+    menu.add_separator();
+    let reload_item =
+        handler.add(&menu, mtm, "Reload Config", |h| h.emit(MenuAction::ReloadConfig));
+    let settings_item =
+        handler.add(&menu, mtm, "Settings…", |h| h.emit(MenuAction::OpenSettings));
     settings_item.setKeyEquivalent(&NSString::from_str(","));
     settings_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
 
-    add_separator(&menu);
+    menu.add_separator();
     let (_, help_menu) = add_submenu(&menu, mtm, "Help");
-    for (title, action) in [
-        (
-            "Documentation",
-            MenuActionHandler::on_open_documentation as MenuCallback,
-        ),
-        ("GitHub", MenuActionHandler::on_open_github),
-        ("Matrix", MenuActionHandler::on_open_matrix),
-    ] {
-        add_action_item(&help_menu, mtm, handler, title, action);
-    }
+    handler.add(&help_menu, mtm, "Documentation", |h| {
+        h.emit(MenuAction::OpenDocumentation)
+    });
+    handler.add(&help_menu, mtm, "GitHub", |h| h.emit(MenuAction::OpenGitHub));
+    handler.add(&help_menu, mtm, "Matrix", |h| h.emit(MenuAction::OpenMatrix));
 
-    add_separator(&menu);
-    let sponsor_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Sponsor Rift on GitHub",
-        MenuActionHandler::on_open_sponsor,
-    );
+    menu.add_separator();
+    let sponsor_item = handler.add(&menu, mtm, "Sponsor Rift on GitHub", |h| {
+        h.emit(MenuAction::OpenSponsor)
+    });
     sponsor_item.setSubtitle(Some(&NSString::from_str("help fund continued development")));
 
-    add_separator(&menu);
-    let quit_item =
-        add_action_item(&menu, mtm, handler, "Quit Rift", MenuActionHandler::on_quit_rift);
+    menu.add_separator();
+    let quit_item = handler.add(&menu, mtm, "Quit Rift", |h| h.emit(MenuAction::QuitRift));
 
     BuiltStatusMenu {
         menu,
@@ -1278,42 +1174,34 @@ impl MenuShortcuts {
 
         for (hotkey, command) in hotkeys {
             match command {
-                WmCommand::Wm(WmCmd::ToggleSpaceActivated) => {
+                WmCommand::Wm(WmCmd::ToggleSpaceActivated)
+                | WmCommand::ReactorCommand(ReactorTopCommand::Reactor(
+                    ReactorCommand::ToggleSpaceActivated,
+                )) => {
                     out.toggle_space_activation.get_or_insert_with(|| hotkey.clone());
                 }
-                WmCommand::Wm(WmCmd::NextWorkspace) => {
+                WmCommand::Wm(WmCmd::NextWorkspace)
+                | WmCommand::ReactorCommand(ReactorTopCommand::Layout(
+                    LayoutCommand::NextWorkspace(_),
+                )) => {
                     out.next_workspace.get_or_insert_with(|| hotkey.clone());
                 }
-                WmCommand::Wm(WmCmd::PrevWorkspace) => {
+                WmCommand::Wm(WmCmd::PrevWorkspace)
+                | WmCommand::ReactorCommand(ReactorTopCommand::Layout(
+                    LayoutCommand::PrevWorkspace(_),
+                )) => {
                     out.prev_workspace.get_or_insert_with(|| hotkey.clone());
                 }
-                WmCommand::Wm(WmCmd::SwitchToWorkspace(WorkspaceSelector::Index(i))) => {
+                WmCommand::Wm(WmCmd::SwitchToWorkspace(WorkspaceSelector::Index(i)))
+                | WmCommand::ReactorCommand(ReactorTopCommand::Layout(
+                    LayoutCommand::SwitchToWorkspace(i),
+                )) => {
                     out.switch_workspace_by_index.entry(*i).or_insert_with(|| hotkey.clone());
                 }
                 WmCommand::Wm(WmCmd::SwitchToWorkspace(WorkspaceSelector::Name(name))) => {
                     out.switch_workspace_by_name
                         .entry(name.clone())
                         .or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Reactor(
-                    ReactorCommand::ToggleSpaceActivated,
-                )) => {
-                    out.toggle_space_activation.get_or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Layout(
-                    LayoutCommand::NextWorkspace(_),
-                )) => {
-                    out.next_workspace.get_or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Layout(
-                    LayoutCommand::PrevWorkspace(_),
-                )) => {
-                    out.prev_workspace.get_or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Layout(
-                    LayoutCommand::SwitchToWorkspace(i),
-                )) => {
-                    out.switch_workspace_by_index.entry(*i).or_insert_with(|| hotkey.clone());
                 }
                 WmCommand::ReactorCommand(ReactorTopCommand::Reactor(
                     ReactorCommand::SaveAndExit,
@@ -1401,12 +1289,9 @@ fn menu_hotkey_to_key_equivalent(hotkey: &Hotkey) -> Option<(&'static str, NSEve
     Some((key, flags))
 }
 
-fn own_pid() -> i32 { std::process::id() as i32 }
-
 struct MenuActionHandler {
     action_tx: UnboundedSender<MenuAction>,
     reactor_tx: ReactorSender,
-    layout_files: RefCell<Vec<PathBuf>>,
     layout_folder: RefCell<PathBuf>,
 }
 
@@ -1415,21 +1300,13 @@ impl MenuActionHandler {
         Rc::new(Self {
             action_tx,
             reactor_tx,
-            layout_files: RefCell::new(Vec::new()),
             layout_folder: RefCell::new(PathBuf::new()),
         })
     }
 
     fn emit(&self, action: MenuAction) { let _ = self.action_tx.send(action); }
 
-    fn set_layout_files(&self, paths: Vec<PathBuf>) { *self.layout_files.borrow_mut() = paths; }
-
     fn set_layout_folder(&self, path: PathBuf) { *self.layout_folder.borrow_mut() = path; }
-
-    fn layout_file_for_item(&self, item: Option<&NSMenuItem>) -> Option<PathBuf> {
-        let index = usize::try_from(item?.tag()).ok()?;
-        self.layout_files.borrow().get(index).cloned()
-    }
 
     fn set_default_layout_directory(&self, panel: &NSSavePanel) {
         let directory = self.layout_folder.borrow();
@@ -1440,11 +1317,19 @@ impl MenuActionHandler {
         }
     }
 
-    #[allow(deprecated)]
     fn restrict_to_layout_files(panel: &NSSavePanel) {
-        let extension = NSString::from_str("ron");
-        let extensions = NSArray::from_slice(&[&*extension]);
-        panel.setAllowedFileTypes(Some(&extensions));
+        #[link(name = "UniformTypeIdentifiers", kind = "framework")]
+        unsafe extern "C" {}
+        // SAFETY: UTType returns an autoreleased type for the extension and
+        // NSSavePanel accepts an NSArray<UTType *> on the main thread.
+        unsafe {
+            let extension = NSString::from_str("ron");
+            let ron: Retained<AnyObject> = objc2::msg_send![
+                objc2::class!(UTType), typeWithFilenameExtension: &*extension
+            ];
+            let types = NSArray::from_slice(&[&*ron]);
+            let _: () = objc2::msg_send![panel, setAllowedContentTypes: &*types];
+        }
         panel.setAllowsOtherFileTypes(false);
     }
 
@@ -1480,141 +1365,22 @@ impl MenuActionHandler {
             }
         }
     }
-}
 
-impl MenuActionHandler {
-    fn on_set_layout_traditional(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Traditional));
-    }
-
-    fn on_set_layout_bsp(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Bsp));
-    }
-
-    fn on_set_layout_floating(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Floating));
-    }
-
-    fn on_set_layout_stack(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Stack));
-    }
-
-    fn on_set_layout_master_stack(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::MasterStack));
-    }
-
-    fn on_set_layout_scrolling(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Scrolling));
-    }
-
-    fn on_toggle_space_activation(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::ToggleSpaceActivated);
-    }
-
-    fn on_next_workspace(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::NextWorkspace);
-    }
-
-    fn on_prev_workspace(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::PrevWorkspace);
-    }
-
-    fn on_switch_workspace(&self, sender: Option<&NSMenuItem>) {
-        if let Some(sender) = sender {
-            let tag = sender.tag();
-            if tag >= 0 {
-                self.emit(MenuAction::SwitchToWorkspace(tag as usize));
-            }
-        }
-    }
-
-    fn on_restore_workspace(&self, _sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.choose_layout_path().and_then(Self::validate_layout_path) {
-            self.emit(MenuAction::RestoreLayout {
-                path,
-                scope: RestoreScope::Workspace,
-                source: RestoreSource::SavedActiveSpace,
-            });
-        }
-    }
-
-    fn on_restore_library_workspace(&self, sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.layout_file_for_item(sender).and_then(Self::validate_layout_path) {
-            self.emit(MenuAction::RestoreLayout {
-                path,
-                scope: RestoreScope::Workspace,
-                source: RestoreSource::SavedActiveSpace,
-            });
-        }
-    }
-
-    fn on_save_layout(&self, _sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.choose_save_path() {
-            self.emit(MenuAction::SaveLayout(path));
-        }
-    }
-
-    fn on_save_master_file(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SaveMasterFile);
-    }
-
-    fn on_restore_master_file_displays(&self, _sender: Option<&NSMenuItem>) {
+    fn restore_master(&self, scope: RestoreScope) {
         if Self::validate_layout_path(restore_file()).is_some() {
-            self.emit(MenuAction::RestoreMasterFile(RestoreScope::Displays));
+            self.emit(MenuAction::RestoreMasterFile(scope));
         }
     }
 
-    fn on_restore_master_file_workspace(&self, _sender: Option<&NSMenuItem>) {
-        if Self::validate_layout_path(restore_file()).is_some() {
-            self.emit(MenuAction::RestoreMasterFile(RestoreScope::Workspace));
-        }
-    }
-
-    fn on_restore_master_file_space(&self, _sender: Option<&NSMenuItem>) {
-        if Self::validate_layout_path(restore_file()).is_some() {
-            self.emit(MenuAction::RestoreMasterFile(RestoreScope::Space));
-        }
-    }
-
-    fn on_restore_space(&self, _sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.choose_layout_path().and_then(Self::validate_layout_path) {
+    fn restore_layout(&self, path: Option<PathBuf>, scope: RestoreScope) {
+        if let Some(path) = path.and_then(Self::validate_layout_path) {
             self.emit(MenuAction::RestoreLayout {
                 path,
-                scope: RestoreScope::Space,
+                scope,
                 source: RestoreSource::SavedActiveSpace,
             });
         }
     }
-
-    fn on_restore_library_space(&self, sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.layout_file_for_item(sender).and_then(Self::validate_layout_path) {
-            self.emit(MenuAction::RestoreLayout {
-                path,
-                scope: RestoreScope::Space,
-                source: RestoreSource::SavedActiveSpace,
-            });
-        }
-    }
-
-    fn on_open_settings(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::OpenSettings);
-    }
-
-    fn on_open_documentation(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::OpenDocumentation);
-    }
-
-    fn on_open_github(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenGitHub); }
-
-    fn on_open_matrix(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenMatrix); }
-
-    fn on_open_sponsor(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenSponsor); }
-
-    fn on_reload_config(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::ReloadConfig);
-    }
-
-    fn on_quit_rift(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::QuitRift); }
 }
 
 #[cfg(test)]
@@ -1748,7 +1514,7 @@ mod layout_library_tests {
                 ..Default::default()
             };
             let inputs = render_inputs(&displays, &settings);
-            let layout = build_layout(&inputs, &attrs);
+            let layout = build_layout(&inputs, &attrs, "");
             let cells = &layout.workspaces;
             assert_eq!(cells.len(), 4);
             assert_eq!(cells[0].fill_alpha, 1.0);
@@ -1774,10 +1540,10 @@ mod layout_library_tests {
             ]);
             assert_eq!(cells[0].bg_rect.origin.x, inset);
             assert_eq!(cells[3].bg_rect.max().x + inset, layout.size.width);
-            let single = build_layout(&render_inputs(&displays[..1], &settings), &attrs);
+            let single = build_layout(&render_inputs(&displays[..1], &settings), &attrs, "");
             assert!(single.separators.is_empty());
             assert!(single.separator_line.is_none());
-            assert_eq!(build_layout(&[], &attrs).size.width, 0.0);
+            assert_eq!(build_layout(&[], &attrs, "").size.width, 0.0);
         }
     }
 
@@ -1815,7 +1581,7 @@ mod layout_library_tests {
         assert!(labels(&displays, &settings).iter().all(String::is_empty));
         let inputs = render_inputs(&displays, &settings);
         let attrs = build_text_attrs(&NSFont::systemFontOfSize(12.0));
-        let layout = build_layout(&inputs, &attrs);
+        let layout = build_layout(&inputs, &attrs, "");
         assert!(layout.workspaces[1].fullscreen_brackets);
         assert_eq!(
             layout.workspaces.iter().filter(|w| w.fullscreen_brackets).count(),
@@ -1825,7 +1591,7 @@ mod layout_library_tests {
         settings.show_fullscreen_indicator = false;
         let inputs = render_inputs(&displays, &settings);
         assert!(!key.matches_inputs(&inputs));
-        let plain = build_layout(&inputs, &attrs);
+        let plain = build_layout(&inputs, &attrs, "");
         assert!(plain.workspaces.iter().all(|w| !w.fullscreen_brackets));
         assert!(layout.size.width > plain.size.width);
     }
@@ -2010,17 +1776,14 @@ impl MenuBarPreview {
             let title = status_title(displays, settings.show_fullscreen_indicator, binding_mode);
             return title_layout(&title);
         }
-        let mut layout = build_layout(&render_inputs(displays, settings), &self.view.text_attrs);
-        if let Some(line) = build_cached_text_line(binding_mode, &self.view.text_attrs) {
-            let x = layout.size.width + SEPARATOR_SPACING;
-            layout.size.width = x + line.width;
-            layout.binding_mode = Some((x, line));
-        }
-        layout
+        build_layout(
+            &render_inputs(displays, settings),
+            &self.view.text_attrs,
+            binding_mode,
+        )
     }
 
     /// Render one example with the same drawing path as the menu bar indicator.
-    #[allow(deprecated)]
     pub fn choice_image(
         &self,
         style: WorkspaceDisplayStyle,
@@ -2046,18 +1809,14 @@ impl MenuBarPreview {
         }];
         let layout = self.layout(&displays, &settings);
         let size = CGSize::new(layout.size.width.max(1.0), 20.0);
-        let image = NSImage::initWithSize(NSImage::alloc(), size);
-        image.lockFocus();
-        if let Some(context) = NSGraphicsContext::currentContext() {
-            draw_menu_icon(
-                context.CGContext().as_ref(),
-                CGRect::new(CGPoint::ZERO, size),
-                &layout,
-                false,
-            );
-        }
-        image.unlockFocus();
-        image
+        let handler = RcBlock::new(move |bounds: CGRect| {
+            let Some(context) = NSGraphicsContext::currentContext() else {
+                return Bool::NO;
+            };
+            draw_menu_icon(&context.CGContext(), bounds, &layout, false);
+            Bool::YES
+        });
+        NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler)
     }
 
     pub fn width(&self) -> f64 { self.view.layout.borrow().size.width }
@@ -2086,6 +1845,7 @@ fn label_cell_width(text_width: f64) -> f64 {
 fn build_layout(
     inputs: &[WorkspaceRenderInput<'_>],
     text_attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+    binding_mode: &str,
 ) -> MenuIconLayout {
     let count = inputs.len();
     let mut workspaces = Vec::with_capacity(count);
@@ -2151,25 +1911,15 @@ fn build_layout(
         };
 
         let windows = if input.show_windows && !workspace.windows.is_empty() {
-            let layout = compute_window_layout_metrics(
-                &workspace.windows,
-                bg_rect,
-                CONTENT_INSET,
-                1.0,
-                None,
-            );
-            if let Some(layout) = layout {
-                const MIN_TILE_SIZE: f64 = 2.0;
-                const WIN_GAP: f64 = 0.75;
-                let mut rects = Vec::with_capacity(workspace.windows.len());
-                for window in workspace.windows.iter().rev() {
-                    let rect = layout.rect_for(window, MIN_TILE_SIZE, WIN_GAP);
-                    rects.push(rect);
-                }
-                rects
-            } else {
-                Vec::new()
-            }
+            const MIN_TILE_SIZE: f64 = 2.0;
+            const WIN_GAP: f64 = 0.75;
+            let layout = compute_window_layout_metrics(&workspace.windows, bg_rect, CONTENT_INSET);
+            workspace
+                .windows
+                .iter()
+                .rev()
+                .map(|window| layout.rect_for(window, MIN_TILE_SIZE, WIN_GAP))
+                .collect()
         } else {
             Vec::new()
         };
@@ -2183,11 +1933,16 @@ fn build_layout(
         });
     }
 
+    let binding_mode = build_cached_text_line(binding_mode, text_attrs).map(|line| {
+        let x = width + SEPARATOR_SPACING;
+        width = x + line.width;
+        (x, line)
+    });
     MenuIconLayout {
         workspaces,
         separators,
         separator_line,
-        binding_mode: None,
+        binding_mode,
         size: CGSize::new(width, height),
     }
 }
@@ -2250,12 +2005,9 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
             },
         );
         if is_label {
-            foreground.setStroke();
             unsafe {
                 CGContext::begin_transparency_layer(Some(cg), None);
             }
-        } else {
-            foreground.setStroke();
         }
         let rect = workspace.bg_rect;
         let bg_y = rect.origin.y + y_offset;
@@ -2269,9 +2021,10 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
                 rect.size.height,
                 corner_radius,
             );
-            foreground.colorWithAlphaComponent(workspace.fill_alpha).setFill();
             if is_label {
                 foreground.setFill();
+            } else {
+                foreground.colorWithAlphaComponent(workspace.fill_alpha).setFill();
             }
             CGContext::fill_path(Some(cg));
         }
