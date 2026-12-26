@@ -10794,6 +10794,39 @@ fn toggle_focus_floating_recovers_after_workspace_switch() {
 }
 
 #[test]
+fn stale_focus_on_empty_source_does_not_reverse_workspace_transfer() {
+    let (mut apps, mut reactor, a, b) = two_displays(shared_settings());
+    let window = WindowId::new(1, 1);
+    for (source, target, index) in [(a, b, 1), (b, a, 0)] {
+        reactor.handle_event(Event::Command(Command::Reactor(
+            ReactorCommand::MoveWorkspaceToDisplay {
+                selector: DisplaySelector::Index(index),
+                wrap_around: false,
+            },
+        )));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.assigned_space_for_window_id(window), Some(target));
+        assert_eq!(reactor.raw_command_space(), Some(target));
+        if source == a {
+            reactor.handle_event(Event::WindowServerFocusChanged(window, source, None));
+            assert_eq!(reactor.raw_command_space(), Some(target), "window event first");
+        }
+        let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+        snapshot.command_space = Some(source);
+        snapshot.menu_bar_space = Some(source);
+        reactor.handle_event(Event::SpaceStateChanged(snapshot));
+        assert_eq!(reactor.raw_command_space(), Some(target), "stale snapshot");
+        reactor.handle_event(Event::WindowServerFocusChanged(window, source, None));
+        assert_eq!(reactor.raw_command_space(), Some(target), "stale source focus");
+        assert!(reactor.main_window_tracker.native_focus_at(window, Some(target)));
+        reactor.handle_event(Event::WindowServerFocusChanged(window, target, None));
+        assert_eq!(reactor.raw_command_space(), Some(target));
+    }
+    reactor.handle_event(Event::FocusInput);
+    assert_eq!(reactor.transfer_destination(b, window), None);
+}
+
+#[test]
 fn display_change_resizes_hidden_scrolling_tiles_before_reveal() {
     let (mut apps, mut reactor) = test_context_with_workspace_count(2);
     let space = SpaceId::new(1);

@@ -1563,6 +1563,12 @@ impl Reactor {
         {
             return Ok(());
         }
+        let mut event = event;
+        if let Event::WindowServerFocusChanged(window, reported, _) = &mut event
+            && let Some(dest) = self.transfer_destination(*reported, *window)
+        {
+            *reported = dest;
+        }
         let previous_native_focus = self.main_window_tracker.window_server_focus();
         let raised_window = self.main_window_tracker.handle_event(&event);
         match event {
@@ -2695,6 +2701,7 @@ impl Reactor {
                     self.cancel_focus();
                     self.workspace_switch_manager
                         .start_workspace_switch(target_space, WorkspaceSwitchOrigin::Manual);
+                    self.remember_transfer(source_space, target_space);
                     changes.move_between(source_space, target_space, Presentation::WorkspaceSwitch);
                     changes.workspace_changed(source_space);
                     changes.workspace_changed(target_space);
@@ -3510,6 +3517,14 @@ impl Reactor {
             for app in self.apps.values_mut() {
                 app.handle.set_topology_authority(&self.topology_guard, space_state.revision);
             }
+        }
+        if !space_state.display_set_changed
+            && let Some(source) = space_state.command_space
+            && let Some(window) = self.main_window()
+            && let Some(dest) = self.transfer_destination(source, window)
+            && space_state.active_spaces.contains(&dest)
+        {
+            space_state.command_space = Some(dest);
         }
         let ForwardedSpaceState {
             screens,

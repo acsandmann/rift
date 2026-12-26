@@ -120,6 +120,7 @@ struct Stacking {
 #[derive(Default)]
 pub(super) struct FocusState {
     latest: Option<FocusIntent>,
+    transfer: Option<(SpaceId, SpaceId, Instant)>,
     generation: u64,
     stacking: Option<Stacking>,
     warp: Option<FocusAuthority>,
@@ -348,7 +349,35 @@ impl Reactor {
         self.focus.cancel();
     }
 
+    pub(super) fn remember_transfer(&mut self, source: SpaceId, target: SpaceId) {
+        self.focus.transfer = Some((source, target, Instant::now() + FOCUS_LIFETIME));
+    }
+
+    // WindowServer and display snapshots can report the old active display in
+    // either order. Only protect the still-selected window over an empty source.
+    pub(super) fn transfer_destination(
+        &self,
+        reported: SpaceId,
+        window: WindowId,
+    ) -> Option<SpaceId> {
+        let (source, target, deadline) = self.focus.transfer?;
+        if reported != source
+            || self.raw_command_space() != Some(target)
+            || Instant::now() >= deadline
+            || self.is_in_drag()
+        {
+            return None;
+        }
+        let engine = &self.layout_manager.layout_engine;
+        let old = engine.workspaces().active_workspace(source)?;
+        (engine.focused_window() == Some(window)
+            && self.assigned_space_for_window_id(window) == Some(target)
+            && !self.windows.workspace_has_active_window(old))
+        .then_some(target)
+    }
+
     pub(super) fn focus_input(&mut self) {
+        self.focus.transfer = None;
         self.cancel_focus();
         self.focus.superseded.clear();
     }
