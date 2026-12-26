@@ -134,7 +134,11 @@ impl StackLine {
                 // A full snapshot replaces older geometry for the same space. Preserve
                 // lifecycle, click and config events as ordering barriers.
                 if let (
-                    Event::GroupsUpdated { space_id: space, reorder: prev_reorder, .. },
+                    Event::GroupsUpdated {
+                        space_id: space,
+                        reorder: prev_reorder,
+                        ..
+                    },
                     Event::GroupsUpdated { space_id, reorder, .. },
                 ) = (&cur.1, &mut next.1)
                     && space == space_id

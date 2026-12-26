@@ -507,19 +507,39 @@ mod tests {
         let app = Some(ns_string!("com.example.app"));
         let login = Some(ns_string!("com.apple.loginwindow"));
         assert!(should_leave_session_inactive_after_non_login_activation(
-            true, 42, app, Some(42), app
+            true,
+            42,
+            app,
+            Some(42),
+            app
         ));
         assert!(!should_leave_session_inactive_after_non_login_activation(
-            false, 42, app, Some(42), app
+            false,
+            42,
+            app,
+            Some(42),
+            app
         ));
         assert!(!should_leave_session_inactive_after_non_login_activation(
-            true, 42, login, Some(42), app
+            true,
+            42,
+            login,
+            Some(42),
+            app
         ));
         assert!(!should_leave_session_inactive_after_non_login_activation(
-            true, 42, app, Some(42), login
+            true,
+            42,
+            app,
+            Some(42),
+            login
         ));
         assert!(!should_leave_session_inactive_after_non_login_activation(
-            true, 42, app, Some(99), app
+            true,
+            42,
+            app,
+            Some(99),
+            app
         ));
         assert!(!should_leave_session_inactive_after_non_login_activation(
             true, 42, app, None, None

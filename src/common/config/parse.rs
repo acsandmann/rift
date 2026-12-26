@@ -122,13 +122,12 @@ impl Config {
         let (unknown, expected) = rest.split_once('`')?;
         let unknown = unknown.to_lowercase();
         let rank = |name: &str| Self::levenshtein(&unknown, &name.to_lowercase());
-        let best =
-            expected
-                .split('`')
-                .skip(1)
-                .step_by(2)
-                .min_by_key(|name| rank(name))
-                .or_else(|| WmCmd::VARIANTS.iter().copied().min_by_key(|name| rank(name)))?;
+        let best = expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .min_by_key(|name| rank(name))
+            .or_else(|| WmCmd::VARIANTS.iter().copied().min_by_key(|name| rank(name)))?;
         let distance = rank(best);
         (distance <= std::cmp::max(3, best.len() / 2)).then_some(best)
     }
