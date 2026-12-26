@@ -21,6 +21,12 @@ impl Sender {
         .map_err(|_| "Config actor unavailable".to_string())?;
         result.recv().map_err(|_| "Config actor stopped before replying".to_string())?
     }
+
+    pub fn request_reload_config(&self) {
+        if self.try_send(Event::ReloadConfig).is_err() {
+            tracing::error!("Failed to reload config: Config actor unavailable");
+        }
+    }
 }
 
 /// A typed mutation of a source candidate; ConfigActor owns validation and persistence.
@@ -44,6 +50,7 @@ pub enum Event {
         response: SnapshotResponse,
     },
     QueryConfig(SyncSender<Config>),
+    ReloadConfig,
     ApplyConfig {
         cmd: ConfigCommand,
         response: SyncSender<Result<(), String>>,
@@ -132,6 +139,11 @@ impl ConfigActor {
                 }
                 Event::QueryConfig(resp) => {
                     let _ = resp.send(self.config.clone());
+                }
+                Event::ReloadConfig => {
+                    if let Err(error) = self.handle_config_command(ConfigCommand::ReloadConfig) {
+                        tracing::error!("Failed to reload config: {error}");
+                    }
                 }
                 Event::ApplyConfig { cmd, response } => {
                     let res = self.handle_config_command(cmd);

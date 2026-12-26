@@ -2483,13 +2483,14 @@ fn hidden_window_can_move_to_another_native_space_without_staying_pinned_to_old_
     assert!(reactor.set_test_active_workspace(space1, visible_workspace));
     assert_eq!(reactor.hidden_assigned_space_for_window_id(wid), Some(space1));
 
-    let _ws = override_window_spaces(wsid, &[space2]);
+    let ws = override_window_spaces(wsid, &[space2]);
     window_server_appeared(&mut reactor, wsid, space2, SpaceEventKind::User);
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space1));
     let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
     snapshot.membership_complete = true;
     snapshot.active_window_spaces.insert(wsid, space2);
     reactor.handle_event(Event::SpaceStateChanged(snapshot));
+    drop(ws);
 
     assert_eq!(reactor.windows.window_server_space(wsid), Some(space2));
     assert_eq!(reactor.assigned_space_for_window_id(wid), Some(space2));

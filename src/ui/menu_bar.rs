@@ -1324,11 +1324,13 @@ impl MenuActionHandler {
         // NSSavePanel accepts an NSArray<UTType *> on the main thread.
         unsafe {
             let extension = NSString::from_str("ron");
-            let ron: Retained<AnyObject> = objc2::msg_send![
+            let ron: Option<Retained<AnyObject>> = objc2::msg_send![
                 objc2::class!(UTType), typeWithFilenameExtension: &*extension
             ];
-            let types = NSArray::from_slice(&[&*ron]);
-            let _: () = objc2::msg_send![panel, setAllowedContentTypes: &*types];
+            if let Some(ron) = ron {
+                let types = NSArray::from_slice(&[&*ron]);
+                let _: () = objc2::msg_send![panel, setAllowedContentTypes: &*types];
+            }
         }
         panel.setAllowsOtherFileTypes(false);
     }
@@ -1813,7 +1815,11 @@ impl MenuBarPreview {
             let Some(context) = NSGraphicsContext::currentContext() else {
                 return Bool::NO;
             };
-            draw_menu_icon(&context.CGContext(), bounds, &layout, false);
+            let cg = context.CGContext();
+            CGContext::save_g_state(Some(&cg));
+            CGContext::translate_ctm(Some(&cg), bounds.origin.x, bounds.origin.y);
+            draw_menu_icon(&cg, CGRect::new(CGPoint::ZERO, bounds.size), &layout, false);
+            CGContext::restore_g_state(Some(&cg));
             Bool::YES
         });
         NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler)

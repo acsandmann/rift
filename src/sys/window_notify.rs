@@ -14,7 +14,7 @@ use super::skylight::{
     CGSEventType, SLSRegisterConnectionNotifyProc, SLSRequestNotificationsForWindows, cid_t,
 };
 use crate::actor;
-use crate::common::collections::HashMap;
+use crate::common::collections::HashSet;
 use crate::sys::cg_ok;
 use crate::sys::skylight::KnownCGSEvent;
 
@@ -37,8 +37,8 @@ static EVENT_CHANNEL: Lazy<(
     (tx, Mutex::new(Some(rx)))
 });
 
-static CALLBACK_CTXS: Lazy<Mutex<HashMap<CGSEventType, Box<CallbackContext>>>> =
-    Lazy::new(|| Mutex::new(HashMap::default()));
+static REGISTERED_EVENTS: Lazy<Mutex<HashSet<CGSEventType>>> =
+    Lazy::new(|| Mutex::new(HashSet::default()));
 
 struct CallbackContext {
     event_type: CGSEventType,
@@ -46,26 +46,31 @@ struct CallbackContext {
 }
 
 pub fn init(event: CGSEventType) -> i32 {
-    let mut callback_ctxs = CALLBACK_CTXS.lock();
-    if callback_ctxs.contains_key(&event) {
+    let mut registered = REGISTERED_EVENTS.lock();
+    if registered.contains(&event) {
         debug!("Event {} already registered, skipping", event);
         return 1;
     }
 
-    let mut callback_ctx = Box::new(CallbackContext {
+    let callback_ctx_ptr = Box::into_raw(Box::new(CallbackContext {
         event_type: event,
         sender: EVENT_CHANNEL.0.clone(),
-    });
+    }));
     let raw: u32 = event.into();
-    let callback_ctx_ptr = (&mut *callback_ctx as *mut CallbackContext).cast::<c_void>();
     let res = unsafe {
-        SLSRegisterConnectionNotifyProc(*G_CONNECTION, connection_callback, raw, callback_ctx_ptr)
+        SLSRegisterConnectionNotifyProc(
+            *G_CONNECTION,
+            connection_callback,
+            raw,
+            callback_ctx_ptr.cast::<c_void>(),
+        )
     };
 
     if res == 0 {
-        callback_ctxs.insert(event, callback_ctx);
+        registered.insert(event);
         debug!("registered {} (raw={}) callback, res={}", event, raw, res);
     } else {
+        unsafe { drop(Box::from_raw(callback_ctx_ptr)) };
         warn!("failed to register event {} (raw={}), res={}", event, raw, res);
     }
 

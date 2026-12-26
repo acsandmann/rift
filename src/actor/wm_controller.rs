@@ -324,8 +324,10 @@ impl WmController {
                 }
                 self.input_tx
                     .send(input::Request::SpaceStateUpdated(space_state.clone(), converter));
-                self.stack_line_tx
-                    .send(crate::actor::stack_line::Event::SpaceStateUpdated(converter, space_state));
+                self.stack_line_tx.send(crate::actor::stack_line::Event::SpaceStateUpdated(
+                    converter,
+                    space_state,
+                ));
             }
             AppEventsRegistered => {
                 self.input_tx.send(input::Request::EnableHotkeys);
@@ -423,11 +425,7 @@ impl WmController {
                     self.config.config.settings.ui.mission_control.clone(),
                 ));
             }
-            Command(Wm(ReloadConfig)) => {
-                if let Err(error) = self.config_tx.reload_config() {
-                    error!("Failed to reload config: {error}");
-                }
-            }
+            Command(Wm(ReloadConfig)) => self.config_tx.request_reload_config(),
             Command(Wm(BindingMode(target))) => {
                 self.input_tx.send(input::Request::SetBindingMode(target));
             }

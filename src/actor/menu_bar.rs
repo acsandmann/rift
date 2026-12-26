@@ -352,11 +352,7 @@ impl Menu {
                 Self::open_path_or_url("https://github.com/sponsors/acsandmann");
             }
             MenuAction::OpenSettings => self.open_settings(),
-            MenuAction::ReloadConfig => {
-                if let Err(error) = self.config_tx.reload_config() {
-                    tracing::error!("Failed to reload config: {error}");
-                }
-            }
+            MenuAction::ReloadConfig => self.config_tx.request_reload_config(),
             MenuAction::RefreshLayoutFiles => {
                 if let Some(icon) = &mut self.icon {
                     icon.refresh_layout_library();
