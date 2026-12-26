@@ -4,6 +4,7 @@
 //! These APIs support reading and writing window states like position and size.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -705,6 +706,31 @@ enum RegisterWindow {
     Ignored,
 }
 
+// AppKit can accept the new origin and height but clip a growing window
+// to the old display's right edge until the display change settles.
+struct WidthRetry {
+    at: Instant,
+    wid: WindowId,
+    txid: TransactionId,
+    observed: CGRect,
+    target: CGRect,
+    authority: FrameAuthority,
+    eui: bool,
+}
+
+fn clipped_transfer(
+    bounds: Option<ScrollingDisplayBounds>,
+    from: CGRect,
+    to: CGRect,
+    actual: CGRect,
+) -> bool {
+    actual.size.width + 0.5 < to.size.width
+        && actual.size.width > from.size.width
+        && actual.origin.same_as(to.origin)
+        && (actual.size.height - to.size.height).abs() < 0.5
+        && bounds.is_some_and(|b| b.moved_onto_screen(from, to))
+}
+
 struct State {
     pid: pid_t,
     bundle_id: Option<String>,
@@ -720,6 +746,7 @@ struct State {
     is_frontmost: bool,
     enhanced_ui: EnhancedUi,
     discovery_retry: DiscoveryRetry,
+    width_retries: VecDeque<WidthRetry>,
     tx_store: Option<WindowTxStore>,
     // Shared with the observer callback, which drops echoes of Rift's own writes.
     animating_windows: Rc<RefCell<HashSet<WindowId>>>,
@@ -930,6 +957,26 @@ fn reconcile_frame(
     } else {
         elem.frame()?
     };
+    // AppKit can snap a small height reduction back to the full display
+    // height while accepting the new width. Break that snap once, only on
+    // confirmed mismatch, before clamping the origin to the observed size.
+    const SNAP_CLEARANCE: f64 = 24.0;
+    if planned.size
+        && !failed.any()
+        && frame.size.height > target.size.height + 0.5
+        && frame.size.height - target.size.height <= SNAP_CLEARANCE
+        && target.size.height > SNAP_CLEARANCE
+        && bounds.is_some_and(|b| b.retained_full_height(frame, target))
+    {
+        before_write();
+        elem.set_size(CGSize::new(
+            target.size.width,
+            target.size.height - SNAP_CLEARANCE,
+        ))?;
+        elem.set_size(target.size)?;
+        elem.set_position(target.origin)?;
+        frame = elem.frame()?;
+    }
     let target = CGRect::new(
         constrain(CGRect::new(target.origin, frame.size)).origin,
         target.size,
@@ -1325,11 +1372,14 @@ impl State {
         let mut armed_deadline = None;
         loop {
             let eui_deadline = self.enhanced_ui.restore_deadline();
-            let retry_deadline = self.discovery_retry.deadline();
-            let next_deadline = match (eui_deadline, retry_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let next_deadline = [
+                eui_deadline,
+                self.discovery_retry.deadline(),
+                self.width_retries.front().map(|retry| retry.at),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             if next_deadline != armed_deadline {
                 timer.set_next_fire(
                     next_deadline
@@ -1371,7 +1421,33 @@ impl State {
                     if self.discovery_retry.fire(now) {
                         self.send_event(Event::WindowInventoryRefreshRequested(self.pid));
                     }
-                    continue;
+                    while self.width_retries.front().is_some_and(|retry| retry.at <= now) {
+                        let retry = self.width_retries.pop_front().unwrap();
+                        // Respect newer transactions, user moves and topology changes.
+                        if retry.authority.is_current()
+                            && let Ok(window) = self.window(retry.wid)
+                            && window.last_seen_txid == retry.txid
+                            && !window.is_animating
+                            && window.last_known_frame.same_as(retry.observed)
+                            && self.frame_write_is_current(window.window_server_id, retry.txid)
+                            && window
+                                .window_server_id
+                                .and_then(window_server::get_window_frame)
+                                .is_some_and(|frame| frame.same_as(retry.observed))
+                        {
+                            let request = Request::SetWindowFrames(
+                                vec![(retry.wid, retry.target)],
+                                retry.txid,
+                                FrameMode::Full,
+                                retry.eui,
+                                retry.authority,
+                            );
+                            batch.push((Span::current(), request));
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
                 }
             };
             if autoreleasepool(|_| {
@@ -1720,7 +1796,7 @@ impl State {
                     });
                 });
             }
-            Request::SetWindowFrames(frames, txid, mode, _, _) => {
+            Request::SetWindowFrames(frames, txid, mode, disable_eui, _) => {
                 for (wid, desired) in frames {
                     if !authority.is_current() {
                         self.send_event(Event::WindowFrameWriteFailed(wid, txid));
@@ -1766,6 +1842,24 @@ impl State {
                         }
                     };
                     self.window_mut(wid)?.last_known_frame = frame;
+                    if !self.width_retries.is_empty() {
+                        self.width_retries.retain(|retry| retry.wid != wid);
+                    }
+                    if mode == FrameMode::Full
+                        && clipped_transfer(authority.1, hint, desired, frame)
+                    {
+                        // Reuse the actor timer. The retry starts on the destination,
+                        // so it cannot enqueue itself even for a fixed-width window.
+                        self.width_retries.push_back(WidthRetry {
+                            at: Instant::now() + Duration::from_millis(32),
+                            wid,
+                            txid,
+                            observed: frame,
+                            target: desired,
+                            authority: authority.clone(),
+                            eui: disable_eui,
+                        });
+                    }
 
                     self.send_event(Event::WindowFrameChanged(
                         wid,
@@ -2949,6 +3043,7 @@ pub(crate) async fn run_app(
         is_frontmost: false,
         enhanced_ui: EnhancedUi::default(),
         discovery_retry: DiscoveryRetry::default(),
+        width_retries: VecDeque::new(),
         tx_store,
         animating_windows,
     };
@@ -3006,6 +3101,7 @@ mod frame_tests {
         server_frame: Option<CGRect>,
         min_size: CGSize,
         size_step: f64,
+        snap_height: bool,
         placements: RefCell<Vec<CGRect>>,
         // Like WindowServer, keeps the bottom edge on this display by moving
         // the window up, but never above the display's top.
@@ -3050,7 +3146,11 @@ mod frame_tests {
                     size.width
                 }
                 .max(self.min_size.width),
-                size.height.max(self.min_size.height),
+                if self.snap_height && (self.frame.get().size.height - size.height).abs() <= 8.0 {
+                    self.frame.get().size.height
+                } else {
+                    size.height.max(self.min_size.height)
+                },
             );
             self.place(CGRect::new(self.frame.get().origin, size));
             Ok(())
@@ -3076,6 +3176,57 @@ mod frame_tests {
 
     fn reconcile(window: &FakeWindow, target: CGRect) -> Result<CGRect, AxError> {
         reconcile_frame(window, window.frame.get(), target, FrameMode::Full, || {})
+    }
+
+    #[test]
+    fn scrolling_restores_vertical_gaps_only_when_the_app_keeps_full_height() {
+        let screen = rect(0., 31., 3440., 1409.);
+        let authority =
+            FrameAuthority(None, Some(ScrollingDisplayBounds::for_screen(screen, [])), None);
+        for gap in [2., 4.] {
+            let tile = rect(1149., 31. + gap, 1142., 1409. - 2. * gap);
+            for snap_height in [false, true] {
+                let window = FakeWindow {
+                    frame: Cell::new(screen),
+                    display: Some(screen),
+                    snap_height,
+                    ..Default::default()
+                };
+                let target = AuthorizedFrameTarget {
+                    target: &window,
+                    authority: &authority,
+                    wsid: None,
+                };
+                let actual =
+                    reconcile_frame(&target, screen, tile, FrameMode::Full, || {}).unwrap();
+                assert_eq!(actual, tile);
+                let writes = window.calls.borrow().iter().filter(|&&c| c == "size").count();
+                assert_eq!(writes, if snap_height { 3 } else { 1 });
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_partial_grow_across_displays_can_schedule_a_width_retry() {
+        let wide = rect(0., 31., 3440., 1409.);
+        let small = rect(847., 1480., 1800., 1129.);
+        let bounds = Some(ScrollingDisplayBounds::for_screen(wide, [small]));
+        for gap in [0., 4.] {
+            let target = rect(gap, 31. + gap, 3440. - gap * 2., 1409. - gap * 2.);
+            let mut clipped = target;
+            clipped.size.width = 2647. - gap;
+            assert!(clipped_transfer(bounds, small, target, clipped));
+            assert!(!clipped_transfer(bounds, small, target, target));
+            assert!(!clipped_transfer(bounds, clipped, target, clipped));
+            assert!(!clipped_transfer(
+                bounds,
+                rect(4., 35., 1142., 1401.),
+                target,
+                clipped
+            ));
+            assert!(!clipped_transfer(None, small, target, clipped));
+            assert!(!clipped_transfer(bounds, wide, small, clipped));
+        }
     }
 
     #[test]
