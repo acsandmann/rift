@@ -116,21 +116,16 @@ impl Drop for ApplicationObservation {
     }
 }
 
-pub fn running_apps(bundle: Option<String>) -> impl Iterator<Item = (pid_t, AppInfo)> {
+pub fn running_apps() -> impl Iterator<Item = (pid_t, AppInfo)> {
     NSWorkspace::sharedWorkspace()
         .runningApplications()
         .into_iter()
-        .filter_map(move |app| {
-            let pid = app.pid();
+        .filter_map(|app| {
+            let pid = app.processIdentifier();
             if pid <= 0 {
                 return None;
             }
             let info = AppInfo::from(&*app);
-            if let Some(filter) = &bundle
-                && !info.bundle_id.as_deref().is_some_and(|id| id.contains(filter))
-            {
-                return None;
-            }
             if app.activationPolicy() != NSApplicationActivationPolicy::Regular
                 && info.bundle_id.as_deref() != Some("com.apple.loginwindow")
             {
@@ -149,25 +144,6 @@ pub fn is_bundle_running(bundle_id: &str) -> bool {
         .is_empty()
 }
 
-pub trait NSRunningApplicationExt {
-    fn with_process_id(pid: pid_t) -> Option<Retained<Self>>;
-    fn pid(&self) -> pid_t;
-    fn bundle_id(&self) -> Option<Retained<NSString>>;
-    fn localized_name(&self) -> Option<Retained<NSString>>;
-}
-
-impl NSRunningApplicationExt for NSRunningApplication {
-    fn with_process_id(pid: pid_t) -> Option<Retained<Self>> {
-        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-    }
-
-    fn pid(&self) -> pid_t { self.processIdentifier() }
-
-    fn bundle_id(&self) -> Option<Retained<NSString>> { self.bundleIdentifier() }
-
-    fn localized_name(&self) -> Option<Retained<NSString>> { self.localizedName() }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AppInfo {
     pub bundle_id: Option<String>,
@@ -177,8 +153,8 @@ pub struct AppInfo {
 impl From<&NSRunningApplication> for AppInfo {
     fn from(app: &NSRunningApplication) -> Self {
         AppInfo {
-            bundle_id: app.bundle_id().as_deref().map(ToString::to_string),
-            localized_name: app.localized_name().as_deref().map(ToString::to_string),
+            bundle_id: app.bundleIdentifier().as_deref().map(ToString::to_string),
+            localized_name: app.localizedName().as_deref().map(ToString::to_string),
         }
     }
 }
@@ -243,18 +219,6 @@ fn has_fixed_axis(min: CGSize, max: CGSize) -> bool {
 }
 
 impl WindowInfo {
-    pub fn from_ax_element(
-        element: &AXUIElement,
-        server_info_hint: Option<WindowServerInfo>,
-    ) -> Result<(Self, Option<WindowServerInfo>), AxError> {
-        let observation = Self::from_ax_element_with_identity(
-            element,
-            server_info_hint,
-            &mut NativeWindowIdentity::default(),
-        )?;
-        Ok((observation.info, observation.server_info))
-    }
-
     pub(crate) fn from_ax_element_with_identity(
         element: &AXUIElement,
         server_info_hint: Option<WindowServerInfo>,
@@ -325,14 +289,15 @@ impl TryFrom<&AXUIElement> for WindowInfo {
     type Error = AxError;
 
     fn try_from(element: &AXUIElement) -> Result<Self, AxError> {
-        WindowInfo::from_ax_element(element, None).map(|(info, _)| info)
+        Self::from_ax_element_with_identity(element, None, &mut NativeWindowIdentity::default())
+            .map(|observation| observation.info)
     }
 }
 
 pub(crate) fn bundle_info_for_pid(pid: pid_t) -> (Option<String>, Option<PathBuf>) {
-    NSRunningApplication::with_process_id(pid)
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .map(|app| {
-            let bundle_id = app.bundle_id().as_deref().map(|b| b.to_string());
+            let bundle_id = app.bundleIdentifier().as_deref().map(|b| b.to_string());
             let path = app.bundleURL().as_ref().and_then(|url| {
                 let abs_str = url.absoluteString();
                 abs_str.as_deref().map(|s| PathBuf::from(s.to_string()))

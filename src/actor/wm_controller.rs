@@ -19,7 +19,7 @@ use strum::VariantNames;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::common::config::WorkspaceSelector;
-use crate::sys::app::{ApplicationObservation, LaunchProperty, NSRunningApplicationExt, pid_t};
+use crate::sys::app::{ApplicationObservation, LaunchProperty, pid_t};
 
 pub type Sender = actor::Sender<WmEvent>;
 
@@ -564,7 +564,8 @@ impl WmController {
         if self.apps.0.contains_key(&pid) {
             return;
         }
-        let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
+        let Some(running_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        else {
             return;
         };
         let info = AppInfo::from(&*running_app);
@@ -578,7 +579,8 @@ impl WmController {
         source: AppDiscoverySource,
         launch_deadline: Option<Instant>,
     ) {
-        let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
+        let Some(running_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        else {
             debug!(?pid, "Failed to resolve NSRunningApplication for new app");
             return;
         };
@@ -592,7 +594,7 @@ impl WmController {
         mut source: AppDiscoverySource,
         mut launch_deadline: Option<Instant>,
     ) {
-        let pid = running_app.pid();
+        let pid = running_app.processIdentifier();
         // Leave Rift's own UI to AppKit; managing it through AX causes focus feedback loops.
         if pid <= 0 || pid == std::process::id() as pid_t || running_app.isTerminated() {
             return;
@@ -650,7 +652,7 @@ impl WmController {
         property: LaunchProperty,
         deadline: Instant,
     ) {
-        let pid = app.pid();
+        let pid = app.processIdentifier();
         if let Some(pending) = self.pending.get_mut(&pid)
             && pending.property == property
             && pending.app.isEqual(Some(&app))

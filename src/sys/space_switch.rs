@@ -182,7 +182,7 @@ unsafe fn switch_space_legacy(direction: Direction) {
 
     let begin_marker = raw_marker_event();
     let begin_gesture = raw_legacy_gesture_event(K_GESTURE_BEGAN, magnitude, None);
-    post_events(CGEventTapLocation::HID, [&begin_gesture, &begin_marker]);
+    post_events(CGEventTapLocation::HID, &[&begin_gesture, &begin_marker]);
 
     queue::main().after_f_s(
         Time::new_after(Time::NOW, K_GESTURE_DELAY_NS),
@@ -191,7 +191,7 @@ unsafe fn switch_space_legacy(direction: Direction) {
             let gesture = 200.0 * magnitude;
             let end_marker = raw_marker_event();
             let end_gesture = raw_legacy_gesture_event(K_GESTURE_ENDED, magnitude, Some(gesture));
-            post_events(CGEventTapLocation::HID, [&end_gesture, &end_marker]);
+            post_events(CGEventTapLocation::HID, &[&end_gesture, &end_marker]);
         },
     );
 }
@@ -289,10 +289,9 @@ fn dock_control_gesture_event(
 }
 
 fn post_augmented_session_event(event: &CGEvent) {
-    let posted = augment_event_with_hid_payload(event).or_else(|| CGEvent::new_copy(Some(event)));
-    if let Some(posted) = posted {
-        post_events(CGEventTapLocation::Session, [&posted]);
-    }
+    let augmented = augment_event_with_hid_payload(event);
+    let posted = augmented.as_deref().unwrap_or(event);
+    post_events(CGEventTapLocation::Session, &[posted]);
 }
 
 fn augment_event_with_hid_payload(event: &CGEvent) -> Option<CFRetained<CGEvent>> {
@@ -445,12 +444,9 @@ fn set_double_fields(event: &CGEvent, fields: &[(CGEventField, f64)]) {
     }
 }
 
-fn post_events<'a>(
-    location: CGEventTapLocation,
-    events: impl IntoIterator<Item = &'a CFRetained<CGEvent>>,
-) {
-    for event in events {
-        unsafe { CGEventPost(location, CFRetained::as_ptr(event).as_ptr().cast()) };
+fn post_events(location: CGEventTapLocation, events: &[&CGEvent]) {
+    for &event in events {
+        unsafe { CGEventPost(location, std::ptr::from_ref(event).cast_mut().cast()) };
     }
 }
 

@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopSource, kCFRunLoopCommonModes,
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventMask, CGEventTapLocation as CGTapLoc, CGEventTapOptions as CGTapOpt,
@@ -84,24 +84,10 @@ extern "C-unwind" fn trampoline_callback(
     event_ref.as_ptr()
 }
 
-unsafe fn trampoline_drop(ptr: *mut c_void) {
-    if ptr.is_null() {
-        return;
-    }
-
-    let ctx: Box<TrampolineCtx> = unsafe { Box::from_raw(ptr as *mut TrampolineCtx) };
-    if let Some(dropper) = ctx.original_drop {
-        if !ctx.original_user_info.is_null() {
-            unsafe { dropper(ctx.original_user_info) };
-        }
-    }
-}
-
 pub struct EventTap {
     port: CFRetained<CFMachPort>,
     source: CFRetained<CFRunLoopSource>,
-    user_info: *mut c_void,
-    drop_ctx: Option<unsafe fn(*mut c_void)>,
+    ctx: core::ptr::NonNull<TrampolineCtx>,
 }
 
 impl EventTap {
@@ -117,6 +103,8 @@ impl EventTap {
         reenabled_callback: TapReenabledCallback,
         invalidated_callback: TapInvalidatedCallback,
     ) -> Option<Self> {
+        let run_loop = CFRunLoop::current()?;
+        let mode = unsafe { kCFRunLoopCommonModes }?;
         let tramp = Box::new(TrampolineCtx {
             callback,
             original_user_info: user_info,
@@ -125,7 +113,7 @@ impl EventTap {
             invalidated_callback,
             port_ptr: None,
         });
-        let tramp_ptr = Box::into_raw(tramp) as *mut c_void;
+        let mut ctx = core::ptr::NonNull::from(Box::leak(tramp));
 
         let port = unsafe {
             CGEvent::tap_create(
@@ -136,44 +124,29 @@ impl EventTap {
                 options,
                 mask,
                 Some(trampoline_callback),
-                tramp_ptr,
+                ctx.as_ptr().cast(),
             )
         };
         let Some(port) = port else {
             unsafe {
-                drop(Box::from_raw(tramp_ptr as *mut TrampolineCtx));
+                drop(Box::from_raw(ctx.as_ptr()));
             }
             return None;
         };
         let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
             port.invalidate();
             unsafe {
-                drop(Box::from_raw(tramp_ptr as *mut TrampolineCtx));
+                drop(Box::from_raw(ctx.as_ptr()));
             }
             return None;
         };
-        if let Some(rl) = CFRunLoop::current() {
-            let mode: &CFRunLoopMode = unsafe {
-                kCFRunLoopCommonModes.expect("kCFRunLoopCommonModes should be available on macOS")
-            };
-            rl.add_source(Some(&source), Some(mode));
-        }
-        CGEvent::tap_enable(&port, true);
-
-        let event_tap = Self {
-            port,
-            source,
-            user_info: tramp_ptr,
-            drop_ctx: Some(trampoline_drop),
-        };
-
         unsafe {
-            let tramp_ctx = &mut *(tramp_ptr as *mut TrampolineCtx);
-            tramp_ctx.port_ptr = Some(core::ptr::NonNull::from(&*event_tap.port));
-            event_tap.port.set_invalidation_call_back(Some(port_invalidated));
+            ctx.as_mut().port_ptr = Some(core::ptr::NonNull::from(&*port));
+            port.set_invalidation_call_back(Some(port_invalidated));
         }
-
-        Some(event_tap)
+        run_loop.add_source(Some(&source), Some(mode));
+        CGEvent::tap_enable(&port, true);
+        Some(Self { port, source, ctx })
     }
 }
 
@@ -189,8 +162,12 @@ impl Drop for EventTap {
             rl.remove_source(Some(&self.source), unsafe { kCFRunLoopCommonModes });
         }
         self.port.invalidate();
-        if let Some(dropper) = self.drop_ctx {
-            unsafe { dropper(self.user_info) };
+        // The invalidated port can no longer call into the trampoline.
+        let ctx = unsafe { Box::from_raw(self.ctx.as_ptr()) };
+        if let Some(dropper) = ctx.original_drop
+            && !ctx.original_user_info.is_null()
+        {
+            unsafe { dropper(ctx.original_user_info) };
         }
     }
 }

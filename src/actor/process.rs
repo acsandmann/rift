@@ -5,7 +5,7 @@ use tracing::{debug, warn};
 
 use crate::actor::spaces;
 use crate::actor::wm_controller::{self, WmEvent};
-use crate::sys::app::{AppInfo, NSRunningApplicationExt, pid_t};
+use crate::sys::app::{AppInfo, pid_t};
 use crate::sys::carbon::{CarbonListener, Event, event_type};
 
 const NO_ERR: i32 = 0;
@@ -32,7 +32,7 @@ unsafe extern "C" {
 }
 
 fn app_info_for_pid(pid: pid_t) -> AppInfo {
-    if let Some(app) = NSRunningApplication::with_process_id(pid) {
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
         AppInfo::from(&*app)
     } else {
         warn!("Carbon event: failed to resolve NSRunningApplication for pid {pid}, falling back");

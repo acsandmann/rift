@@ -44,13 +44,6 @@ impl WakeupHandle {
     pub fn for_current_thread<F: Fn() + 'static>(order: CFIndex, handler: F) -> WakeupHandle {
         let handler_ptr = Box::into_raw(Box::new(Handler { ref_count: 0, func: handler }));
 
-        // Use the C-unwind ABI and the exact pointer types expected by
-        // CFRunLoopSourceContext.
-        //
-        // The callbacks are unsafe and may be called from C code. Each callback
-        // receives the `info` pointer we stored (a *mut Handler<F>). We cast it
-        // back and operate on it. The retain/release callbacks mutate the
-        // `ref_count` and free the box when it reaches zero.
         unsafe extern "C-unwind" fn perform<F: Fn() + 'static>(info: *mut c_void) {
             // SAFETY: `info` was created from a Box<Handler<F>> and is valid.
             let handler = unsafe { &mut *(info as *mut Handler<F>) };
@@ -67,7 +60,6 @@ impl WakeupHandle {
             let handler = unsafe { &mut *(info as *mut Handler<F>) };
             handler.ref_count -= 1;
             if handler.ref_count == 0 {
-                // Recreate the Box to drop it.
                 mem::drop(unsafe { Box::from_raw(info as *mut Handler<F>) });
             }
         }

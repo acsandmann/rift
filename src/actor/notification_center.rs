@@ -24,7 +24,6 @@ use tracing::{debug, info_span, trace, warn};
 
 use super::wm_controller::{self, WmEvent};
 use super::{input, spaces};
-use crate::sys::app::NSRunningApplicationExt;
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::power::{init_power_state, set_low_power_mode_state};
 use crate::sys::skylight::{CGDisplayRegisterReconfigurationCallback, DisplayReconfigFlags};
@@ -201,7 +200,7 @@ impl NotificationCenterInner {
         let Some(app) = self.running_application(notif) else {
             return;
         };
-        let pid = app.pid();
+        let pid = app.processIdentifier();
         let name = &*notif.name();
         let span = info_span!("notification_center::handle_app_event", ?name);
         let _guard = span.enter();
@@ -218,7 +217,7 @@ impl NotificationCenterInner {
             // duplicate front-app events; the only notification-center-specific job is
             // to notice loginwindow transitions that Carbon does not model as a
             // session-lock boundary.
-            let bundle_id = app.bundle_id().as_deref().map(ToString::to_string);
+            let bundle_id = app.bundleIdentifier().as_deref().map(ToString::to_string);
             if bundle_id.as_deref() == Some("com.apple.loginwindow") {
                 // loginwindow activation to be a more reliable lock
                 // boundary than the distributed lock notification alone. Route it
@@ -237,10 +236,10 @@ impl NotificationCenterInner {
         activated_bundle_id: Option<&str>,
     ) -> bool {
         let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication();
-        let frontmost_pid = frontmost.as_ref().map(|app| app.pid());
+        let frontmost_pid = frontmost.as_ref().map(|app| app.processIdentifier());
         let frontmost_bundle_id = frontmost
             .as_ref()
-            .and_then(|app| app.bundle_id().as_deref().map(ToString::to_string));
+            .and_then(|app| app.bundleIdentifier().as_deref().map(ToString::to_string));
 
         should_leave_session_inactive_after_non_login_activation(
             self.ivars().session_inactive_hint.get(),
@@ -504,12 +503,12 @@ impl NotificationCenter {
         self.inner.send_space_event(spaces::Event::ScreenRefreshRequested);
         self.inner.send_event(WmEvent::AppEventsRegistered);
         if let Some(app) = workspace.frontmostApplication() {
-            if app.bundle_id().as_deref().map(ToString::to_string).as_deref()
+            if app.bundleIdentifier().as_deref().map(ToString::to_string).as_deref()
                 == Some("com.apple.loginwindow")
             {
                 self.inner.enter_session_inactive();
             }
-            self.inner.send_event(WmEvent::AppGloballyActivated(app.pid()));
+            self.inner.send_event(WmEvent::AppGloballyActivated(app.processIdentifier()));
         }
 
         future::pending().await

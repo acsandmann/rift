@@ -33,7 +33,7 @@ const ACCESSIBILITY_SETTINGS_URL: &str =
 
 static IS_MACOS_27_3_OR_NEWER: Lazy<bool> = Lazy::new(|| {
     let version = NSProcessInfo::processInfo().operatingSystemVersion();
-    version_is_at_least(version.majorVersion, version.minorVersion, 27, 3)
+    (version.majorVersion, version.minorVersion) >= (27, 3)
 });
 
 #[derive(Clone, Copy)]
@@ -53,10 +53,6 @@ static TARGET_ALL_APPS_OPTION: Lazy<Option<TargetAllAppsOption>> = Lazy::new(|| 
         value: resolve_ax_string_constant(c"kAXTrustedCheckTargetAllApplications")?,
     })
 });
-
-fn version_is_at_least(major: isize, minor: isize, req_major: isize, req_minor: isize) -> bool {
-    (major, minor) >= (req_major, req_minor)
-}
 
 fn resolve_ax_string_constant(name: &CStr) -> Option<usize> {
     // SAFETY: `name` is NUL-terminated; `ApplicationServices` is linked directly
@@ -222,17 +218,5 @@ pub fn ensure_accessibility_permission(mtm: MainThreadMarker) {
                 app.updateWindows();
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macos_27_3_version_check() {
-        assert!(!version_is_at_least(27, 2, 27, 3));
-        assert!(version_is_at_least(27, 3, 27, 3));
-        assert!(version_is_at_least(28, 0, 27, 3));
     }
 }

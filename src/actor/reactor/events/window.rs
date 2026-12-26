@@ -48,9 +48,7 @@ pub fn frame_change_needs_layout(
     if window.frame_monotonic.same_as(new_frame) {
         return false;
     }
-    if mouse_state.is_none() {
-        *mouse_state = crate::sys::event::get_mouse_state();
-    }
+    mouse_state.get_or_insert_with(crate::sys::event::get_mouse_state);
     if let Some(record) = record
         && let Some(target) = record.target()
     {

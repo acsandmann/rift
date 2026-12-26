@@ -1,5 +1,3 @@
-//! converting between different binding's geometry types
-
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, SerializeAs};

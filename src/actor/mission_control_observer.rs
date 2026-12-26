@@ -10,7 +10,6 @@ use tracing::{error, info, instrument, warn};
 
 use crate::actor::reactor;
 use crate::actor::reactor::Event;
-use crate::sys::app::NSRunningApplicationExt;
 use crate::sys::axuielement::AXUIElement;
 use crate::sys::observer::Observer;
 
@@ -79,7 +78,7 @@ impl NativeMissionControl {
             return;
         };
 
-        let builder = match Observer::new_with_notification(pid) {
+        let builder = match Observer::new(pid) {
             Ok(builder) => builder,
             Err(err) => {
                 warn!(?err, pid, "Could not create Dock accessibility observer");
@@ -92,9 +91,12 @@ impl NativeMissionControl {
             active: self.active.clone(),
         }));
         let callback_state = state.clone();
-        let observer = builder.install_with_notification(move |_elem, notification| {
+        let Some(observer) = builder.install_with_notification(move |_elem, notification| {
             callback_state.borrow_mut().handle_notification(notification);
-        });
+        }) else {
+            warn!(pid, "No current run loop for accessibility observer");
+            return;
+        };
 
         let elem = AXUIElement::application(pid);
         for notification in NOTIFICATIONS {
@@ -152,5 +154,5 @@ fn find_dock_pid() -> Option<pid_t> {
     let [app] = apps.as_slice() else {
         return None;
     };
-    Some(app.pid())
+    Some(app.processIdentifier())
 }

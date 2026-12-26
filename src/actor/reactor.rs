@@ -979,7 +979,7 @@ impl Reactor {
     fn can_start_native_drag(&self, window: WindowId, frame: CGRect) -> bool {
         self.can_start_drag(window)
             && (self.channels.events_tx.is_none()
-                || (crate::sys::event::get_mouse_state() == Some(MouseState::Down)
+                || (crate::sys::event::get_mouse_state() == MouseState::Down
                     && window_server::current_cursor_location()
                         .is_ok_and(|point| super::drag::contains(frame, point, 12.0))))
     }
@@ -1955,8 +1955,8 @@ impl Reactor {
                 // Modifier drags get their real release from the input tap.
                 let infer_release = self.is_dragging_window(wid)
                     && self.drag_manager.actor.kind().is_some_and(|kind| !kind.is_modifier())
-                    && effective_mouse_state.or_else(crate::sys::event::get_mouse_state)
-                        == Some(MouseState::Up);
+                    && effective_mouse_state.unwrap_or_else(crate::sys::event::get_mouse_state)
+                        == MouseState::Up;
                 if !needs_layout {
                     if infer_release {
                         self.infer_left_mouse_up(changes);

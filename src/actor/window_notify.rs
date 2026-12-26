@@ -369,7 +369,7 @@ impl Dispatcher {
             CGSEventType::Known(KnownCGSEvent::WindowMoved)
             | CGSEventType::Known(KnownCGSEvent::WindowResized) => {
                 // TODO: suppress move/resize while Mission Control is active
-                let mouse_state = event::get_mouse_state();
+                let mouse_state = Some(event::get_mouse_state());
                 let Some(window_id) = evt.window_id else {
                     return;
                 };

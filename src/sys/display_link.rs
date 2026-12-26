@@ -143,20 +143,10 @@ pub struct DisplayTick {
     pub target_timestamp: f64,
 }
 
-#[derive(Default)]
-struct LatestTick(Option<DisplayTick>);
-impl LatestTick {
-    fn publish(&mut self, timestamp: f64, target_timestamp: f64) {
-        self.0 = Some(DisplayTick { timestamp, target_timestamp });
-    }
-
-    fn take(&mut self) -> Option<DisplayTick> { self.0.take() }
-}
-
 struct State {
     wake: Box<dyn Fn() + Send + Sync>,
     pending: AtomicBool,
-    latest: Mutex<LatestTick>,
+    latest: Mutex<Option<DisplayTick>>,
     clock_anchor: Mutex<Option<(Instant, f64)>>,
     refresh_nanos: AtomicU64,
     cancelled: AtomicBool,
@@ -180,7 +170,7 @@ define_class! {
             let timestamp = link.timestamp();
             let target_timestamp = link.targetTimestamp();
             if state.paused.load(Ordering::Acquire) { return; }
-            state.latest.lock().publish(timestamp, target_timestamp);
+            *state.latest.lock() = Some(DisplayTick { timestamp, target_timestamp });
             if !state.pending.swap(true, Ordering::AcqRel) { (state.wake)(); }
         }
     }
@@ -353,22 +343,6 @@ impl Drop for DisplayLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn publication_replaces_stale_ticks_and_never_replays_a_sample() {
-        let mut ticks = LatestTick::default();
-        assert!(ticks.take().is_none());
-        for timestamp in [1.0, 2.0, 3.0] {
-            ticks.publish(timestamp, timestamp + 0.008);
-        }
-        let newest = ticks.take().unwrap();
-        assert_eq!(newest.timestamp, 3.0);
-        assert_eq!(newest.target_timestamp, 3.008);
-        assert!(ticks.take().is_none());
-        ticks.publish(4.0, 4.008);
-        assert_eq!(ticks.take().unwrap().timestamp, 4.0);
-        assert!(ticks.take().is_none());
-    }
 
     #[test]
     fn clock_bridge_preserves_exact_cadisplaylink_frame_spacing() {

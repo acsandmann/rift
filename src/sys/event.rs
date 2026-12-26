@@ -1,5 +1,3 @@
-use std::convert::TryFrom;
-
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDisplayHideCursor, CGDisplayShowCursor, CGError,
@@ -26,28 +24,12 @@ pub enum MouseState {
 const RIFT_SYNTHETIC_EVENT_MARKER: i64 = 0x5249_4654;
 const KEYCODE_W: u16 = 0x0d;
 
-impl From<MouseState> for u8 {
-    fn from(state: MouseState) -> u8 { state as u8 }
-}
-
-impl TryFrom<u8> for MouseState {
-    type Error = ();
-
-    fn try_from(val: u8) -> Result<Self, Self::Error> {
-        match val {
-            x if x == MouseState::Up as u8 => Ok(MouseState::Up),
-            x if x == MouseState::Down as u8 => Ok(MouseState::Down),
-            _ => Err(()),
-        }
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_MOUSE_STATE: std::cell::Cell<Option<MouseState>> = const { std::cell::Cell::new(None) };
 }
 
-pub fn get_mouse_state() -> Option<MouseState> { Some(mouse_button_state(CGMouseButton::Left)) }
+pub fn get_mouse_state() -> MouseState { mouse_button_state(CGMouseButton::Left) }
 
 pub(crate) fn is_right_mouse_down() -> bool {
     mouse_button_state(CGMouseButton::Right) == MouseState::Down

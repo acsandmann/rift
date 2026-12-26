@@ -957,21 +957,6 @@ impl HotkeySpec {
     }
 }
 
-impl From<HotkeySpec> for Hotkey {
-    fn from(spec: HotkeySpec) -> Hotkey {
-        match spec {
-            HotkeySpec::Hotkey(h) => h,
-            HotkeySpec::ModifiersOnly { modifiers } => {
-                if let Some(k) = default_key_for_modifiers(modifiers) {
-                    Hotkey::new(modifiers, k)
-                } else {
-                    Hotkey::new(modifiers, KeyCode::ShiftLeft)
-                }
-            }
-        }
-    }
-}
-
 pub fn modifiers_from_flags(flags: CGEventFlags) -> Modifiers {
     let mut mods = Modifiers::empty();
     for m in MOD_FAMILIES {
@@ -1253,8 +1238,6 @@ fn generate_virtual_keymap(_mtm: MainThreadMarker) -> StdHashMap<String, KeyCode
     const K_UC_NO_DEAD_KEYS: u32 = 1;
 
     let kbd_type: u32 = unsafe { LMGetKbdType() }.into();
-    #[allow(unused_assignments)]
-    let mut dead_key_state: u32 = 0;
     let mut chars = [0u16; 4];
     let mut actual_len: isize = 0;
 
@@ -1263,7 +1246,7 @@ fn generate_virtual_keymap(_mtm: MainThreadMarker) -> StdHashMap<String, KeyCode
             continue;
         };
 
-        dead_key_state = 0;
+        let mut dead_key_state = 0;
         let status = unsafe {
             UCKeyTranslate(
                 layout_ptr,

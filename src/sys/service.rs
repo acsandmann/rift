@@ -77,22 +77,13 @@ fn bundle_executable(path: PathBuf) -> PathBuf {
 }
 
 fn find_rift_executable_in_path(path_env: &std::ffi::OsStr) -> io::Result<Option<PathBuf>> {
-    let mut current_dir: Option<PathBuf> = None;
     for dir in env::split_paths(path_env) {
         let candidate = dir.join("rift");
         if candidate.is_file() {
             if candidate.is_absolute() {
                 return Ok(Some(bundle_executable(candidate)));
             }
-
-            let base = match current_dir.as_ref() {
-                Some(dir) => dir,
-                None => {
-                    current_dir = Some(env::current_dir()?);
-                    current_dir.as_ref().expect("just set")
-                }
-            };
-            return Ok(Some(bundle_executable(base.join(candidate))));
+            return Ok(Some(bundle_executable(env::current_dir()?.join(candidate))));
         }
     }
     Ok(None)
@@ -269,11 +260,6 @@ fn bootout(target: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn service_install_internal(plist_path: &Path) -> io::Result<()> {
-    let plist = plist_contents()?;
-    write_plist(plist_path, &plist)
-}
-
 fn pending_plist_update(plist_path: &Path) -> io::Result<Option<String>> {
     // Nix/Home Manager own these symlinks and their service arguments.
     if fs::symlink_metadata(plist_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -296,7 +282,7 @@ pub fn service_install() -> io::Result<()> {
             format!("service file '{}' is already installed", plist_path.display()),
         ));
     }
-    service_install_internal(&plist_path)
+    write_plist(&plist_path, &plist_contents()?)
 }
 
 pub fn service_uninstall() -> io::Result<()> {

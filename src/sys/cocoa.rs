@@ -51,12 +51,10 @@ impl EventLoopWaker {
         }
     }
 
-    fn request_wake(&self) -> bool { self.pending.request() }
-
     fn post_wake(&self) {
         #[cfg(debug_assertions)]
         self.stats.wake_calls.fetch_add(1, Ordering::Relaxed);
-        if !self.request_wake() {
+        if !self.pending.request() {
             #[cfg(debug_assertions)]
             self.stats.coalesced_wakes.fetch_add(1, Ordering::Relaxed);
             return;
@@ -82,8 +80,6 @@ impl EventLoopWaker {
         )
         .expect("unable to create Rift's Cocoa wake event")
     }
-
-    fn consume_wake(&self) { self.pending.consume(); }
 
     fn is_rift_wake(event: &NSEvent) -> bool {
         event.r#type() == NSEventType::ApplicationDefined
@@ -150,7 +146,7 @@ impl EventLoop {
                     }
                     #[cfg(debug_assertions)]
                     self.waker.stats.synthetic_wakes.fetch_add(1, Ordering::Relaxed);
-                    self.waker.consume_wake();
+                    self.waker.pending.consume();
                     true
                 },
                 |event| {

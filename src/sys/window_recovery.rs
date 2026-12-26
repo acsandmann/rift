@@ -17,7 +17,6 @@ use crate::model::hidden_window_placement::HiddenWindowPlacement;
 pub fn start() -> io::Result<Child> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--recover-windows")
-        .arg(std::process::id().to_string())
         // Terminal signals must reach the daemon without killing its recovery child.
         .process_group(0)
         // The daemon keeps this pipe open for its lifetime. EOF also works if
@@ -34,7 +33,7 @@ pub fn start() -> io::Result<Child> {
     Ok(child)
 }
 
-pub fn run(_pid: i32) -> io::Result<()> {
+pub fn run() -> io::Result<()> {
     // A newline flushes stdout. Keep Rust's default ignored SIGPIPE in this
     // child: a daemon killed during setup can close the pipe before this write.
     let _ = io::stdout().write_all(b"\n");
@@ -60,7 +59,7 @@ fn recover(mtm: MainThreadMarker) {
     // in the daemon or any other process.
     unsafe { AXUIElement::system_wide().set_messaging_timeout(1.0) };
     let mut index = 0;
-    for (pid, _) in running_apps(None) {
+    for (pid, _) in running_apps() {
         let app = AXUIElement::application(pid);
         let Ok(windows) = app.windows() else {
             continue;

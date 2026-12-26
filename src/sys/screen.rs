@@ -35,12 +35,12 @@ impl SpaceId {
     pub fn get(&self) -> u64 { self.0 }
 }
 
-impl Into<u64> for SpaceId {
-    fn into(self) -> u64 { self.get() }
+impl From<SpaceId> for u64 {
+    fn from(id: SpaceId) -> Self { id.0 }
 }
 
-impl ToString for SpaceId {
-    fn to_string(&self) -> String { self.get().to_string() }
+impl std::fmt::Display for SpaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
 }
 
 #[derive(Debug, Clone)]
@@ -172,37 +172,12 @@ impl<S: System> ScreenCache<S> {
             return self.state.clone();
         }
 
-        let dirty = self.pending_generation != self.processed_generation;
-        let should_rebuild = self.state.is_none() || dirty;
-
-        if !should_rebuild {
-            // Even when displays are unchanged, the active space per display can change.
-            // Recompute spaces against cached UUIDs to avoid stale space ids.
-            let spaces: Vec<Option<SpaceId>> = self
-                .uuids
-                .iter()
-                .map(|screen| unsafe {
-                    CGSManagedDisplayGetCurrentSpace(
-                        main_connection(),
-                        CFRetained::<objc2_core_foundation::CFString>::as_ptr(screen).as_ptr(),
-                    )
-                })
-                .map(|id| if id == 0 { None } else { Some(SpaceId(id)) })
-                .collect();
-
-            if let Some(state) = self.state.clone() {
-                let screens = state
-                    .screens
-                    .into_iter()
-                    .zip(spaces)
-                    .map(|(mut screen, space)| {
-                        screen.space = space;
-                        screen
-                    })
-                    .collect();
-                return Some(ScreenState { screens, ..state });
-            }
-            return None;
+        // Active spaces can change independently of display configuration.
+        if self.pending_generation == self.processed_generation
+            && let Some(mut state) = self.state.clone()
+        {
+            refresh_spaces(&mut state.screens, &self.uuids);
+            return Some(state);
         }
 
         let ns_screens = self.system.ns_screens();
@@ -245,57 +220,42 @@ impl<S: System> ScreenCache<S> {
 
         // Cocoa's global origin is the bottom left of the primary display, not
         // the bottom of the desktop union. Both APIs use logical points here.
-        let converter = cg_screens
-            .iter()
-            .find(|s| s.cg_id.0 == main_id)
-            .map(|s| CoordinateConverter::from_height(s.bounds.max().y))
-            .unwrap_or_default();
+        let converter = CoordinateConverter::from_height(cg_screens[0].bounds.max().y);
 
-        let screens: Vec<ScreenInfo> = cg_screens
-            .iter()
-            .enumerate()
-            .map(|(idx, &CGScreenInfo { cg_id, bounds })| {
+        let mut screens: Vec<_> = cg_screens
+            .into_iter()
+            .zip(uuid_strings)
+            .map(|(CGScreenInfo { cg_id, bounds }, display_uuid)| {
                 let notch_height = self.system.notch_height(cg_id.as_u32());
                 let frame = constrain_display_bounds(cg_id.as_u32(), bounds, notch_height);
-                let display_uuid = uuid_strings[idx].clone();
+                let ns_screen = ns_screens.iter().find(|s| s.cg_id == cg_id);
                 ScreenInfo {
                     id: cg_id,
                     frame,
                     is_builtin: self.system.is_builtin(cg_id.as_u32()),
-                    backing_scale: ns_screens
-                        .iter()
-                        .find(|s| s.cg_id == cg_id)
-                        .map_or(1.0, |s| s.backing_scale),
+                    backing_scale: ns_screen.map_or(1.0, |s| s.backing_scale),
                     display_uuid,
-                    name: ns_screens.iter().find(|s| s.cg_id == cg_id).and_then(|s| s.name.clone()),
+                    name: ns_screen.and_then(|s| s.name.clone()),
                     space: None,
                 }
             })
             .collect();
 
-        let spaces: Vec<Option<SpaceId>> = uuids
-            .iter()
-            .map(|screen| unsafe {
-                CGSManagedDisplayGetCurrentSpace(
-                    main_connection(),
-                    CFRetained::<objc2_core_foundation::CFString>::as_ptr(screen).as_ptr(),
-                )
-            })
-            .map(|id| if id == 0 { None } else { Some(SpaceId(id)) })
-            .collect();
-
+        refresh_spaces(&mut screens, &uuids);
         self.uuids = uuids;
         self.processed_generation = self.pending_generation;
-        let screens = screens
-            .into_iter()
-            .zip(spaces)
-            .map(|(mut screen, space)| {
-                screen.space = space;
-                screen
-            })
-            .collect();
         self.state = Some(ScreenState { screens, converter });
         self.state.clone()
+    }
+}
+
+fn refresh_spaces(screens: &mut [ScreenInfo], uuids: &[CFRetained<CFString>]) {
+    let connection = main_connection();
+    for (screen, uuid) in screens.iter_mut().zip(uuids) {
+        let id = unsafe {
+            CGSManagedDisplayGetCurrentSpace(connection, CFRetained::as_ptr(uuid).as_ptr())
+        };
+        screen.space = (id != 0).then_some(SpaceId(id));
     }
 }
 
@@ -337,13 +297,6 @@ fn dock_orientation() -> i32 {
     orientation
 }
 
-fn dock_rect() -> CGRect {
-    let mut rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
-    let mut reason = 0;
-    unsafe { SLSGetDockRectWithReason(*G_CONNECTION, &mut rect, &mut reason) };
-    rect
-}
-
 fn dock_rect_with_reason() -> (CGRect, i32) {
     let mut rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
     let mut reason = 0;
@@ -351,9 +304,8 @@ fn dock_rect_with_reason() -> (CGRect, i32) {
     (rect, reason)
 }
 
-fn dock_display_id() -> Option<u32> {
+fn dock_display_id(dock: CGRect) -> Option<u32> {
     unsafe {
-        let dock = dock_rect();
         let uuid_ref = CGSCopyBestManagedDisplayForRect(*G_CONNECTION, dock);
         if uuid_ref.is_null() {
             return None;
@@ -395,7 +347,7 @@ fn constrain_display_bounds(did: u32, raw: CGRect, notch_height: f64) -> CGRect 
     let auto_hide = dock_hidden();
     let (dock, dock_reason) = dock_rect_with_reason();
 
-    let dock_display = dock_display_id();
+    let dock_display = dock_display_id(dock);
 
     let dock_visible = (!auto_hide || dock_reason == 0)
         && dock_display.map(|dock_did| dock_did == did).unwrap_or(false)
@@ -449,12 +401,6 @@ impl Default for CoordinateConverter {
 impl CoordinateConverter {
     pub fn from_height(height: f64) -> Self { Self { screen_height: height } }
 
-    pub fn from_screen(screen: &NSScreen) -> Option<Self> {
-        let screen_id = screen.get_number().ok()?;
-        let bounds = CGDisplayBounds(screen_id.as_u32());
-        Some(Self::from_height(bounds.origin.y + bounds.size.height))
-    }
-
     pub fn screen_height(&self) -> Option<f64> {
         if self.screen_height.is_nan() {
             None
@@ -498,10 +444,7 @@ struct CGScreenInfo {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct NSScreenInfo {
-    frame: CGRect,
-    visible_frame: CGRect,
     backing_scale: f64,
     cg_id: ScreenId,
     name: Option<String>,
@@ -574,8 +517,6 @@ impl System for Actual {
             .flat_map(|s| {
                 let name = s.localizedName().to_string();
                 Some(NSScreenInfo {
-                    frame: s.frame(),
-                    visible_frame: s.visibleFrame(),
                     backing_scale: s.backingScaleFactor(),
                     cg_id: s.get_number().ok()?,
                     name: Some(name),
@@ -724,7 +665,6 @@ pub fn displays_have_separate_spaces() -> bool {
 }
 
 /// Utilities for querying the current system configuration. For diagnostic purposes only.
-#[allow(dead_code)]
 pub mod diagnostic {
     use objc2_core_foundation::CFArray;
 
@@ -765,7 +705,7 @@ pub fn order_visible_spaces_by_position(
 ) -> Vec<SpaceId> {
     let mut spaces: Vec<_> = spaces.into_iter().collect();
 
-    // order spaces by the physical screen coordinates (left-to-right, then bottom-to-top).
+    // order spaces by the physical screen coordinates (left-to-right, then top-to-bottom).
     spaces.sort_by(|(_, a_center), (_, b_center)| {
         let x_order = a_center.x.total_cmp(&b_center.x);
         if x_order == Ordering::Equal {

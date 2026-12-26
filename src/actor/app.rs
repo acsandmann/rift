@@ -27,7 +27,7 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::model::hidden_window_placement::ScrollingDisplayBounds;
 use crate::model::tx_store::{TransactionId, WindowTxStore};
 pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
-use crate::sys::app::{AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity};
+use crate::sys::app::{AxWindowObservation, NativeWindowIdentity};
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
@@ -2102,7 +2102,7 @@ impl State {
                             wid,
                             window,
                             window_server_info,
-                            event::get_mouse_state(),
+                            Some(event::get_mouse_state()),
                         ));
                     }
                     RegisterWindow::Retry => self.discovery_retry.arm(Instant::now()),
@@ -2179,7 +2179,7 @@ impl State {
                 };
                 let mouse_state = event::get_mouse_state();
                 let mouse_down =
-                    mouse_state == Some(event::MouseState::Down) || event::is_right_mouse_down();
+                    mouse_state == event::MouseState::Down || event::is_right_mouse_down();
                 if source == FrameSource::Drag && mouse_down {
                     trace!(?wid, ?notif, "Ignoring interactive drag notification");
                     return;
@@ -2228,7 +2228,7 @@ impl State {
                     frame,
                     txid,
                     Requested(false),
-                    mouse_state,
+                    Some(mouse_state),
                 ));
             }
             AxNotificationKind::WindowMiniaturized | AxNotificationKind::WindowDeminiaturized => {
@@ -2433,7 +2433,7 @@ impl State {
                     wid,
                     info,
                     window_server_info,
-                    event::get_mouse_state(),
+                    Some(event::get_mouse_state()),
                 ));
                 wid
             }
@@ -3024,7 +3024,8 @@ pub(crate) async fn run_app(
     requests_rx: actor::Receiver<Request>,
 ) {
     let app = AXUIElement::application(pid);
-    let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
+    let Some(running_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+    else {
         info!(?pid, "Making NSRunningApplication failed; exiting app thread");
         return;
     };
@@ -3051,7 +3052,7 @@ pub(crate) async fn run_app(
     let (notifications_tx, notifications_rx) = actor::channel();
     let animating_windows = Rc::new(RefCell::new(HashSet::default()));
     let observer_animating = Rc::clone(&animating_windows);
-    let observer = observer.install(move |elem, data| {
+    let Some(observer) = observer.install(move |elem, data| {
         if let Some((notif, wid)) = decode_notification_data(pid, data) {
             if matches!(
                 notif,
@@ -3062,7 +3063,10 @@ pub(crate) async fn run_app(
             }
             _ = notifications_tx.send((elem, notif, wid, Instant::now()));
         }
-    });
+    }) else {
+        warn!(pid, "No current run loop for accessibility observer");
+        return;
+    };
 
     let mut info = info;
     if info.bundle_id.is_none() {

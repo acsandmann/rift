@@ -76,9 +76,9 @@ struct Cli {
     #[arg(long, hide = true)]
     settings: bool,
 
-    /// Internal: recover offscreen windows after this daemon PID exits.
+    /// Internal: recover offscreen windows after the daemon exits.
     #[arg(long, hide = true)]
-    recover_windows: Option<i32>,
+    recover_windows: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -113,8 +113,8 @@ fn main() {
     let entry = rift_wm::ui::settings::timing::start();
     let opt = Cli::parse();
 
-    if let Some(pid) = opt.recover_windows {
-        rift_wm::sys::window_recovery::run(pid).expect("window recovery failed");
+    if opt.recover_windows {
+        rift_wm::sys::window_recovery::run().expect("window recovery failed");
         return;
     }
     sigpipe::reset();
