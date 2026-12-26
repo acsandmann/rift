@@ -107,11 +107,7 @@ impl<T: 'static> Form<T> {
         mut items: Vec<(String, V)>,
         fallback: impl FnOnce(&V) -> String,
     ) {
-        let current = get(&mut self.state);
-        let selected = items.iter().position(|(_, value)| value == current).unwrap_or_else(|| {
-            items.push((fallback(current), current.clone()));
-            items.len() - 1
-        });
+        let selected = select_choice(&mut items, get(&mut self.state), fallback);
         let (labels, values): (Vec<_>, Vec<_>) = items.into_iter().unzip();
         self.field(
             label,
@@ -126,11 +122,7 @@ impl<T: 'static> Form<T> {
 
     fn display(&mut self, model: &Model, get: fn(&mut T) -> &mut DisplaySelector) {
         let displays = model.env.displays.borrow();
-        let mut items = directions(true);
-        items.extend(displays.iter().map(|display| {
-            let target = DisplaySelector::Uuid(display.display_uuid.clone());
-            (display_name(&target, std::slice::from_ref(display)), target)
-        }));
+        let items = display_choices(&displays, "").collect();
         self.choice("Display", get, items, |target| display_name(target, &displays));
     }
 
@@ -208,7 +200,7 @@ pub(super) fn editor(
                     "Workspace",
                     |(workspace, _)| workspace,
                     items,
-                    |index| index.unwrap().to_string(),
+                    |index| format!("Workspace {}", index.unwrap() + 1),
                 );
                 form.choice(
                     "Mode",
@@ -226,28 +218,12 @@ pub(super) fn editor(
             L::MoveWindowToWorkspace { workspace, follow, window_id } => {
                 let mut form = Form::new((workspace.clone(), *follow, *window_id));
                 let source = model.source.borrow();
-                let named = matches!(workspace, WorkspaceSelector::Name(_));
-                let items = workspace_choices(&source)
-                    .enumerate()
-                    .map(|(index, (label, name))| {
-                        (
-                            label,
-                            if named {
-                                WorkspaceSelector::Name(name)
-                            } else {
-                                WorkspaceSelector::Index(index)
-                            },
-                        )
-                    })
-                    .collect();
+                let items = workspace_selectors(&source, workspace).collect();
                 form.choice(
                     "Workspace",
                     |(workspace, _, _)| workspace,
                     items,
-                    |workspace| match workspace {
-                        WorkspaceSelector::Index(index) => index.to_string(),
-                        WorkspaceSelector::Name(name) => name.clone(),
-                    },
+                    workspace_label,
                 );
                 form.boolean("Follow", |(_, follow, _)| follow);
                 form.system_window(|(_, _, id)| id);
@@ -358,13 +334,6 @@ pub(super) fn editor(
         _ => return None,
     };
     Some(form)
-}
-
-fn workspace_choices(source: &ConfigSource) -> impl Iterator<Item = (String, String)> + '_ {
-    (0..source.virtual_workspaces.default_workspace_count).map(|index| {
-        let name = source.virtual_workspaces.workspace_name(index);
-        (format!("{} · {name}", index + 1), name)
-    })
 }
 
 fn choices<T>(metadata: &[(&str, &str)], value: impl Fn(usize) -> Option<T>) -> Vec<(String, T)> {

@@ -62,7 +62,7 @@ pub(super) fn mode_sheet(ui: Ui, model: &Rc<Model>, old: String, operation: Keym
             cancel.set_changed(value != initial);
         }
     }));
-    let message = inline_message(&ui);
+    let message = Style::validation(&ui);
     let weak_input = Rc::downgrade(&input);
     let error = Rc::downgrade(&message);
     let weak_model = Rc::downgrade(model);
@@ -103,24 +103,9 @@ pub(super) fn modifier_combinations(f: &mut FormBuilder, model: &Rc<Model>) -> V
     let name = Rc::new(TextField::new(&ui).placeholder("Name"));
     let modifiers = Rc::new(RefCell::new(String::new()));
     let changed = modifiers.clone();
-    let message = inline_message(&ui);
-    let (capture_model, capture_error) = (Rc::downgrade(model), Rc::downgrade(&message));
+    let message = Style::validation(&ui);
     let recorder = ModifierRecorder::new(&ui)
-        .capture(move |recording| {
-            let Some(model) = capture_model.upgrade() else {
-                return Err("Settings has closed".into());
-            };
-            let result = model
-                .env
-                .shortcut_capture
-                .borrow()
-                .as_ref()
-                .map_or(Ok(()), |capture| capture(recording));
-            if recording {
-                report(&capture_error, &result);
-            }
-            result
-        })
+        .capture(recording_guard(Rc::downgrade(model), Rc::downgrade(&message)))
         .on_change(move |flags| {
             let mut tokens = Vec::new();
             for (flag, name) in MODIFIER_NAMES {

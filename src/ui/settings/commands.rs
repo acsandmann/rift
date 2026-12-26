@@ -39,8 +39,6 @@ const SECTIONS: [&str; 7] = [
 ];
 const OTHER: usize = 6;
 
-fn inline_message(ui: &Ui) -> Rc<ValidationMessage> { Style::validation(ui) }
-
 fn key_glyph(key: &str) -> &str {
     match key {
         "Left" => "←",
@@ -163,9 +161,17 @@ pub(super) fn recorded_key(key: &KeyShortcut) -> Option<String> {
 
 type Setter = Rc<dyn Fn(WmCommand)>;
 
-/// Keep content at its natural width, but below the priority at which it would set the
-/// window's minimum width, so rows shrink with the window instead.
-fn compressible(view: &impl NativeView) { Style::flexible(view); }
+fn clear_conflicts(panel: &VStack) {
+    panel.clear();
+    panel.set_hidden(true);
+}
+
+fn reset_conflicts(panel: &Weak<VStack>, error: &Weak<ValidationMessage>) {
+    if let Some(panel) = panel.upgrade() {
+        clear_conflicts(&panel);
+    }
+    report(error, &Ok(()));
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum Id {
@@ -195,9 +201,9 @@ impl PartialEq for Row {
 struct RowControls {
     presentation: cgs::ui::settings::ShortcutRow,
     name: Rc<Label>,
-    _recorder: Rc<KeyRecorder>,
+    recorder: Rc<KeyRecorder>,
     conflicts: Rc<VStack>,
-    _menu: Option<Menu>,
+    _menu: Menu,
 }
 
 impl RowControls {
@@ -235,7 +241,7 @@ struct Shortcuts {
     popover: RefCell<Option<Popover>>,
     rows: RefCell<Vec<Rc<Row>>>,
     table: Rc<Table<ShortcutItem>>,
-    advanced: RefCell<Option<Rc<cgs::ui::view::View>>>,
+    advanced: cgs::ui::view::View,
     empty: SecondaryLabel,
     welcome: Rc<VStack>,
     welcome_defaults: Rc<HStack>,
@@ -373,8 +379,7 @@ impl Shortcuts {
         );
         let (cancel_panel, cancel_error) = (Rc::downgrade(&panel), error.clone());
         let conflict = move |candidate: &KeyShortcut| {
-            panel.clear();
-            panel.set_hidden(true);
+            clear_conflicts(&panel);
             let page = page.upgrade()?;
             if parameter_error.upgrade().is_some_and(|message| !message.ns_view().isHidden()) {
                 let message = "Correct the command options before recording a shortcut".to_string();
@@ -428,11 +433,7 @@ impl Shortcuts {
                 conflict_error.clone(),
             );
             let choose = Button::new(&page.ui, "Choose Different").push().on_click(move || {
-                if let Some(panel) = weak_panel.upgrade() {
-                    panel.clear();
-                    panel.set_hidden(true);
-                }
-                report(&error, &Ok(()));
+                reset_conflicts(&weak_panel, &error);
                 if let Some(recorder) = recorder.borrow().upgrade() {
                     recorder.cancel();
                     recorder.begin_recording();
@@ -482,8 +483,7 @@ impl Shortcuts {
                         report(&error, &result);
                         if result.is_ok() {
                             if let Some(panel) = panel.upgrade() {
-                                panel.clear();
-                                panel.set_hidden(true);
+                                clear_conflicts(&panel);
                             }
                             if let Some(recorder) = recorder.borrow().upgrade() {
                                 recorder.cancel();
@@ -503,13 +503,7 @@ impl Shortcuts {
         let (page, id) = (Rc::downgrade(self), id.clone());
         let recorder = KeyRecorder::new(&self.ui)
             .capture(recording_guard(self.model.clone(), error.clone()))
-            .on_cancel(move || {
-                if let Some(panel) = cancel_panel.upgrade() {
-                    panel.clear();
-                    panel.set_hidden(true);
-                }
-                report(&cancel_error, &Ok(()));
-            })
+            .on_cancel(move || reset_conflicts(&cancel_panel, &cancel_error))
             .conflict(conflict)
             .on_change(move |value| {
                 let Some(page) = page.upgrade() else { return };
@@ -555,8 +549,8 @@ impl Shortcuts {
             Id::Unbound(_) => None,
         };
         let hotkey = key.as_deref().and_then(|key| s.hotkey(key));
-        let parameter_message = inline_message(&ui);
-        let message = inline_message(&ui);
+        let parameter_message = Style::validation(&ui);
+        let message = Style::validation(&ui);
         let error = Rc::downgrade(&parameter_message);
         let draft = Rc::new(RefCell::new(command.clone()));
         let set: Setter = if let Some(key) = &key {
@@ -579,7 +573,7 @@ impl Shortcuts {
         };
         let action_name = template(&command).map_or("Custom command", |i| actions()[i].1);
         let name = Rc::new(Style::name(&ui, action_name));
-        compressible(&*name);
+        Style::flexible(&*name);
         let parameter: Option<Box<dyn NativeView>> = if simple_parameter(&command) {
             self.model.upgrade().and_then(|model| {
                 parameters(ui, &model, &command, key.is_none(), set.clone(), error.clone())
@@ -699,7 +693,7 @@ impl Shortcuts {
                     page.remove(remove_key.clone(), expected.clone(), &error, |_| {});
                 }
             }));
-            if self.mode() == "default" {
+            if self.mode.borrow().as_str() == "default" {
                 if let Some(default_key) = defaults().keys.iter().find_map(|(key, value)| {
                     (value == &command)
                         .then(|| defaults().hotkey(key).map(|key| key.to_string()))
@@ -730,8 +724,8 @@ impl Shortcuts {
             presentation,
             name,
             conflicts,
-            _recorder: recorder,
-            _menu: Some(menu),
+            recorder,
+            _menu: menu,
         }
     }
 
@@ -852,11 +846,7 @@ impl Shortcuts {
         drop(displays);
         let changed = old.len() != rows.len()
             || old.iter().zip(&rows).any(|(old, row)| !Rc::ptr_eq(old, row));
-        if changed {
-            *self.rows.borrow_mut() = rows;
-        } else {
-            *self.rows.borrow_mut() = old.clone();
-        }
+        *self.rows.borrow_mut() = rows;
         drop(old);
         if changed {
             self.close_inspector();
@@ -927,7 +917,7 @@ impl Shortcuts {
             && !self.all_actions.get()
             && !rows.iter().any(|row| matches!(row.id, Id::Bound(_)));
         self.welcome.set_hidden(!onboarding);
-        self.welcome_defaults.set_hidden(self.mode() != "default");
+        self.welcome_defaults.set_hidden(self.mode.borrow().as_str() != "default");
         self.empty.set_hidden(any || onboarding);
         if onboarding {
             items.insert(0, ShortcutItem::Welcome);
@@ -975,8 +965,8 @@ impl Shortcuts {
         self.close_inspector();
         let ui = self.ui;
         let draft = Rc::new(RefCell::new(command.clone()));
-        let parameter_error = inline_message(&ui);
-        let message = inline_message(&ui);
+        let parameter_error = Style::validation(&ui);
+        let message = Style::validation(&ui);
         let conflicts = Rc::new(VStack::new(&ui));
         conflicts.set_hidden(true);
         let params = Rc::new(VStack::new(&ui));
@@ -1028,8 +1018,7 @@ impl Shortcuts {
                 return;
             }
             *selected.borrow_mut() = actions()[i].2.clone();
-            conflict_panel.clear();
-            conflict_panel.set_hidden(true);
+            clear_conflicts(&conflict_panel);
             report(&conflict_message, &Ok(()));
             show_parameters();
         });
@@ -1068,8 +1057,9 @@ impl Shortcuts {
     fn reset_mode(self: &Rc<Self>) {
         let Some(model) = self.model.upgrade() else { return };
         let mode = self.mode();
+        let is_default = mode == "default";
         let original = model.source.borrow().keymap(&mode).cloned().unwrap_or_default();
-        let replacement: std::collections::BTreeMap<String, WmCommand> = if mode == "default" {
+        let replacement: std::collections::BTreeMap<String, WmCommand> = if is_default {
             defaults()
                 .keys
                 .iter()
@@ -1084,7 +1074,7 @@ impl Shortcuts {
         let (model_ref, error) = (Rc::downgrade(&model), Rc::downgrade(&message));
         let confirm = Button::new(
             &self.ui,
-            if mode == "default" {
+            if is_default {
                 "Restore Defaults"
             } else {
                 "Clear Mode"
@@ -1120,7 +1110,7 @@ impl Shortcuts {
                         model.close_sheet();
                     }
                 });
-        let text = if self.mode() == "default" {
+        let text = if is_default {
             "Restore the shipped shortcuts in Default mode? Other modes and reusable modifiers are kept."
         } else {
             "Remove every shortcut in this mode? Other modes and reusable modifiers are kept."
@@ -1132,7 +1122,7 @@ impl Shortcuts {
         show_sheet(
             self.ui,
             &model,
-            if self.mode() == "default" {
+            if is_default {
                 "Restore Shortcuts"
             } else {
                 "Clear Mode"
@@ -1177,10 +1167,9 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
                         Box::new(Style::pane_item(&ui, page.empty.ns_view().retain()))
                             as Box<dyn NativeView>
                     }
-                    ShortcutItem::Advanced => page.advanced.borrow().as_ref().map_or_else(
-                        || Box::new(Label::new(&ui, "")) as Box<dyn NativeView>,
-                        |view| Box::new(view.ns_view().retain()) as Box<dyn NativeView>,
-                    ),
+                    ShortcutItem::Advanced => {
+                        Box::new(page.advanced.ns_view().retain()) as Box<dyn NativeView>
+                    }
                 }
             })
             .group_rows(|item| matches!(item, ShortcutItem::Section(_)))
@@ -1196,7 +1185,11 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
         popover: RefCell::new(None),
         rows: RefCell::new(Vec::new()),
         table: table.clone(),
-        advanced: RefCell::new(None),
+        advanced: Style::advanced(
+            &ui,
+            "Advanced: reusable modifier combinations",
+            modifier_combinations(&mut f, model),
+        ),
         welcome: Rc::new(Style::welcome_container(&ui)),
         welcome_defaults: Rc::new(HStack::new(&ui)),
         empty: Style::empty(
@@ -1212,7 +1205,7 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
     f.sync.push(Box::new(move |s| {
         let mut modes = vec!["default".to_string()];
         modes.extend(s.binding_modes.keys().cloned());
-        if !modes.contains(&sync_page.mode()) {
+        if !modes.contains(&sync_page.mode.borrow()) {
             *sync_page.mode.borrow_mut() = "default".into();
         }
         if *names.borrow() != modes {
@@ -1224,9 +1217,8 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
                     page.close_inspector();
                     for row in page.rows.borrow().iter() {
                         if let Some(controls) = row.controls.get() {
-                            controls._recorder.cancel();
-                            controls.conflicts.clear();
-                            controls.conflicts.set_hidden(true);
+                            controls.recorder.cancel();
+                            clear_conflicts(&controls.conflicts);
                         }
                     }
                     if let Some(menu) = unsafe { clicked.menu() } {
@@ -1243,9 +1235,11 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
             }
             *names.borrow_mut() = modes.clone();
         }
+        let mode = sync_page.mode.borrow();
         for (item, name) in sync_keymaps.ns_menu().itemArray().iter().zip(&modes) {
-            item.setState(if *name == sync_page.mode() { 1 } else { 0 });
+            item.setState(if *name == *mode { 1 } else { 0 });
         }
+        drop(mode);
         sync_page.rebuild(s);
     }));
     let weak = Rc::downgrade(&page);
@@ -1374,12 +1368,6 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
         defaults,
         page.welcome_defaults.clone(),
     ));
-    let combinations = modifier_combinations(&mut f, model);
-    *page.advanced.borrow_mut() = Some(Rc::new(Style::advanced(
-        &ui,
-        "Advanced: reusable modifier combinations",
-        combinations,
-    )));
     let body = Style::body(&ui, table);
     let mut result = f.finish(cgs::ui::settings::ScrollHeader::new(&ui, filters, body));
     result.header = Some(toolbar);
@@ -1389,6 +1377,16 @@ pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_search_normalizes_aliases_and_glyphs() {
+        assert_eq!(search_query("⌘⌥⌃⇧←→↑↓"), "meta+alt+ctrl+shift+leftrightupdown");
+        assert_eq!(search_query("COMMAND Cmd Option Control"), "meta meta alt ctrl");
+        assert_eq!(
+            search_query("Workspaces Displays Layouts Above Below É"),
+            "workspace display layout up down é"
+        );
+    }
 
     #[test]
     fn titles_name_parameters_and_commands_round_trip_as_toml() {

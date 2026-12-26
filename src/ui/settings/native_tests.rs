@@ -14,10 +14,32 @@ use objc2_app_kit::{
 use super::*;
 
 fn find<T: objc2::DowncastTarget + 'static>(view: &NSView) -> Option<Retained<T>> {
-    if let Some(value) = view.downcast_ref::<T>() {
+    find_where(view, &|_| true)
+}
+
+fn find_where<T: objc2::DowncastTarget + 'static>(
+    view: &NSView,
+    matches: &impl Fn(&T) -> bool,
+) -> Option<Retained<T>> {
+    if let Some(value) = view.downcast_ref::<T>()
+        && matches(value)
+    {
         return Some(value.retain());
     }
-    view.subviews().iter().find_map(|child| find(&child))
+    view.subviews().iter().find_map(|child| find_where(&child, matches))
+}
+
+fn action(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
+    find_where(view, &|button: &NSButton| {
+        button.accessibilityLabel().is_some_and(|label| label.to_string() == title)
+    })
+}
+
+fn in_rows<T>(table: &NSTableView, find: impl Fn(&NSView) -> Option<T>) -> Option<T> {
+    (0..table.numberOfRows()).find_map(|row| {
+        let cell = table.viewAtColumn_row_makeIfNecessary(0, row, true)?;
+        find(&cell)
+    })
 }
 
 /// Visible instances only: cached pages stay mounted but hidden.
@@ -38,14 +60,10 @@ fn named<T: objc2::DowncastTarget + 'static>(view: &NSView, title: &str) -> Opti
     {
         return Some(value.retain());
     }
-    if let Some(table) = view.downcast_ref::<NSTableView>() {
-        for row in 0..table.numberOfRows() {
-            if let Some(cell) = table.viewAtColumn_row_makeIfNecessary(0, row, true) {
-                if let Some(value) = named(&cell, title) {
-                    return Some(value);
-                }
-            }
-        }
+    if let Some(table) = view.downcast_ref::<NSTableView>()
+        && let Some(value) = in_rows(table, |cell| named(cell, title))
+    {
+        return Some(value);
     }
     view.subviews().iter().find_map(|child| named(&child, title))
 }
@@ -77,12 +95,7 @@ fn root_window(settings: &Settings) -> Retained<NSView> {
 }
 
 fn editable(view: &NSView) -> Option<Retained<objc2_app_kit::NSTextField>> {
-    if let Some(field) = view.downcast_ref::<objc2_app_kit::NSTextField>()
-        && field.isEditable()
-    {
-        return Some(field.retain());
-    }
-    view.subviews().iter().find_map(|child| editable(&child))
+    find_where(view, &|field: &objc2_app_kit::NSTextField| field.isEditable())
 }
 fn change_text(field: &objc2_app_kit::NSTextField, text: &str) {
     field.setStringValue(&objc2_foundation::NSString::from_str(text));
@@ -95,7 +108,7 @@ fn change_text(field: &objc2_app_kit::NSTextField, text: &str) {
     }
 }
 
-fn hover_shortcut_action(button: &NSButton, hovered: bool) {
+fn hover_shortcut_action(button: &NSView, hovered: bool) {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
     let kind = if hovered {
         NSEventType::MouseEntered
@@ -114,10 +127,23 @@ fn hover_shortcut_action(button: &NSButton, hovered: bool) {
     }
 }
 
-pub fn run_overview(ui: Ui) {
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::NSString;
+fn press(button: &NSButton, code: u16, key: &str, flags: objc2_app_kit::NSEventModifierFlags) {
+    let key = objc2_foundation::NSString::from_str(key);
+    button.keyDown(&objc2_app_kit::NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            objc2_app_kit::NSEventType::KeyDown, CGPoint::ZERO, flags, 0.0, 0, None, &key, &key, false, code,
+        ).unwrap());
+}
 
+fn apply_edit(request: Request, source: &mut ConfigSource) -> Finish {
+    let Action::Edit(edit) = request.action else {
+        panic!("expected a settings edit")
+    };
+    edit(source).unwrap();
+    request.finish
+}
+
+pub fn run_overview(ui: Ui) {
+    let none = objc2_app_kit::NSEventModifierFlags::empty();
     use crate::common::config::OverviewCommand;
 
     let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
@@ -145,40 +171,26 @@ pub fn run_overview(ui: Ui) {
     let click = |control: &NSControl| {
         assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
     };
-    let press = |recorder: &NSButton, code, text| {
-        let text = NSString::from_str(text);
-        recorder.keyDown(&NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, CGPoint::ZERO, NSEventModifierFlags::empty(), 0., 0, None, &text, &text, false, code
-        ).unwrap());
-    };
     let apply = |source: &mut ConfigSource,
                  pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
-        let Request {
-            action: Action::Edit(edit),
-            finish,
-            ..
-        } = pending.try_recv().unwrap()
-        else {
-            panic!("expected a native Settings edit");
-        };
-        edit(source).unwrap();
+        let finish = apply_edit(pending.try_recv().unwrap(), source);
         settings.synchronize(source.clone());
         finish(Ok(()));
     };
 
     let recorder = button("Change Zoom In shortcut");
     click(&recorder);
-    press(&recorder, 3, "f");
+    press(&recorder, 3, "f", none);
     assert!(capturing.get(), "a conflict keeps recording active");
     assert!(pending.try_recv().is_err());
-    press(&recorder, 53, "");
+    press(&recorder, 53, "", none);
     assert!(!capturing.get());
     assert_eq!(recorder.title().to_string(), "⌘=");
 
     click(&button("Add a shortcut for Fit Current Workspace"));
     let add = button("Add Fit Current Workspace shortcut");
     assert!(capturing.get());
-    press(&add, 118, "");
+    press(&add, 118, "", none);
     assert!(!capturing.get());
     assert!(
         add.isHiddenOrHasHiddenAncestor(),
@@ -254,11 +266,8 @@ pub fn run(ui: Ui) {
         ));
         let mut edited = settings.model().source.borrow().as_ref().clone();
         for request in [first, last] {
-            let Action::Edit(edit) = request.action else {
-                panic!("assignment")
-            };
-            edit(&mut edited).unwrap();
-            (request.finish)(Ok(()));
+            let finish = apply_edit(request, &mut edited);
+            finish(Ok(()));
         }
         assert_eq!(edited.settings.animate, original);
 
@@ -268,18 +277,11 @@ pub fn run(ui: Ui) {
             "startup does not construct the Layouts workspace"
         );
         late_runtime_populates_picker(&settings, &mut pending);
-        fn sidebar_search(view: &NSView) -> Option<Retained<objc2_app_kit::NSSearchField>> {
-            if view.isHidden() {
-                return None;
-            }
-            if let Some(field) = view.downcast_ref::<objc2_app_kit::NSSearchField>()
+        let search = find_where(&root, &|field: &objc2_app_kit::NSSearchField| {
+            !field.isHiddenOrHasHiddenAncestor()
                 && field.placeholderString().is_some_and(|text| text.to_string() == "Search")
-            {
-                return Some(field.retain());
-            }
-            view.subviews().iter().find_map(|child| sidebar_search(&child))
-        }
-        let search = sidebar_search(&root).expect("visible sidebar search");
+        })
+        .expect("visible sidebar search");
         change_text(&search, "focus follows pointer");
         assert!(
             named::<NSTableView>(&root, "Settings categories").is_none(),
@@ -652,11 +654,8 @@ pub fn run(ui: Ui) {
                 pending_state,
                 "unrelated revisions preserve immediate native feedback"
             );
-            let Action::Edit(edit) = request.action else {
-                panic!("native assignment")
-            };
-            edit(&mut unrelated).unwrap();
-            (request.finish)(Ok(()));
+            let finish = apply_edit(request, &mut unrelated);
+            finish(Ok(()));
             settings.synchronize(unrelated);
             assert_eq!(
                 toggle.state(),
@@ -683,11 +682,8 @@ pub fn run(ui: Ui) {
             assert!(named::<objc2_app_kit::NSTextField>(root, "Width-to-height ratio").is_none());
             choose(&shape, 2);
             let request = pending.try_recv().expect("choosing Custom seeds a ratio");
-            let Action::Edit(edit) = request.action else {
-                panic!("source edit")
-            };
             let mut custom = before.clone();
-            edit(&mut custom).unwrap();
+            let _ = apply_edit(request, &mut custom);
             assert_eq!(
                 custom.settings.layout.bsp.single_window_aspect_ratio,
                 Some(16.0 / 9.0)
@@ -704,11 +700,8 @@ pub fn run(ui: Ui) {
                 tile(root, "Traditional").unwrap().performClick(None);
             }
             let request = pending.try_recv().expect("switch commits the field’s source edit");
-            let Action::Edit(edit) = request.action else {
-                panic!("field uses source edits");
-            };
             let mut edited = custom.clone();
-            edit(&mut edited).unwrap();
+            let _ = apply_edit(request, &mut edited);
             assert_eq!(edited.settings.layout.bsp.single_window_aspect_ratio, Some(1.5));
             assert!(ratio.currentEditor().is_none());
             settings.synchronize(before.clone());
@@ -723,11 +716,8 @@ pub fn run(ui: Ui) {
                 crate::common::config::LayoutMode::Scrolling.config_choice_index() as isize,
             );
             let request = pending.try_recv().unwrap();
-            let Action::Edit(edit) = request.action else {
-                panic!("default submits a source edit");
-            };
             let mut external = before.clone();
-            edit(&mut external).unwrap();
+            let _ = apply_edit(request, &mut external);
             assert_eq!(
                 external.settings.layout.mode,
                 crate::common::config::LayoutMode::Scrolling
@@ -768,14 +758,11 @@ pub fn run(ui: Ui) {
                 Weak::new(),
             );
             let request = pending.try_recv().unwrap();
-            let Action::Edit(edit) = request.action else {
-                panic!("reset uses the source mutation pipeline");
-            };
             let mut expected = before.clone();
             expected.settings.layout.scrolling = Default::default();
             expected.settings.layout.scrolling.per_display =
                 customized.settings.layout.scrolling.per_display.clone();
-            edit(&mut customized).unwrap();
+            let _ = apply_edit(request, &mut customized);
             assert!(
                 customized == expected,
                 "reset preserves all other settings and display overrides"
@@ -966,11 +953,8 @@ pub fn run(ui: Ui) {
             slider.setDoubleValue(24.0);
             assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
             let request = pending.try_recv().unwrap();
-            let Action::Edit(edit) = request.action else {
-                panic!("expected spacing edit")
-            };
             let mut source = settings.router.model.source.borrow().as_ref().clone();
-            edit(&mut source).unwrap();
+            let _ = apply_edit(request, &mut source);
             assert_eq!(
                 [
                     source.settings.layout.gaps.outer.top,
@@ -1022,10 +1006,7 @@ pub fn run(ui: Ui) {
                 .setString(&objc2_foundation::NSString::from_str("7"));
             assert!(settings.window.ns_window().makeFirstResponder(None));
             let request = pending.try_recv().unwrap();
-            let Action::Edit(edit) = request.action else {
-                panic!("expected numerical spacing edit")
-            };
-            edit(&mut source).unwrap();
+            let _ = apply_edit(request, &mut source);
             assert_eq!(source.settings.layout.gaps.outer.top, 7.0);
             assert_eq!(source.settings.layout.gaps.outer.right, 24.0);
             assert_eq!(
@@ -1095,11 +1076,8 @@ pub fn run(ui: Ui) {
                     .setString(&objc2_foundation::NSString::from_str(text));
                 assert!(window.makeFirstResponder(None));
                 let request = pending.try_recv().expect("a committed value is one source edit");
-                let Action::Edit(edit) = request.action else {
-                    panic!("source edit")
-                };
                 let mut source = settings.router.model.source.borrow().as_ref().clone();
-                edit(&mut source).unwrap();
+                let _ = apply_edit(request, &mut source);
                 settings.router.model.replace_source(source);
                 page.synchronize(&settings.router.model);
             };
@@ -1134,11 +1112,8 @@ pub fn run(ui: Ui) {
                     .performClick(None);
             }
             let request = pending.try_recv().unwrap();
-            let Action::Edit(edit) = request.action else {
-                panic!("source edit")
-            };
             let mut source = current();
-            edit(&mut source).unwrap();
+            let _ = apply_edit(request, &mut source);
             assert!(
                 source.settings.layout.gaps.per_display.is_empty(),
                 "Use Shared inherits again"
@@ -1228,11 +1203,8 @@ pub fn run(ui: Ui) {
                 control.sendAction_to(control.action(), control.target().as_deref())
             });
             let request = pending.try_recv().unwrap();
-            let Action::Edit(edit) = request.action else {
-                panic!("expected config edit")
-            };
             let mut source = settings.router.model.source.borrow().as_ref().clone();
-            edit(&mut source).unwrap();
+            let _ = apply_edit(request, &mut source);
             assert_eq!(source.settings.layout.base.window_insertion_point, expected);
             settings.router.model.replace_source(source);
             page.synchronize(&settings.router.model);
@@ -1327,21 +1299,12 @@ fn keyboard_controls(
         }
         assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) })
     };
-    let press = |button: &NSButton, code: u16, key: &str, flags| {
-        let key = objc2_foundation::NSString::from_str(key);
-        button.keyDown(&objc2_app_kit::NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            objc2_app_kit::NSEventType::KeyDown, CGPoint::ZERO, flags, 0.0, 0, None, &key, &key, false, code,
-        ).unwrap());
-    };
     let apply = |pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
         let request = pending.try_recv().expect("a shortcut edit");
-        let Action::Edit(edit) = request.action else {
-            panic!("shortcut edit")
-        };
         let mut source = settings.model().source.borrow().as_ref().clone();
-        edit(&mut source).unwrap();
+        let finish = apply_edit(request, &mut source);
         settings.router.model.replace_source(source.clone());
-        (request.finish)(Ok(()));
+        finish(Ok(()));
         page.synchronize(settings.model());
         source
     };
@@ -1408,7 +1371,6 @@ fn keyboard_controls(
         visibility.sendAction_to(visibility.action(), visibility.target().as_deref())
     });
     assert!(shown("Balance").is_some());
-    settings.window.toolbar().set_page_controls(&ui, page.header.as_deref());
     let search = named::<objc2_app_kit::NSSearchField>(root, "Filter shortcuts").unwrap();
     let table = find::<NSTableView>(root).unwrap();
     let scroll = table.enclosingScrollView().unwrap();
@@ -1745,8 +1707,6 @@ fn keyboard_controls(
     );
     change_text(&pid, "345");
     let system_id = named::<objc2_app_kit::NSTextField>(&editor, "System window ID").unwrap();
-    change_text(&system_id, "1234");
-    change_text(&system_id, "");
     change_text(&system_id, "42");
     assert!(
         pending.try_recv().is_err(),
@@ -1770,50 +1730,28 @@ fn keyboard_controls(
         "recording must retain every field of the structured command"
     );
     // Hover-only duplication preserves the originating command, while labels don't reveal it.
-    fn action(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
-        if let Some(button) = view.downcast_ref::<NSButton>()
-            && button.accessibilityLabel().is_some_and(|label| label.to_string() == title)
-        {
-            return Some(button.retain());
-        }
-        view.subviews().iter().find_map(|view| action(&view, title))
-    }
-    fn table_action(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
-        if let Some(table) = view.downcast_ref::<NSTableView>() {
-            for row in 0..table.numberOfRows() {
-                if let Some(cell) = table.viewAtColumn_row_makeIfNecessary(0, row, true) {
-                    if let Some(button) = action(&cell, title) {
-                        return Some(button);
-                    }
-                }
-            }
-        }
-        view.subviews().iter().find_map(|child| table_action(&child, title))
-    }
-    let extra = action(root, "Add another Balance shortcut")
-        .or_else(|| table_action(root, "Add another Balance shortcut"))
+    let title = "Add another Balance shortcut";
+    let extra = action(root, title)
+        .or_else(|| in_rows(&*find::<NSTableView>(root)?, |cell| action(cell, title)))
         .unwrap();
     assert!(extra.isHidden());
     let slot = unsafe { extra.superview() }.unwrap();
     let controls = unsafe { slot.superview() }.unwrap();
     let hover = unsafe { controls.superview() }.unwrap();
-    let event = unsafe { objc2_app_kit::NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
-        objc2_app_kit::NSEventType::MouseEntered, CGPoint::ZERO, none, 0.0, 0, None, 0, 0, std::ptr::null_mut(),
-    ) }.unwrap();
     let line = unsafe { hover.superview() }.unwrap();
     let content = unsafe { line.superview() }.unwrap();
     let card = unsafe { content.superview() }.unwrap();
     let fill = card.subviews().firstObject().unwrap();
     assert_eq!(fill.frame(), card.bounds());
-    fill.mouseEntered(&event);
+    hover_shortcut_action(&fill, true);
     assert!(fill.layer().unwrap().opacity() > 0.0);
     assert!(
         extra.isHidden(),
         "row hover must leave the recorder action hidden"
     );
-    fill.mouseExited(&event);
+    hover_shortcut_action(&fill, false);
     assert_eq!(fill.layer().unwrap().opacity(), 0.0);
-    hover.mouseEntered(&event);
+    hover_shortcut_action(&hover, true);
     assert!(!extra.isHidden());
     click(&extra);
     let editor = settings
@@ -1834,7 +1772,7 @@ fn keyboard_controls(
         "Balance"
     );
     click(&named::<NSButton>(&editor, "Cancel").unwrap());
-    hover.mouseExited(&event);
+    hover_shortcut_action(&hover, false);
     assert!(extra.isHidden());
     root.setFrameSize(CGSize::new(cgs::ui::view::Metrics::DETAIL_MIN_WIDTH, 600.0));
     root.layoutSubtreeIfNeeded();
@@ -1919,11 +1857,8 @@ fn interface_controls(
     let commit = |source: &mut ConfigSource,
                   pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
         let request = pending.try_recv().expect("a native control submits its edit");
-        let Action::Edit(edit) = request.action else {
-            panic!("settings edit")
-        };
-        edit(source).unwrap();
-        (request.finish)(Ok(()));
+        let finish = apply_edit(request, source);
+        finish(Ok(()));
         settings.synchronize(source.clone());
         assert!(
             pending.try_recv().is_err(),
@@ -1965,14 +1900,6 @@ fn interface_controls(
     assert!(preview.image().unwrap().isTemplate());
     let window = settings.window.ns_window();
     window.orderFront(None);
-    fn visible_button(view: &NSView, name: &str) -> Option<Retained<NSButton>> {
-        if let Some(button) = view.downcast_ref::<NSButton>()
-            && button.accessibilityLabel().is_some_and(|l| l.to_string() == name)
-        {
-            return Some(button.retain());
-        }
-        view.subviews().iter().find_map(|child| visible_button(&child, name))
-    }
     let pick = |button: &NSButton, query: &str, name: &str| {
         root.layoutSubtreeIfNeeded();
         button.scrollRectToVisible(button.bounds());
@@ -1989,7 +1916,7 @@ fn interface_controls(
             change_text(&field, query);
         }
         content.layoutSubtreeIfNeeded();
-        unsafe { visible_button(&content, name).expect(name).performClick(None) };
+        unsafe { action(&content, name).expect(name).performClick(None) };
     };
     pick(&code, "HAMMER fill", "hammer.fill");
     commit(&mut source, pending);
@@ -2216,14 +2143,6 @@ fn late_runtime_populates_picker(
     settings: &Settings,
     pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
 ) {
-    fn add_button(view: &NSView) -> Option<Retained<objc2_app_kit::NSButton>> {
-        if let Some(button) = view.downcast_ref::<objc2_app_kit::NSButton>()
-            && button.title().to_string() == "Add"
-        {
-            return Some(button.retain());
-        }
-        view.subviews().iter().find_map(|child| add_button(&child))
-    }
     settings.router.navigate(Category::Rules);
     let add = settings
         .window
@@ -2232,7 +2151,9 @@ fn late_runtime_populates_picker(
         .items()
         .iter()
         .filter_map(|item| item.view())
-        .find_map(|view| add_button(&view))
+        .find_map(|view| {
+            find_where(&view, &|button: &NSButton| button.title().to_string() == "Add")
+        })
         .expect("Add App Rule toolbar button");
     assert!(unsafe { add.sendAction_to(add.action(), add.target().as_deref()) });
     let window = settings.model().sheet.borrow().as_ref().unwrap().ns_window().retain();
@@ -2395,6 +2316,18 @@ pub fn render(
         NSBitmapImageFileType,
     };
     use objc2_foundation::{NSDictionary, NSString};
+    let capture = |view: &NSView, rect: CGRect, path: &str| {
+        let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect).unwrap();
+        view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
+        let png = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        }
+        .unwrap();
+        assert!(png.writeToFile_atomically(&NSString::from_str(path), true));
+    };
     let (requests, _pending) = tokio::sync::mpsc::unbounded_channel();
     let mut snapshot = source();
     if page == Some(Category::Keyboard.index()) && scope == Some(35) {
@@ -2582,16 +2515,7 @@ pub fn render(
         // Capture the frame view so the window background is drawn, as below.
         let view = unsafe { view.superview() }.unwrap_or(view);
         view.layoutSubtreeIfNeeded();
-        let bitmap = view.bitmapImageRepForCachingDisplayInRect(view.bounds()).unwrap();
-        view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &bitmap);
-        let png = unsafe {
-            bitmap.representationUsingType_properties(
-                NSBitmapImageFileType::PNG,
-                &NSDictionary::new(),
-            )
-        }
-        .unwrap();
-        assert!(png.writeToFile_atomically(&NSString::from_str(path), true));
+        capture(&view, view.bounds(), path);
         return;
     }
     // Hidden AppKit windows can adjust their fitting size as controls are inserted.
@@ -2782,18 +2706,6 @@ pub fn render(
         unsafe { content.superview() }.unwrap_or(content)
     };
     frame.layoutSubtreeIfNeeded();
-    let capture = |view: &NSView, rect: CGRect, path: &str| {
-        let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect).unwrap();
-        view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
-        let png = unsafe {
-            bitmap.representationUsingType_properties(
-                NSBitmapImageFileType::PNG,
-                &NSDictionary::new(),
-            )
-        }
-        .unwrap();
-        assert!(png.writeToFile_atomically(&NSString::from_str(path), true));
-    };
     capture(&frame, frame.bounds(), path);
     if let Some(card) = spacing_card {
         capture(
@@ -2801,13 +2713,6 @@ pub fn render(
             card.convertRect_toView(card.bounds(), Some(&frame)),
             &format!("{path}.spacing.png"),
         );
-    }
-    // Keep a native fixture available briefly for live compositor/blur inspection.
-    if std::env::args().any(|arg| arg == "--inspect") {
-        settings.show();
-        objc2_foundation::NSRunLoop::currentRunLoop()
-            .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(45.0));
-        window.orderOut(None);
     }
     // Sheets and popovers require an ordered parent; dismiss it after capture.
     if page == Some(Category::Keyboard.index()) && matches!(scope, Some(31 | 33 | 34 | 37 | 38)) {

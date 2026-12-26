@@ -135,7 +135,7 @@ pub(super) fn argument(
                 .get(i)
                 .filter(|name| !name.is_empty())
                 .cloned()
-                .unwrap_or((i + 1).to_string()),
+                .unwrap_or_else(|| (i + 1).to_string()),
             Arg::Layout(mode) => {
                 let label = super::pages::layout_title(mode);
                 match cmd {
@@ -175,15 +175,9 @@ pub(super) fn display_name(target: &DisplaySelector, displays: &[ScreenInfo]) ->
     match target {
         DisplaySelector::Direction(direction) => format!("{direction:?}"),
         DisplaySelector::Index(index) => format!("Display {} (index)", index + 1),
-        DisplaySelector::Uuid(uuid) => displays
-            .iter()
-            .find(|display| display.display_uuid == *uuid)
-            .map_or("(disconnected display)".into(), |display| {
-                display
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("Display {}", display.id.as_u32()))
-            }),
+        DisplaySelector::Uuid(uuid) => {
+            editors::display_name(displays, uuid).unwrap_or_else(|| "(disconnected display)".into())
+        }
     }
 }
 pub(super) fn keymap_title(name: &str) -> &str { if name == "default" { "Default" } else { name } }
@@ -208,67 +202,77 @@ pub(super) fn title(cmd: &WmCommand, s: &ConfigSource, displays: &[ScreenInfo]) 
     }
 }
 
-/// A settings selector keeping a current value that
-/// `items` doesn't include.
-pub(super) fn choice<T: Clone + PartialEq + 'static>(
-    ui: Ui,
-    mut items: Vec<(String, T)>,
-    current: T,
-    make: impl Fn(T) -> WmCommand + 'static,
-    set: &Setter,
-) -> Box<dyn NativeView> {
-    let selected = items.iter().position(|(_, value)| *value == current).unwrap_or_else(|| {
-        items.push(("Current".into(), current));
+fn select_choice<T: Clone + PartialEq>(
+    items: &mut Vec<(String, T)>,
+    current: &T,
+    fallback: impl FnOnce(&T) -> String,
+) -> usize {
+    items.iter().position(|(_, value)| value == current).unwrap_or_else(|| {
+        items.push((fallback(current), current.clone()));
         items.len() - 1
-    });
-    let popup = Style::choices(&ui, items.iter().map(|(name, _)| name));
-    popup.set_selected(selected);
-    let set = set.clone();
-    Box::new(popup.on_change(move |i| set(make(items[i].1.clone()))))
+    })
 }
 
-pub(super) fn directions(display: bool) -> Vec<(String, DisplaySelector)> {
+fn choice<T: Clone + PartialEq + 'static>(
+    ui: Ui,
+    mut items: Vec<(String, T)>,
+    current: &T,
+    fallback: impl FnOnce(&T) -> String,
+    set: impl Fn(T) + 'static,
+) -> Box<dyn NativeView> {
+    let selected = select_choice(&mut items, current, fallback);
+    let popup = Style::choices(&ui, items.iter().map(|(name, _)| name));
+    popup.set_selected(selected);
+    Box::new(popup.on_change(move |i| set(items[i].1.clone())))
+}
+
+fn workspace_choices(source: &ConfigSource) -> impl Iterator<Item = (String, String)> + '_ {
+    (0..source.virtual_workspaces.default_workspace_count).map(|index| {
+        let name = source.virtual_workspaces.workspace_name(index);
+        (format!("{} · {name}", index + 1), name)
+    })
+}
+
+fn workspace_selectors<'a>(
+    source: &'a ConfigSource,
+    current: &WorkspaceSelector,
+) -> impl Iterator<Item = (String, WorkspaceSelector)> + 'a {
+    let named = matches!(current, WorkspaceSelector::Name(_));
+    workspace_choices(source).enumerate().map(move |(index, (label, name))| {
+        let value = if named {
+            WorkspaceSelector::Name(name)
+        } else {
+            WorkspaceSelector::Index(index)
+        };
+        (label, value)
+    })
+}
+
+fn workspace_label(workspace: &WorkspaceSelector) -> String {
+    match workspace {
+        WorkspaceSelector::Index(index) => format!("Workspace {}", index + 1),
+        WorkspaceSelector::Name(name) => name.clone(),
+    }
+}
+
+fn display_choices<'a>(
+    displays: &'a [ScreenInfo],
+    prefix: &'static str,
+) -> impl Iterator<Item = (String, DisplaySelector)> + 'a {
     [
-        Direction::Left,
-        Direction::Right,
-        Direction::Up,
-        Direction::Down,
+        ("Left of current display", Direction::Left),
+        ("Right of current display", Direction::Right),
+        ("Above current display", Direction::Up),
+        ("Below current display", Direction::Down),
     ]
     .into_iter()
-    .map(|d| {
-        let name = match d {
-            Direction::Left => "Left",
-            Direction::Right => "Right",
-            Direction::Up => {
-                if display {
-                    "Above"
-                } else {
-                    "Up"
-                }
-            }
-            Direction::Down => {
-                if display {
-                    "Below"
-                } else {
-                    "Down"
-                }
-            }
-        };
-        let name = if display {
-            format!(
-                "{name} {}current display",
-                if matches!(d, Direction::Left | Direction::Right) {
-                    "of "
-                } else {
-                    ""
-                }
-            )
-        } else {
-            name.into()
-        };
-        (name, DisplaySelector::Direction(d))
-    })
-    .collect()
+    .map(|(name, d)| (name.into(), DisplaySelector::Direction(d)))
+    .chain(displays.iter().map(move |display| {
+        let target = DisplaySelector::Uuid(display.display_uuid.clone());
+        let mut name = display_name(&target, std::slice::from_ref(display));
+        name.insert_str(0, prefix);
+        (name, target)
+    }))
 }
 
 pub(super) fn has_parameters(cmd: &WmCommand) -> bool {
@@ -292,7 +296,6 @@ pub(super) fn has_parameters(cmd: &WmCommand) -> bool {
 
 pub(super) fn command_argument(command: &WmCommand) -> Option<(Arg, bool)> {
     match command {
-        // This legacy form keeps its full TOML editor, including follow/window targets.
         WmCommand::ReactorCommand(Command::Layout(L::MoveWindowToWorkspace { .. })) => None,
         WmCommand::Wm(command) => command.command_argument(),
         WmCommand::ReactorCommand(Command::Layout(command)) => command.command_argument(),
@@ -378,25 +381,43 @@ pub(super) fn summary(cmd: &WmCommand, source: &ConfigSource, displays: &[Screen
 }
 
 pub(super) fn search_query(query: &str) -> String {
-    query
-        .to_lowercase()
-        .replace('⌘', "meta+")
-        .replace('⌥', "alt+")
-        .replace('⌃', "ctrl+")
-        .replace('⇧', "shift+")
-        .replace("command", "meta")
-        .replace("cmd", "meta")
-        .replace("option", "alt")
-        .replace("control", "ctrl")
-        .replace("workspaces", "workspace")
-        .replace("displays", "display")
-        .replace("layouts", "layout")
-        .replace("above", "up")
-        .replace("below", "down")
-        .replace('←', "left")
-        .replace('→', "right")
-        .replace('↑', "up")
-        .replace('↓', "down")
+    const WORDS: [(&str, &str); 9] = [
+        ("command", "meta"),
+        ("cmd", "meta"),
+        ("option", "alt"),
+        ("control", "ctrl"),
+        ("workspaces", "workspace"),
+        ("displays", "display"),
+        ("layouts", "layout"),
+        ("above", "up"),
+        ("below", "down"),
+    ];
+    let mut result = String::with_capacity(query.len());
+    let mut rest = query;
+    while let Some(ch) = rest.chars().next() {
+        if ch.is_ascii_alphabetic()
+            && let Some((word, replacement)) = WORDS.iter().find(|(word, _)| {
+                rest.get(..word.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+            })
+        {
+            result.push_str(replacement);
+            rest = &rest[word.len()..];
+            continue;
+        }
+        rest = &rest[ch.len_utf8()..];
+        match ch {
+            '⌘' => result.push_str("meta+"),
+            '⌥' => result.push_str("alt+"),
+            '⌃' => result.push_str("ctrl+"),
+            '⇧' => result.push_str("shift+"),
+            '←' => result.push_str("left"),
+            '→' => result.push_str("right"),
+            '↑' => result.push_str("up"),
+            '↓' => result.push_str("down"),
+            _ => result.extend(ch.to_lowercase()),
+        }
+    }
+    result
 }
 
 /// The inline control for `cmd`'s parameters, named `Parameter`. A draft applies each
@@ -410,8 +431,9 @@ pub(super) fn parameters(
     error: Weak<ValidationMessage>,
 ) -> Option<Box<dyn NativeView>> {
     let s = model.source.borrow();
-    if let Some((argument @ (Arg::Number(_) | Arg::Integer(_)), _)) = command_argument(cmd) {
-        let (value, integer) = match argument {
+    let argument = command_argument(cmd);
+    if let Some((argument @ (Arg::Number(_) | Arg::Integer(_)), _)) = &argument {
+        let (value, integer) = match *argument {
             Arg::Number(v) => (v, false),
             Arg::Integer(v) => (v as f64, true),
             _ => unreachable!(),
@@ -434,7 +456,7 @@ pub(super) fn parameters(
             field.on_change(apply)
         };
         field.accessibility_label("Parameter");
-        compressible(&field);
+        Style::flexible(&field);
         return Some(Box::new(field));
     }
     let text =
@@ -443,7 +465,7 @@ pub(super) fn parameters(
                 &ui,
                 value,
                 placeholder,
-                raw_parameters(cmd) || matches!(cmd, WmCommand::Wm(WmCmd::Exec(_))),
+                matches!(cmd, WmCommand::Wm(WmCmd::Exec(_))),
             );
             let (set, error) = (set.clone(), error.clone());
             let apply = move |text: String| {
@@ -462,51 +484,21 @@ pub(super) fn parameters(
     // Popover forms use the same native controls as inline editing, with a
     // stable label/value column so one option never squeezes another.
     let option_row = |label: &str, control: Box<dyn NativeView>| Style::option(&ui, label, control);
-    let control = match cmd.clone() {
-        cmd if raw_parameters(&cmd) => {
-            if let Some(form) =
-                structured::editor(ui, model, &cmd, draft, set.clone(), error.clone())
-            {
-                return Some(form);
-            }
-            let value = if cmd == WmCommand::Sequence(Vec::new()) {
-                String::new()
-            } else {
-                toml_text(&cmd)
-            };
-            Box::new(cgs::ui::settings::AdvancedCommandEditor::new(
-                &ui,
-                &value,
-                draft,
-                move |value| {
-                    let command = parse_toml(&value);
-                    report(&error, &command.as_ref().map(|_| ()).map_err(Clone::clone));
-                    if let Ok(command) = command {
-                        set(command);
-                    }
-                },
-            )) as Box<dyn NativeView>
-        }
-        cmd if floating_options(&cmd).is_some() => {
-            let options = floating_options(&cmd).unwrap();
+    let control = match cmd {
+        _ if let Some(options) = floating_options(cmd) => {
             let state = Rc::new(RefCell::new(options));
             let (changed, apply) = (state.clone(), set.clone());
-            let center_set: Setter = Rc::new(move |command| {
-                changed.borrow_mut().center = floating_options(&command).unwrap().center;
-                apply(WmCommand::ConfiguredLayout(
-                    ConfiguredLayoutCommand::ToggleWindowFloating(*changed.borrow()),
-                ));
-            });
             let center = choice(
                 ui,
                 vec![("In place".into(), false), ("Centered".into(), true)],
-                options.center,
-                |center| {
-                    WmCommand::ConfiguredLayout(ConfiguredLayoutCommand::ToggleWindowFloating(
-                        rift_protocol::ToggleWindowFloatingOptions { center, size: None },
-                    ))
+                &options.center,
+                |_| "Current".into(),
+                move |center| {
+                    changed.borrow_mut().center = center;
+                    apply(WmCommand::ConfiguredLayout(
+                        ConfiguredLayoutCommand::ToggleWindowFloating(*changed.borrow()),
+                    ));
                 },
-                &center_set,
             );
             center.accessibility_label("Floating placement");
             use rift_protocol::{FloatingWindowSize as Size, FloatingWindowSizePreset as Preset};
@@ -544,15 +536,7 @@ pub(super) fn parameters(
             field.accessibility_label("Floating width and height");
             let dimensions_row = Rc::new(option_row("Dimensions", field));
             dimensions_row.set_hidden(!matches!(options.size, Some(Size::Dimensions { .. })));
-            let (custom, changed, apply) = (dimensions_row.clone(), state, set.clone());
-            let size_set: Setter = Rc::new(move |command| {
-                let size = floating_options(&command).unwrap().size;
-                changed.borrow_mut().size = size;
-                custom.set_hidden(!matches!(size, Some(Size::Dimensions { .. })));
-                apply(WmCommand::ConfiguredLayout(
-                    ConfiguredLayoutCommand::ToggleWindowFloating(*changed.borrow()),
-                ));
-            });
+            let custom = dimensions_row.clone();
             let size = choice(
                 ui,
                 vec![
@@ -560,13 +544,15 @@ pub(super) fn parameters(
                     ("Smart size".into(), Some(Size::Preset(Preset::Smart))),
                     ("Custom size".into(), Some(dimensions)),
                 ],
-                options.size,
-                |size| {
-                    WmCommand::ConfiguredLayout(ConfiguredLayoutCommand::ToggleWindowFloating(
-                        rift_protocol::ToggleWindowFloatingOptions { center: false, size },
-                    ))
+                &options.size,
+                |_| "Current".into(),
+                move |size| {
+                    state.borrow_mut().size = size;
+                    custom.set_hidden(!matches!(size, Some(Size::Dimensions { .. })));
+                    set(WmCommand::ConfiguredLayout(
+                        ConfiguredLayoutCommand::ToggleWindowFloating(*state.borrow()),
+                    ));
                 },
-                &size_set,
             );
             size.accessibility_label("Floating size");
             Box::new(Style::options(
@@ -577,18 +563,17 @@ pub(super) fn parameters(
             )) as Box<dyn NativeView>
         }
 
-        command if command_argument(&command).is_some() => {
-            let (current, _) = command_argument(&command).unwrap();
-            let mut items: Vec<(String, Arg)> = match &current {
-                Arg::Direction(_) => directions(false)
-                    .into_iter()
-                    .map(|(label, target)| {
-                        let DisplaySelector::Direction(d) = target else {
-                            unreachable!()
-                        };
-                        (label, Arg::Direction(d))
-                    })
-                    .collect(),
+        _ if let Some((current, true)) = argument => {
+            let items = match &current {
+                Arg::Direction(_) => [
+                    Direction::Left,
+                    Direction::Right,
+                    Direction::Up,
+                    Direction::Down,
+                ]
+                .into_iter()
+                .map(|d| (format!("{d:?}"), Arg::Direction(d)))
+                .collect(),
                 Arg::Orientation(_) => [
                     ResizeOrientation::Smart,
                     ResizeOrientation::Horizontal,
@@ -609,88 +594,80 @@ pub(super) fn parameters(
                     .chain(s.binding_modes.keys().map(String::as_str))
                     .map(|name| (keymap_title(name).into(), Arg::Keymap(name.into())))
                     .collect(),
-                Arg::Workspace(_) | Arg::WorkspaceIndex(_) => {
-                    (0..s.virtual_workspaces.default_workspace_count)
-                        .map(|i| {
-                            let name = s.virtual_workspaces.workspace_name(i);
-                            let value = match &current {
-                                Arg::Workspace(WorkspaceSelector::Name(_)) => {
-                                    Arg::Workspace(WorkspaceSelector::Name(name.clone()))
-                                }
-                                Arg::Workspace(_) => Arg::Workspace(WorkspaceSelector::Index(i)),
-                                _ => Arg::WorkspaceIndex(i),
-                            };
-                            (format!("{} · {name}", i + 1), value)
-                        })
-                        .collect()
-                }
-                Arg::Display(_) => directions(true)
-                    .into_iter()
-                    .map(|(name, target)| (name, Arg::Display(target)))
-                    .chain(model.env.displays.borrow().iter().map(|display| {
-                        let target = DisplaySelector::Uuid(display.display_uuid.clone());
-                        (
-                            format!("Display · {}", display_name(&target, &[display.clone()])),
-                            Arg::Display(target),
-                        )
-                    }))
+                Arg::Workspace(workspace) => workspace_selectors(&s, workspace)
+                    .map(|(label, value)| (label, Arg::Workspace(value)))
+                    .collect(),
+                Arg::WorkspaceIndex(_) => workspace_choices(&s)
+                    .enumerate()
+                    .map(|(i, (label, _))| (label, Arg::WorkspaceIndex(i)))
+                    .collect(),
+                Arg::Display(_) => display_choices(&model.env.displays.borrow(), "Display · ")
+                    .map(|(label, value)| (label, Arg::Display(value)))
                     .collect(),
                 _ => unreachable!(),
             };
-            if !items.iter().any(|(_, value)| *value == current) {
-                let label = match &current {
-                    Arg::Workspace(WorkspaceSelector::Name(name)) => name.clone(),
-                    Arg::Workspace(WorkspaceSelector::Index(i)) | Arg::WorkspaceIndex(i) => {
-                        format!("Workspace {}", i + 1)
-                    }
-                    Arg::Display(target) => display_name(target, &model.env.displays.borrow()),
-                    _ => "Current".into(),
-                };
-                items.push((label, current.clone()));
-            }
+            let command = cmd.clone();
             choice(
                 ui,
                 items,
-                current,
-                move |value| with_argument(&command, value),
-                &set,
+                &current,
+                |value| match value {
+                    Arg::Workspace(workspace) => workspace_label(workspace),
+                    Arg::WorkspaceIndex(i) => format!("Workspace {}", i + 1),
+                    Arg::Display(target) => display_name(target, &model.env.displays.borrow()),
+                    _ => "Current".into(),
+                },
+                move |value| set(with_argument(&command, value)),
             )
         }
         WmCommand::Wm(WmCmd::Exec(ExecCmd::String(command))) => text(
-            &command,
+            command,
             "Command",
             Box::new(|command| Ok(wm(WmCmd::Exec(ExecCmd::String(command))))),
         ),
-        WmCommand::Wm(WmCmd::Exec(ExecCmd::Array(args))) if shell_script(&args).is_some() => {
-            let script = shell_script(&args).unwrap_or_default().to_string();
+        WmCommand::Wm(WmCmd::Exec(ExecCmd::Array(args)))
+            if let Some(script) = shell_script(args) =>
+        {
+            let (shell, flag) = (args[0].clone(), args[1].clone());
             text(
-                &script,
+                script,
                 "Shell script",
                 Box::new(move |script| {
                     Ok(wm(WmCmd::Exec(ExecCmd::Array(vec![
-                        args[0].clone(),
-                        args[1].clone(),
+                        shell.clone(),
+                        flag.clone(),
                         script,
                     ]))))
                 }),
             )
         }
-        cmd if !has_parameters(&cmd) => return None,
-        // Commands without native controls, such as sequences, edit as TOML.
-        cmd => {
-            let value = if cmd == WmCommand::Sequence(Vec::new()) {
+        _ if has_parameters(cmd) => {
+            if let Some(form) =
+                structured::editor(ui, model, cmd, draft, set.clone(), error.clone())
+            {
+                return Some(form);
+            }
+            let value = if matches!(cmd, WmCommand::Sequence(steps) if steps.is_empty()) {
                 String::new()
             } else {
-                toml_text(&cmd)
+                toml_text(cmd)
             };
-            text(
+            Box::new(cgs::ui::settings::AdvancedCommandEditor::new(
+                &ui,
                 &value,
-                "TOML value, such as [\"toggle_stack\", \"balance\"]",
-                Box::new(|text| parse_toml(&text)),
-            )
+                draft,
+                move |value| {
+                    let command = parse_toml(&value);
+                    report(&error, &command.as_ref().map(|_| ()).map_err(Clone::clone));
+                    if let Ok(command) = command {
+                        set(command);
+                    }
+                },
+            )) as Box<dyn NativeView>
         }
+        _ => return None,
     };
     control.accessibility_label("Parameter");
-    compressible(&control);
+    Style::flexible(&control);
     Some(control)
 }
