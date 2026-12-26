@@ -731,12 +731,10 @@ mod tests {
                 .changed()
         );
         system.focus(layout, Focus::Select(w(1))).handled;
-        system
-            .edit(layout, LayoutEdit::Resize {
-                amount: 0.1,
-                orientation: ResizeOrientation::Horizontal,
-            })
-            .discard();
+        system.edit(layout, LayoutEdit::Resize {
+            amount: 0.1,
+            orientation: ResizeOrientation::Horizontal,
+        });
         let before = system.container_tree(layout);
         let master_weight = before.children[0].weight;
         let master = before

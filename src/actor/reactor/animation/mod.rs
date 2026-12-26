@@ -1380,12 +1380,10 @@ mod tests {
         // Unequal widths: move the first of three columns past its neighbor.
         next.sample(Instant::now() + Duration::from_secs(2));
         system.commit_presented_viewport(layout, &next.state.lock().viewport);
-        system
-            .edit(layout, crate::layout_engine::systems::LayoutEdit::Resize {
-                amount: -0.4,
-                orientation: ResizeOrientation::Horizontal,
-            })
-            .discard();
+        system.edit(layout, crate::layout_engine::systems::LayoutEdit::Resize {
+            amount: -0.4,
+            orientation: ResizeOrientation::Horizontal,
+        });
         system.update(crate::layout_engine::systems::WindowChange::Add(
             layout,
             WindowId::new(1, 3),

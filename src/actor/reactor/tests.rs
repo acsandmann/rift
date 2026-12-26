@@ -6958,14 +6958,18 @@ fn laid_out_frame(
     reactor
         .layout_manager
         .layout_engine
-        .calculate_layout_with_virtual_workspaces(
+        .calculate_layout_with_groups(
             &reactor.windows,
             space,
             screen,
             &gaps,
             Default::default(),
             |q| reactor.windows.window(q).map(|w| w.frame_monotonic),
+            screen,
             &[screen],
+            None,
+            false,
+            |_, _, _| {},
         )
         .into_iter()
         .find(|(w, _)| *w == wid)

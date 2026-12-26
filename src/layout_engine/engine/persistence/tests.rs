@@ -137,18 +137,6 @@ fn restore(
     active_space: SpaceId,
     source: RestoreSource,
 ) -> anyhow::Result<RestoreReport> {
-    restore_on(engine, store, file, scope, active_space, source, &[active_space])
-}
-
-fn restore_on(
-    engine: &mut LayoutEngine,
-    store: &mut WindowStore,
-    file: &str,
-    scope: RestoreScope,
-    active_space: SpaceId,
-    source: RestoreSource,
-    visible: &[SpaceId],
-) -> anyhow::Result<RestoreReport> {
     let path = std::env::temp_dir().join(format!(
         "rift-persistence-test-{}-{}.ron",
         std::process::id(),
@@ -156,8 +144,13 @@ fn restore_on(
     ));
     fs::write(&path, file).unwrap();
     let request = RestoreRequest { scope, active_space, source };
-    let result =
-        engine.restore_layout(path.clone(), request, visible, store, &LayoutSettings::default());
+    let result = engine.restore_layout(
+        path.clone(),
+        request,
+        &[active_space],
+        store,
+        &LayoutSettings::default(),
+    );
     let _ = fs::remove_file(path);
     result
 }
@@ -173,29 +166,6 @@ fn with_active_space(file: String, space: SpaceId) -> String {
     file.replace(
         r#""saved_active_space":None"#,
         &format!(r#""saved_active_space":Some({})"#, space.get()),
-    )
-}
-
-/// A file carrying raw floating state, as older versions wrote it.
-fn with_floating(
-    file: String,
-    marked: &[WindowId],
-    frames: &[(VirtualWorkspaceId, WindowId, CGRect)],
-) -> String {
-    let mut floating = FloatingManager::new();
-    marked.iter().for_each(|window| floating.add_floating(*window));
-    let mut positions = FloatingPositionStore::default();
-    frames
-        .iter()
-        .for_each(|(id, window, frame)| positions.store(*id, *window, *frame));
-    file.replacen(
-        r#""floating":(floating_windows:[],last_floating_focus:None),"floating_positions":(positions:{})"#,
-        &format!(
-            r#""floating":{},"floating_positions":{}"#,
-            ron::ser::to_string(&floating).unwrap(),
-            ron::ser::to_string(&positions).unwrap(),
-        ),
-        1,
     )
 }
 
@@ -304,8 +274,17 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
         &good.replacen("width:800.0", "width:-1.0", 1),
         "invalid persisted size",
     );
+    let mut positions = FloatingPositionStore::default();
+    positions.store(id, w1, negative);
     assert_rejected(
-        &with_floating(good.clone(), &[], &[(id, w1, negative)]),
+        &good.replacen(
+            r#""floating_positions":(positions:{})"#,
+            &format!(
+                r#""floating_positions":{}"#,
+                ron::ser::to_string(&positions).unwrap()
+            ),
+            1,
+        ),
         "invalid floating frame",
     );
     assert_rejected(
@@ -487,8 +466,7 @@ fn scrolling_checkpoint_preserves_selection_and_viewport_through_readmission() {
     let _ = frames(&mut engine);
     engine.workspaces[workspace]
         .layout_system
-        .focus(layout, Focus::Select(selected))
-        .handled;
+        .focus(layout, Focus::Select(selected));
     let expected = frames(&mut engine);
     assert_ne!(expected[0].1.origin.x, screen.origin.x);
     let checkpoint = engine.serialize_to_string(&store);

@@ -603,7 +603,7 @@ impl LayoutSystem for StackLayoutSystem {
                 self.toggle_orientation(layout);
                 EditResult::Changed
             }
-            _ => EditResult::Unsupported,
+            _ => EditResult::Unchanged,
         }
     }
 }

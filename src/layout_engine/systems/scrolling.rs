@@ -2256,7 +2256,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
                 };
                 EditResult::Changed
             }
-            _ => EditResult::Unsupported,
+            _ => EditResult::Unchanged,
         }
     }
 }
@@ -2659,36 +2659,28 @@ pub(crate) mod tests {
         for direction in [Direction::Left, Direction::Right] {
             let mut f = Fixture::new(2);
             f.select(1);
-            f.system
-                .edit(f.layout, LayoutEdit::Resize {
-                    amount: -0.1,
-                    orientation: ResizeOrientation::Horizontal,
-                })
-                .discard();
+            f.system.edit(f.layout, LayoutEdit::Resize {
+                amount: -0.1,
+                orientation: ResizeOrientation::Horizontal,
+            });
             let destination_id = f.system.container_tree(f.layout).children[0].node_id;
             f.select(2);
-            f.system
-                .edit(
-                    f.layout,
-                    LayoutEdit::Group(GroupEdit::ConsumeOrExpel(Direction::Left)),
-                )
-                .discard();
+            f.system.edit(
+                f.layout,
+                LayoutEdit::Group(GroupEdit::ConsumeOrExpel(Direction::Left)),
+            );
             assert_eq!(f.selected(), Some(wid(2)));
             assert_eq!(f.frame(2).size.width, 400.0);
             assert_eq!(
                 f.system.container_tree(f.layout).children[0].node_id,
                 destination_id
             );
-            f.system
-                .edit(f.layout, LayoutEdit::Resize {
-                    amount: 0.2,
-                    orientation: ResizeOrientation::Vertical,
-                })
-                .discard();
+            f.system.edit(f.layout, LayoutEdit::Resize {
+                amount: 0.2,
+                orientation: ResizeOrientation::Vertical,
+            });
             let offset = f.system.layouts[f.layout].camera.viewport.start_offset();
-            f.system
-                .edit(f.layout, LayoutEdit::Group(GroupEdit::ConsumeOrExpel(direction)))
-                .discard();
+            f.system.edit(f.layout, LayoutEdit::Group(GroupEdit::ConsumeOrExpel(direction)));
             assert_eq!(f.selected(), Some(wid(2)));
             assert_eq!(f.system.layouts[f.layout].camera.viewport.start_offset(), offset);
             assert_eq!(f.frame(2).size.width, 400.0);

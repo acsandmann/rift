@@ -86,9 +86,6 @@ impl WindowState {
     pub(crate) fn layout_info(&self, wid: WindowId) -> WindowLayoutInfo {
         WindowLayoutInfo {
             window_id: wid,
-            title: Some(self.info.title.clone()),
-            ax_role: self.info.ax_role.clone(),
-            ax_subrole: self.info.ax_subrole.clone(),
             is_resizable: self.info.is_resizable,
             current_size: self.frame_monotonic.size,
             min_size: self.info.min_size,

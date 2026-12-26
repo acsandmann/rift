@@ -18,8 +18,6 @@ pub(crate) struct FloatingManager {
 }
 
 impl FloatingManager {
-    pub(crate) fn new() -> Self { Self::default() }
-
     pub(crate) fn is_floating(&self, window_id: WindowId) -> bool {
         self.floating_windows.contains(&window_id)
     }
@@ -121,7 +119,7 @@ mod tests {
 
     #[test]
     fn identity_transfer_replaces_provisional_target_state() {
-        let mut floating = FloatingManager::new();
+        let mut floating = FloatingManager::default();
         let restored_tiled = WindowId::new(1, 1);
         let provisional_live = WindowId::new(2, 2);
 

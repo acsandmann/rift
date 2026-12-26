@@ -563,7 +563,7 @@ impl Reactor {
             } else if preserve_workspace_ordinal {
                 workspaces.workspace_at_window_ordinal(&self.windows, space, wid)
             } else {
-                engine.ensure_active_workspace_info(space).map(|(id, _)| id)
+                engine.ensure_active_workspace(space)
             };
             let Some(workspace) = destination else {
                 debug!(

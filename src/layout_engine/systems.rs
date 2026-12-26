@@ -96,10 +96,6 @@ impl WindowLayoutConstraints {
     pub fn resizable_for_axis(self, horizontal: bool) -> bool {
         self.fixed_for_axis(horizontal).is_none()
     }
-
-    pub fn resizable_any_axis(self) -> bool {
-        self.resizable_for_axis(true) || self.resizable_for_axis(false)
-    }
 }
 
 fn update_participation(
@@ -175,8 +171,6 @@ impl FocusResult {
             raise,
         }
     }
-
-    pub fn into_move(self) -> (Option<WindowId>, Vec<WindowId>) { (self.window, self.raise) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -220,7 +214,6 @@ pub enum LayoutEdit {
 
 #[derive(Debug)]
 pub enum EditResult {
-    Unsupported,
     Unchanged,
     Changed,
     Raise(Vec<WindowId>),
@@ -246,8 +239,6 @@ impl EditResult {
             Vec::new()
         }
     }
-
-    pub fn discard(self) {}
 }
 
 /// Toggle one fullscreen mode and clear the other when enabling it.
@@ -457,7 +448,7 @@ mod tests {
             window_nodes(&tree).iter().filter(|node| node.is_selected).count(),
             1
         );
-        traditional.focus(layout, Focus::Select(w(1))).handled;
+        assert!(traditional.focus(layout, Focus::Select(w(1))).handled);
         assert_stable_unique_ids(&tree, &traditional.tiles.container_tree(layout));
 
         let mut bsp = BspLayoutSystem::default();
@@ -468,7 +459,7 @@ mod tests {
         assert_eq!(tree.children.len(), 2);
         let total_weight: f64 = tree.children.iter().filter_map(|node| node.weight).sum();
         assert!((total_weight - 1.0).abs() < f64::EPSILON);
-        bsp.focus(layout, Focus::Select(w(1))).handled;
+        assert!(bsp.focus(layout, Focus::Select(w(1))).handled);
         assert_stable_unique_ids(&tree, &bsp.container_tree(layout));
 
         let mut master_stack = MasterStackLayoutSystem::default();
@@ -487,7 +478,7 @@ mod tests {
         let tree = scrolling.container_tree(layout);
         assert!(tree.children.iter().all(|node| node.role.as_deref() == Some("column")));
         assert_eq!(window_nodes(&tree).len(), 2);
-        scrolling.focus(layout, Focus::Select(w(1))).handled;
+        assert!(scrolling.focus(layout, Focus::Select(w(1))).handled);
         assert_stable_unique_ids(&tree, &scrolling.container_tree(layout));
     }
 }
@@ -578,18 +569,16 @@ mod participation_tests {
             let windows = [1, 2, 3, 4].map(|i| WindowId::new(1, i));
             for (index, &window) in windows.iter().enumerate() {
                 if index == 2 {
-                    system.edit(layout, LayoutEdit::Split(LayoutKind::Vertical)).discard();
+                    system.edit(layout, LayoutEdit::Split(LayoutKind::Vertical));
                 }
                 system.update(WindowChange::Add(layout, window, None));
             }
-            system.focus(layout, Focus::Select(windows[1])).handled;
-            system
-                .edit(layout, LayoutEdit::Resize {
-                    amount: 0.13,
-                    orientation: ResizeOrientation::Horizontal,
-                })
-                .discard();
-            system.focus(layout, Focus::Select(windows[0])).handled;
+            assert!(system.focus(layout, Focus::Select(windows[1])).handled);
+            system.edit(layout, LayoutEdit::Resize {
+                amount: 0.13,
+                orientation: ResizeOrientation::Horizontal,
+            });
+            assert!(system.focus(layout, Focus::Select(windows[0])).handled);
             let slots: Vec<_> = windows.iter().map(|&w| system.window_slot(layout, w)).collect();
             let original = frames(system);
             for &window in &windows[1..] {

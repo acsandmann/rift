@@ -2475,7 +2475,7 @@ impl Reactor {
             }
             Event::Command(Command::Reactor(ReactorCommand::Debug)) => {
                 for space in self.space_state.iter_known_spaces() {
-                    self.layout_manager.layout_engine.debug_tree_desc(space, "", true);
+                    self.layout_manager.layout_engine.debug_tree(space, true);
                 }
                 return Ok(());
             }
@@ -4866,8 +4866,6 @@ impl Reactor {
         let previous_focus = matches!(event, LayoutEvent::WindowFocused(..))
             .then(|| self.layout_manager.layout_engine.focused_window());
         let event_space = match &event {
-            #[cfg(test)]
-            LayoutEvent::TestWindowsObserved(space, ..) => Some(*space),
             LayoutEvent::WindowFocused(space, _) => Some(*space),
             LayoutEvent::WindowAdded(space, window) => {
                 self.assigned_space_for_window_id(*window).or(Some(*space))

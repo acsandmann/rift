@@ -319,7 +319,7 @@ impl GroupLayouts {
                 self.move_stack_tab(layout, window, target).into()
             }
             LayoutEdit::ToggleOrientation => self.toggle_orientation(layout),
-            _ => EditResult::Unsupported,
+            _ => EditResult::Unchanged,
         }
     }
 

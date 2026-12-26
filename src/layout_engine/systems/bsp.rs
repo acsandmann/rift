@@ -1213,7 +1213,7 @@ mod tests {
                 amount,
                 orientation: ResizeOrientation::Horizontal,
             };
-            system.edit_with_constraints(layout, edit, &limits).discard();
+            system.edit_with_constraints(layout, edit, &limits);
             assert_eq!(width(&system, &limits), expected);
         }
         assert_eq!(width(&system, &Default::default()), 900.0);
@@ -1242,7 +1242,7 @@ mod tests {
     fn moving_into_a_placeholder_promotes_the_old_sibling() {
         let (mut system, layout) = tiled(&[1, 2, 3]);
         assert!(system.focus(layout, Focus::Select(w(1))).handled);
-        system.edit(layout, LayoutEdit::Split(LayoutKind::Horizontal)).discard();
+        system.edit(layout, LayoutEdit::Split(LayoutKind::Horizontal));
         assert!(system.focus(layout, Focus::Select(w(3))).handled);
 
         assert!(
@@ -1633,7 +1633,7 @@ impl BspLayoutSystem {
             } => EditResult::from(self.move_selection(layout, direction)),
             LayoutEdit::Split(kind) => {
                 if kind.is_stacked() {
-                    return EditResult::Unsupported;
+                    return EditResult::Unchanged;
                 }
                 let Some(selection) = self.selection_of_layout(layout) else {
                     return EditResult::Unchanged;
@@ -1744,7 +1744,7 @@ impl BspLayoutSystem {
                 }
                 EditResult::Unchanged
             }
-            _ => EditResult::Unsupported,
+            _ => EditResult::Unchanged,
         }
     }
 }
