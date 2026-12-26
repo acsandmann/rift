@@ -264,8 +264,7 @@ impl Reactor {
             system.end_viewport_gesture(s.layout, s.timestamp, animate)
         };
         if !visible {
-            self.viewport_gesture = Some(s);
-            self.retire_viewport_session();
+            self.stop_camera(s.context.space);
             return;
         }
         if let Some(release) = release {
@@ -275,8 +274,6 @@ impl Reactor {
                 self.start_gesture_presentation();
             } else {
                 self.apply_viewport_frames();
-            }
-            if !animate {
                 self.retire_viewport_session();
             }
             if self.main_window() != Some(release.window) {
@@ -345,6 +342,7 @@ mod tests {
 
     use super::*;
     use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
+    use crate::layout_engine::systems::Focus;
     use crate::sys::geometry::SameAs;
 
     impl Reactor {
@@ -429,14 +427,7 @@ mod tests {
         else {
             panic!("scrolling layout");
         };
-        system
-            .focus(
-                layout,
-                crate::layout_engine::systems::Focus::Select(crate::actor::app::WindowId::new(
-                    1, 1,
-                )),
-            )
-            .handled;
+        assert!(system.focus(layout, Focus::Select(WindowId::new(1, 1))).handled);
         system.prepare_layout(
             layout,
             CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 1000.0)),
@@ -534,11 +525,33 @@ mod tests {
         }
     }
 
+    fn start_test_presentation(
+        r: &mut Reactor,
+    ) -> (VirtualWorkspaceId, LayoutId, crate::actor::Receiver<Request>) {
+        let session = r.viewport_gesture.as_ref().unwrap();
+        let (workspace, layout) = (session.workspace, session.layout);
+        let LayoutSystemKind::Scrolling(system) =
+            &r.layout_manager.layout_engine.workspaces()[workspace].layout_system
+        else {
+            panic!("scrolling")
+        };
+        let initial: Vec<_> =
+            crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
+                .collect();
+        r.add_test_app(1);
+        let (handle, rx) = AppThreadHandle::channel();
+        r.apps.get_mut(&1).unwrap().handle = handle;
+        for (wid, frame) in initial {
+            r.insert_test_window_state(wid, frame, None, true);
+        }
+        r.start_gesture_presentation();
+        (workspace, layout, rx)
+    }
+
     #[test]
     fn presentation_reconciles_for_visible_state_queries_but_not_title_notifications() {
         let (mut r, ctx, _, motion) = setup_options_threshold(false, false, false, 0.25);
-        let session = r.viewport_gesture.as_ref().unwrap();
-        let (workspace, layout) = (session.workspace, session.layout);
+        let (workspace, layout, _rx) = start_test_presentation(&mut r);
         let offset = |r: &Reactor| {
             let LayoutSystemKind::Scrolling(s) =
                 &r.layout_manager.layout_engine.workspaces()[workspace].layout_system
@@ -547,19 +560,6 @@ mod tests {
             };
             s.presentation(layout).unwrap().0.offset()
         };
-        r.add_test_app(1);
-        let LayoutSystemKind::Scrolling(system) =
-            &r.layout_manager.layout_engine.workspaces()[workspace].layout_system
-        else {
-            panic!("scrolling");
-        };
-        let frames: Vec<_> =
-            crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
-                .collect();
-        for (wid, frame) in frames {
-            r.insert_test_window_state(wid, frame, None, true);
-        }
-        r.start_gesture_presentation();
         let before = offset(&r);
         motion.publish(sample(1, 40.0, 100));
         let camera = r.presentations.get_mut(&ctx.space).unwrap().headless.as_mut().unwrap();
@@ -797,25 +797,7 @@ mod tests {
     fn workspace_swipes_reconcile_viewport_before_hiding_outgoing_windows() {
         for (released, final_x) in [(false, -400.0), (false, 4000.0), (true, 300.0)] {
             let (mut r, ctx, control, motion) = setup_options_threshold(true, false, false, 0.25);
-            let (workspace, layout) = {
-                let s = r.viewport_gesture.as_ref().unwrap();
-                (s.workspace, s.layout)
-            };
-            let LayoutSystemKind::Scrolling(system) =
-                &r.layout_manager.layout_engine.workspaces()[workspace].layout_system
-            else {
-                panic!("scrolling")
-            };
-            let initial: Vec<_> =
-                crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
-                    .collect();
-            r.add_test_app(1);
-            let (tx, mut rx) = crate::actor::channel();
-            r.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(tx);
-            for (wid, frame) in initial {
-                r.insert_test_window_state(wid, frame, None, true);
-            }
-            r.start_gesture_presentation();
+            let (workspace, _, mut rx) = start_test_presentation(&mut r);
             r.viewport_gesture.as_mut().unwrap().context.action.animate = Some(released);
             motion.publish(sample(1, 300.0, 100));
             r.gesture_tick();
@@ -895,25 +877,7 @@ mod tests {
             let (mut r, ctx, control, motion) = setup_options_threshold(false, false, false, 0.25);
             r.viewport_gesture.as_mut().unwrap().context.action.animate = Some(true);
             r.config.settings.animate = false;
-            let (workspace, layout) = {
-                let s = r.viewport_gesture.as_ref().unwrap();
-                (s.workspace, s.layout)
-            };
-            let LayoutSystemKind::Scrolling(system) =
-                &r.layout_manager.layout_engine.workspaces()[workspace].layout_system
-            else {
-                panic!("scrolling")
-            };
-            let initial: Vec<_> =
-                crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
-                    .collect();
-            r.add_test_app(1);
-            let (app_tx, mut app_rx) = crate::actor::channel();
-            r.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(app_tx);
-            for (wid, frame) in initial {
-                r.insert_test_window_state(wid, frame, None, true);
-            }
-            r.start_gesture_presentation();
+            let (workspace, layout, mut app_rx) = start_test_presentation(&mut r);
             motion.publish(sample(1, 300.0, 100));
             r.gesture_tick();
             let before = r.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;

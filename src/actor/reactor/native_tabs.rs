@@ -35,7 +35,7 @@ impl Reactor {
                 let window = self.windows.window(old)?;
                 let wsid = window.info.sys_id?;
                 let space = engine.space_with_window(&self.windows, old)?;
-                if Some(wsid) == info.sys_id
+                if wsid == incoming_wsid
                     || !self.is_space_active(space)
                     || self.window_in_non_active_workspace(space, old)
                     || !(info.has_native_tabs || window.info.has_native_tabs)
@@ -44,8 +44,7 @@ impl Reactor {
                             .get_or_init(|| {
                                 #[cfg(not(test))]
                                 {
-                                    info.sys_id
-                                        .and_then(window_server::get_window)
+                                    window_server::get_window(incoming_wsid)
                                         .map(|window| window.frame)
                                 }
                                 #[cfg(test)]

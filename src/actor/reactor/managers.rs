@@ -23,7 +23,6 @@ use crate::model::virtual_workspace::VirtualWorkspaceId;
 use crate::sys::geometry::Round;
 use crate::sys::screen::SpaceId;
 
-/// Manages drag operations and window swapping
 pub struct DragManager {
     pub actor: crate::actor::drag::DragActor,
     pub native_motion_active: Arc<AtomicBool>,
@@ -134,7 +133,6 @@ pub(super) struct AutoSwitchRollback {
     pub at: Instant,
 }
 
-/// Manages workspace switching state
 #[derive(Default)]
 pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
@@ -194,7 +192,6 @@ pub(super) struct Channels {
     pub events_tx: Option<actor::Sender<Event>>,
 }
 
-/// Manages layout engine state
 pub struct LayoutManager {
     pub layout_engine: LayoutEngine,
     pub(super) parking_occluders: ParkingOccluders,

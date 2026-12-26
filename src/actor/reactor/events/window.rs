@@ -157,15 +157,18 @@ impl Reactor {
         if let Some(window) = self.windows.window_mut(wid) {
             window.frame_monotonic = new_frame;
         }
+        let update_native_space = |windows: &mut WindowStore| {
+            if let Some(server) = server_id {
+                match new_space {
+                    Some(space) => _ = windows.observe_native_space(server, space, true),
+                    None => windows.set_window_server_space(server, None),
+                }
+            }
+        };
         // The external owner has geometry authority; keep only native facts current.
         if self.windows.is_claimed(wid) {
-            if old_space != new_space
-                && let Some(server) = server_id
-            {
-                match new_space {
-                    Some(space) => _ = self.windows.observe_native_space(server, space, true),
-                    None => self.windows.set_window_server_space(server, None),
-                }
+            if old_space != new_space {
+                update_native_space(&mut self.windows);
             }
             return;
         }
@@ -205,13 +208,7 @@ impl Reactor {
             if old_space == new_space {
                 return;
             }
-            if let Some(server) = server_id {
-                if let Some(space) = new_space {
-                    self.windows.observe_native_space(server, space, true);
-                } else {
-                    self.windows.set_window_server_space(server, None);
-                }
-            }
+            update_native_space(&mut self.windows);
             if let Some(space) = active_space {
                 self.reassign_window_to_authoritative_space(changes, wid, space, false);
             }

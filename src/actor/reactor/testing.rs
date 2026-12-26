@@ -22,7 +22,7 @@ impl Reactor {
         let mut config = Config::default();
         config.settings.default_disable = false;
         config.settings.animate = false;
-        let record = Record::new_for_test(tempfile::NamedTempFile::new().unwrap());
+        let record = Record::new(None);
         let (broadcast_tx, _) = actor::channel();
         Reactor::new(config, layout, record, broadcast_tx, None, false)
     }
@@ -391,7 +391,6 @@ pub fn forwarded_space_state(screens: Vec<ScreenInfo>) -> ForwardedSpaceState {
         space_remaps: Vec::new(),
         display_set_changed: false,
         should_force_refresh_layout: false,
-        // Set on every coherent snapshot the spaces actor forwards.
         resized_spaces: Vec::new(),
     }
 }
@@ -420,28 +419,6 @@ pub fn fullscreen_startup_space_state(
     state.command_space = None;
     Event::SpaceStateChanged(state)
 }
-
-/*impl Drop for Reactor {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
-
-        if let Some(temp) = self.record.temp() {
-            temp.as_file().flush().unwrap();
-            // Attempt to run the replay tool if available; ignore if it's not present
-            let replay_attempt = std::panic::catch_unwind(|| {
-                let mut cmd = test_bin::get_test_bin("examples/devtool");
-                cmd.arg("replay").arg(temp.path());
-                println!("Replaying recorded data:\n{cmd:?}");
-                cmd.spawn().unwrap().wait().unwrap().success()
-            });
-            if let Ok(false) = replay_attempt {
-                // Tool executed but returned error; still ignore in tests
-            }
-        }
-    }
-}*/
 
 pub fn make_window(idx: usize) -> WindowInfo {
     let window = make_window_info(
@@ -492,7 +469,6 @@ pub struct Apps {
 #[derive(Default, PartialEq, Debug, Clone)]
 pub struct TestWindowState {
     pub last_seen_txid: TransactionId,
-    pub last_sent_txid: TransactionId,
     pub animating: bool,
     pub frame: CGRect,
 }

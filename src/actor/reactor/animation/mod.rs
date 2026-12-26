@@ -597,7 +597,7 @@ impl AnimationManager {
 
         for &(wid, target_frame) in layout {
             if presented.contains(&wid) || skip_wid == Some(wid) {
-                anim.mark_handled(wid);
+                anim.handled_windows.push(wid);
                 continue;
             }
             let target_frame = target_frame.round();
@@ -685,7 +685,7 @@ impl AnimationManager {
                 .map(|wsid| reactor.window_tx_store.begin(wsid, Some(target_frame)))
                 .unwrap_or_default();
             if direct {
-                anim.mark_handled(wid);
+                anim.handled_windows.push(wid);
                 if let Err(e) =
                     handle.send(Request::set_window_frame(wid, target_frame, txid, true))
                 {
@@ -748,12 +748,9 @@ impl AnimationManager {
                 .collect(),
         );
         let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
-        let mut per_app: HashMap<
-            (pid_t, bool),
-            (Vec<(WindowId, CGRect, bool)>, Vec<(WindowId, CGRect)>),
-        > = HashMap::default();
+        let mut per_app: HashMap<(pid_t, bool), [Vec<(WindowId, CGRect)>; 3]> = HashMap::default();
         let mut any_frame_changed = false;
-        let mut any_grow = false;
+        let mut growing_first = false;
 
         for &(wid, target_frame) in layout {
             if skip_wid == Some(wid) {
@@ -776,35 +773,37 @@ impl AnimationManager {
                 continue;
             }
             any_frame_changed = true;
-            let (frames, positions) = per_app.entry((wid.pid, constrained)).or_default();
+            let [growing, frames, positions] = per_app.entry((wid.pid, constrained)).or_default();
             if position_when_same_size && write.covers_size(target.size, current.size) {
                 window.frame_monotonic = CGRect::new(target.origin, current.size);
                 positions.push((wid, target));
             } else {
                 let grows = target.size.width > current.size.width + 0.5
                     || target.size.height > current.size.height + 0.5;
-                any_grow |= grows;
                 window.frame_monotonic = target;
-                frames.push((wid, target, grows));
+                if presentation == Presentation::Resize && grows {
+                    growing_first = true;
+                    growing.push((wid, target));
+                } else {
+                    frames.push((wid, target));
+                }
             }
         }
 
         let mut batches = [Vec::new(), Vec::new()];
-        let (full_slot, pos_slot) = if presentation == Presentation::Resize && any_grow {
-            (0, 1)
-        } else {
-            (1, 0)
-        };
-        for ((pid, constrained), (mut frames, positions)) in per_app {
+        let (full_slot, pos_slot) = if growing_first { (0, 1) } else { (1, 0) };
+        for ((pid, constrained), [mut growing, frames, positions]) in per_app {
             let Some(app_state) = reactor.apps.get(&pid) else {
                 continue;
             };
             let handle = app_state.handle.with_scrolling_bounds(bounds.filter(|_| constrained));
             let txid = reactor.window_tx_store.next_id();
-            if presentation == Presentation::Resize {
-                frames.sort_by_key(|&(_, _, grows)| !grows);
-            }
-            let full: Vec<_> = frames.into_iter().map(|(w, f, _)| (w, f)).collect();
+            let full = if growing.is_empty() {
+                frames
+            } else {
+                growing.extend(frames);
+                growing
+            };
             for (slot, mode, list) in [
                 (full_slot, FrameMode::Full, full),
                 (pos_slot, FrameMode::Position, positions),
@@ -828,7 +827,9 @@ impl AnimationManager {
             }
         }
         for (handle, request) in batches.into_iter().flatten() {
-            let _ = handle.send(request);
+            if let Err(error) = handle.send(request) {
+                tracing::warn!(%error, "Failed to send instant layout frames");
+            }
         }
 
         any_frame_changed
@@ -969,7 +970,8 @@ mod tests {
     use super::viewport::{CameraIdentity, PresentedCamera, ViewportWindow};
     use super::*;
     use crate::common::config::AnimationEasing;
-    use crate::layout_engine::{LayoutSystem, VirtualWorkspaceId};
+    use crate::layout_engine::systems::{Focus, ScrollingLayoutSystem};
+    use crate::layout_engine::{LayoutId, LayoutSystem, VirtualWorkspaceId};
     use crate::model::tx_store::WindowTxStore;
     use crate::sys::window_server::WindowServerId;
 
@@ -987,9 +989,6 @@ mod tests {
 
     fn transition_state(manager: &AnimationManager) -> Option<&Animation> {
         manager.transition.as_ref().filter(|a| !a.is_complete() && !a.is_empty())
-    }
-    fn active_mut(manager: &mut AnimationManager) -> Option<&mut Animation> {
-        manager.transition.as_mut()
     }
     fn camera_mut(manager: &mut AnimationManager) -> Option<&mut CameraAnimation> {
         manager.cameras.first_mut()
@@ -1094,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn native_ticks_gate_generic_fps_skip_missed_intervals_and_keep_displays_independent() {
+    fn native_ticks_gate_generic_fps_skip_missed_intervals() {
         let start = Instant::now();
         for (fps, expected) in [(0.0, 120), (60.0, 60), (30.0, 30)] {
             let (handle, mut rx) = AppThreadHandle::channel();
@@ -1109,7 +1108,7 @@ mod tests {
             );
             let mut manager = AnimationManager::new();
             manager.handle_message(Message::Replace(a));
-            let active = active_mut(&mut manager).unwrap();
+            let active = manager.transition.as_mut().unwrap();
             // Test rate gating independently of the immediate lead sample.
             active.sampled = start;
             active.windows[0].age = Duration::ZERO;
@@ -1146,7 +1145,7 @@ mod tests {
         a.duration = Duration::from_secs(1);
         let mut manager = AnimationManager::new();
         manager.handle_message(Message::Replace(a));
-        let active = active_mut(&mut manager).unwrap();
+        let active = manager.transition.as_mut().unwrap();
         active.sampled = start;
         active.next_sample = start;
         collect_requests(&mut rx);
@@ -1170,10 +1169,64 @@ mod tests {
         );
     }
 
+    fn test_camera(
+        system: &ScrollingLayoutSystem,
+        layout: LayoutId,
+        handle: &AppThreadHandle,
+        native: &[(WindowId, CGRect)],
+        control: &PresenterControl,
+        now: Instant,
+    ) -> CameraAnimation {
+        let (presentation, frames) = system.presentation(layout).unwrap();
+        let state = Arc::new(Mutex::new(PresentedCamera {
+            viewport: presentation.snapshot(now),
+            gesture: None,
+            active: true,
+            stopped: false,
+        }));
+        CameraAnimation {
+            presentation,
+            movement: None,
+            windows: frames
+                .map(|(wid, world, fixed)| {
+                    let frame =
+                        control.frame(wid, native.iter().find(|(id, _)| *id == wid).unwrap().1);
+                    ViewportWindow {
+                        handle: handle.clone(),
+                        wid,
+                        wsid: None,
+                        to: world,
+                        fixed,
+                        announced: false,
+                        leased: false,
+                        frame,
+                        move_from: CGPoint::ZERO,
+                        txid: TransactionId::default(),
+                    }
+                })
+                .collect(),
+            gesture: None,
+            active: true,
+            identity: CameraIdentity {
+                space: SpaceId::new(1),
+                workspace: VirtualWorkspaceId::default(),
+                layout,
+            },
+            events: None,
+            state,
+            display: 1,
+            animate: true,
+            scale: 1.0,
+            store: WindowTxStore::new(),
+            interval: Duration::from_secs_f64(1.0 / 60.0),
+            next_sample: None,
+            bound: None,
+        }
+    }
+
     #[test]
     fn completed_camera_keeps_its_offset_after_native_window_clamping() {
         use crate::common::config::{ScrollingAlignment, ScrollingLayoutSettings};
-        use crate::layout_engine::systems::ScrollingLayoutSystem;
         use crate::layout_engine::{Direction, ResizeOrientation};
 
         let (handle, _rx) = AppThreadHandle::channel();
@@ -1193,9 +1246,7 @@ mod tests {
         system.update(crate::layout_engine::systems::WindowChange::Add(
             layout, visible, None,
         ));
-        system
-            .focus(layout, crate::layout_engine::systems::Focus::Select(hidden))
-            .handled;
+        assert!(system.focus(layout, Focus::Select(hidden)).handled);
         system.prepare_layout(
             layout,
             rect(0.0, 0.0, 1000.0, 800.0),
@@ -1205,60 +1256,14 @@ mod tests {
         let make_camera = |system: &ScrollingLayoutSystem,
                            native: &[(WindowId, CGRect)],
                            control: &PresenterControl| {
-            let (presentation, frames) = system.presentation(layout).unwrap();
-            let state = Arc::new(Mutex::new(PresentedCamera {
-                viewport: presentation.snapshot(Instant::now()),
-                gesture: None,
-                active: true,
-                stopped: false,
-            }));
-            CameraAnimation {
-                presentation,
-                movement: None,
-                windows: frames
-                    .map(|(wid, world, fixed)| {
-                        let frame =
-                            control.frame(wid, native.iter().find(|(id, _)| *id == wid).unwrap().1);
-                        ViewportWindow {
-                            handle: handle.clone(),
-                            wid,
-                            wsid: None,
-                            to: world,
-                            fixed,
-                            announced: false,
-                            leased: false,
-                            frame,
-                            move_from: CGPoint::ZERO,
-                            txid: TransactionId::default(),
-                        }
-                    })
-                    .collect(),
-                gesture: None,
-                active: true,
-                identity: CameraIdentity {
-                    space: SpaceId::new(1),
-                    workspace: VirtualWorkspaceId::default(),
-                    layout,
-                },
-                events: None,
-                state,
-                display: 1,
-                animate: true,
-                scale: 1.0,
-                store: WindowTxStore::new(),
-                interval: Duration::from_secs_f64(1.0 / 60.0),
-                next_sample: None,
-                bound: None,
-            }
+            test_camera(system, layout, &handle, native, control, Instant::now())
         };
         let mut control = PresenterControl::default();
         let native = vec![
             (hidden, rect(0.0, 0.0, 1000.0, 800.0)),
             (visible, rect(1000.0, 0.0, 1000.0, 800.0)),
         ];
-        system
-            .focus(layout, crate::layout_engine::systems::Focus::Select(visible))
-            .handled;
+        assert!(system.focus(layout, Focus::Select(visible)).handled);
         let mut manager = AnimationManager::new();
         let camera = make_camera(&system, &native, &control);
         let state = camera.state.clone();
@@ -1284,9 +1289,7 @@ mod tests {
             (hidden, rect(-960.0, 0.0, 1000.0, 800.0)),
             (visible, rect(0.0, 0.0, 1000.0, 800.0)),
         ];
-        system
-            .focus(layout, crate::layout_engine::systems::Focus::Select(visible))
-            .handled;
+        assert!(system.focus(layout, Focus::Select(visible)).handled);
         manager.handle_message(Message::Camera(Box::new(make_camera(
             &system, &native, &control,
         ))));
@@ -1389,9 +1392,7 @@ mod tests {
             WindowId::new(1, 3),
             None,
         ));
-        system
-            .focus(layout, crate::layout_engine::systems::Focus::Select(visible))
-            .handled;
+        assert!(system.focus(layout, Focus::Select(visible)).handled);
         let before: Vec<_> =
             crate::layout_engine::systems::scrolling::tests::presented_frames(&system, layout)
                 .collect();
@@ -1447,7 +1448,6 @@ mod tests {
 
     #[test]
     fn generic_camera_drag_handoffs_fence_old_frames_and_retire_work() {
-        use crate::layout_engine::systems::ScrollingLayoutSystem;
         let (handle, mut rx) = AppThreadHandle::channel();
         let wid = WindowId::new(1, 1);
         let mut manager = AnimationManager::new();
@@ -1475,50 +1475,19 @@ mod tests {
             &Default::default(),
         );
         system.begin_viewport_gesture(layout, now);
-        let store = WindowTxStore::new();
         let wsid = WindowServerId::new(1);
-        let (presentation, base_frame) = {
-            let (presentation, mut frames) = system.presentation(layout).unwrap();
-            (presentation, frames.next().unwrap().1)
-        };
-        let viewport = presentation.snapshot(now);
-        let camera = CameraAnimation {
-            presentation,
-            movement: None,
-            windows: vec![ViewportWindow {
-                handle: handle.clone(),
-                wid,
-                wsid: Some(wsid),
-                to: base_frame,
-                fixed: false,
-                announced: false,
-                leased: false,
-                frame: rect(0.0, 0.0, 10.0, 10.0),
-                move_from: CGPoint::ZERO,
-                txid: TransactionId::default(),
-            }],
-            gesture: None,
-            active: true,
-            identity: CameraIdentity {
-                space: SpaceId::new(1),
-                workspace: VirtualWorkspaceId::default(),
-                layout,
-            },
-            events: None,
-            state: Arc::new(Mutex::new(PresentedCamera {
-                viewport,
-                gesture: None,
-                active: true,
-                stopped: false,
-            })),
-            display: 1,
-            animate: false,
-            scale: 2.0,
-            store: store.clone(),
-            interval: Duration::from_secs_f64(1.0 / 60.0),
-            next_sample: None,
-            bound: None,
-        };
+        let mut camera = test_camera(
+            &system,
+            layout,
+            &handle,
+            &[(wid, rect(0.0, 0.0, 10.0, 10.0))],
+            &PresenterControl::default(),
+            now,
+        );
+        camera.windows[0].wsid = Some(wsid);
+        camera.animate = false;
+        camera.scale = 2.0;
+        let store = camera.store.clone();
         manager.handle_message(Message::Camera(Box::new(camera)));
         assert!(transition_state(&manager).is_none());
         let Request::CancelWindowAnimation(_, through, _) = rx.try_recv().unwrap().1 else {
@@ -1919,10 +1888,6 @@ mod tests {
         );
     }
 
-    fn animation_contains(manager: &AnimationManager, wid: WindowId) -> bool {
-        transition_state(manager).is_some_and(|a| a.windows.iter().any(|w| w.wid == wid))
-    }
-
     #[test]
     fn replacement_only_restarts_changed_windows() {
         let (tx, mut rx) = crate::actor::channel();
@@ -1972,7 +1937,7 @@ mod tests {
             requests[0],
             Observed::Request(Request::BeginWindowAnimation(req_wid, FrameSource::Ordinary, _)) if req_wid == wid3
         ));
-        assert!(animation_contains(&manager, wid2));
+        assert!(transition_state(&manager).unwrap().windows.iter().any(|w| w.wid == wid2));
 
         let carried = transition_state(&manager)
             .unwrap()

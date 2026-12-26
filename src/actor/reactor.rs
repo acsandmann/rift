@@ -34,10 +34,7 @@ use std::time::{Duration, Instant};
 
 use animation::AnimationSender;
 use changes::{Changes, Presentation, SpaceChange};
-use events::{
-    drag as interaction_workflow, space as topology_workflow, system as system_workflow,
-    window as window_workflow,
-};
+use events::{drag as interaction_workflow, space as topology_workflow, window as window_workflow};
 use focus::{FocusPlan, FocusState};
 use main_window::MainWindowTracker;
 use objc2_core_foundation::{CGPoint, CGRect};
@@ -426,6 +423,25 @@ pub struct Reactor {
     native_focus_for_removal: Option<WindowId>,
     #[cfg(test)]
     native_tab_successor: Option<(WindowId, CGRect)>,
+}
+
+impl MenuState {
+    fn open(&mut self, pid: pid_t) {
+        debug!(pid, previous = ?self, "menu opened");
+        *self = Self::Open(pid);
+    }
+
+    fn close(&mut self, pid: pid_t) -> bool {
+        if let Self::Open(owner) = *self
+            && owner != pid
+        {
+            debug!(pid, owner, "ignoring menu close from non-owner");
+            return false;
+        }
+        debug!(pid, "menu closed");
+        *self = Self::Closed;
+        true
+    }
 }
 
 impl Reactor {
@@ -1160,8 +1176,6 @@ impl Reactor {
                 if matches!(
                     req,
                     query::QueryRequest::Workspaces { .. }
-                        | query::QueryRequest::Windows { .. }
-                        | query::QueryRequest::WindowInfo { .. }
                         | query::QueryRequest::LayoutState { .. }
                 ) {
                     self.commit_presentations();
@@ -2277,13 +2291,12 @@ impl Reactor {
                 return Ok(());
             }
             Event::MenuOpened(pid) => {
-                system_workflow::handle_menu_opened(&mut self.menu_state, pid);
+                self.menu_state.open(pid);
                 changes.refresh_ffm = true;
                 return Ok(());
             }
             Event::MenuClosed(pid) => {
-                changes.refresh_ffm |=
-                    system_workflow::handle_menu_closed(&mut self.menu_state, pid);
+                changes.refresh_ffm |= self.menu_state.close(pid);
                 return Ok(());
             }
             Event::MouseMoved(wsid) => {

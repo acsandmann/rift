@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::mpsc::{RecvError, SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 use objc2_core_foundation::CGRect;
 use rift_protocol::{
@@ -59,18 +59,9 @@ fn propagate_single_child_allocations(node: &mut ContainerTreeNode) {
     node.children.iter_mut().for_each(propagate_single_child_allocations);
 }
 
-/// Order windows by their logical layout position.
-///
-/// Windows with a position lead in column-major (left-to-right, then
-/// top-to-bottom) order, which is the scrolling layout's visual order. Floating
-/// windows and layouts without column semantics have no position, so they
-/// follow in their existing stable membership order.
-fn sort_by_layout_position(windows: &mut [RuntimeWindowData]) {
-    windows.sort_by_key(|window| {
-        window.layout_position.map_or((1, usize::MAX, usize::MAX), |position| {
-            (0, position.column, position.row)
-        })
-    });
+// Unpositioned windows follow the column-major layout in stable membership order.
+fn layout_position_sort_key(position: Option<&WindowLayoutPosition>) -> (u8, usize, usize) {
+    position.map_or((1, usize::MAX, usize::MAX), |p| (0, p.column, p.row))
 }
 
 #[derive(Clone)]
@@ -96,71 +87,23 @@ impl ReactorQueryHandle {
 
     pub(super) fn new(tx: Sender) -> Self { Self { tx } }
 
-    fn send_query<T>(
-        &self,
-        build: impl FnOnce(SyncSender<T>) -> QueryRequest,
-    ) -> Result<T, RecvError> {
+    fn send_query<T>(&self, build: impl FnOnce(SyncSender<Vec<T>>) -> QueryRequest) -> Vec<T> {
         let (tx, rx) = sync_channel(1);
-        if self.tx.try_send(Event::Query(build(tx))).is_err() {
-            return Err(RecvError);
+        if self.tx.try_send(Event::Query(build(tx))).is_ok()
+            && let Ok(reply) = rx.recv()
+        {
+            return reply;
         }
-        rx.recv()
+        tracing::warn!("Reactor query disconnected");
+        Vec::new()
     }
 
     pub fn query_workspaces(&self, space_id: Option<SpaceId>) -> Vec<RuntimeWorkspaceData> {
         self.send_query(|resp| QueryRequest::Workspaces { space_id, resp })
-            .unwrap_or_default()
-    }
-
-    pub fn query_windows(&self, space_id: Option<SpaceId>) -> Vec<RuntimeWindowData> {
-        self.send_query(|resp| QueryRequest::Windows { space_id, resp })
-            .unwrap_or_default()
-    }
-
-    pub fn query_active_workspace(&self, space_id: Option<SpaceId>) -> Option<VirtualWorkspaceId> {
-        self.send_query(|resp| QueryRequest::ActiveWorkspace { space_id, resp })
-            .ok()
-            .flatten()
     }
 
     pub fn query_displays(&self) -> Vec<RuntimeDisplayData> {
-        self.send_query(QueryRequest::Displays).unwrap_or_default()
-    }
-
-    pub fn query_workspace_layouts(
-        &self,
-        space_id: Option<SpaceId>,
-        workspace_id: Option<usize>,
-    ) -> Vec<WorkspaceLayoutData> {
-        self.send_query(|resp| QueryRequest::WorkspaceLayouts { space_id, workspace_id, resp })
-            .unwrap_or_default()
-    }
-
-    pub fn query_window_info(&self, window_id: WindowId) -> Option<RuntimeWindowData> {
-        self.send_query(|resp| QueryRequest::WindowInfo { window_id, resp })
-            .ok()
-            .flatten()
-    }
-
-    pub fn query_applications(&self) -> Vec<ApplicationData> {
-        self.send_query(QueryRequest::Applications).unwrap_or_default()
-    }
-
-    pub fn query_layout_state(
-        &self,
-        space_id: Option<u64>,
-        workspace_id: Option<usize>,
-    ) -> Option<LayoutStateData> {
-        self.send_query(|resp| QueryRequest::LayoutState { space_id, workspace_id, resp })
-            .ok()
-            .flatten()
-    }
-
-    pub fn query_metrics(&self) -> serde_json::Value {
-        self.send_query(QueryRequest::Metrics).unwrap_or_else(|error| {
-            tracing::debug!(%error, "Metrics query disconnected");
-            serde_json::json!({})
-        })
+        self.send_query(QueryRequest::Displays)
     }
 }
 
@@ -176,31 +119,12 @@ pub enum QueryRequest {
         space_id: Option<SpaceId>,
         resp: SyncSender<Vec<RuntimeWorkspaceData>>,
     },
-    Windows {
-        space_id: Option<SpaceId>,
-        resp: SyncSender<Vec<RuntimeWindowData>>,
-    },
-    ActiveWorkspace {
-        space_id: Option<SpaceId>,
-        resp: SyncSender<Option<VirtualWorkspaceId>>,
-    },
     Displays(SyncSender<Vec<RuntimeDisplayData>>),
-    WorkspaceLayouts {
-        space_id: Option<SpaceId>,
-        workspace_id: Option<usize>,
-        resp: SyncSender<Vec<WorkspaceLayoutData>>,
-    },
-    WindowInfo {
-        window_id: WindowId,
-        resp: SyncSender<Option<RuntimeWindowData>>,
-    },
-    Applications(SyncSender<Vec<ApplicationData>>),
     LayoutState {
         space_id: Option<u64>,
         workspace_id: Option<usize>,
         resp: SyncSender<Option<LayoutStateData>>,
     },
-    Metrics(SyncSender<serde_json::Value>),
 }
 
 impl Reactor {
@@ -235,29 +159,11 @@ impl Reactor {
             QueryRequest::Workspaces { space_id, resp } => {
                 let _ = resp.send(self.query_workspaces(space_id));
             }
-            QueryRequest::Windows { space_id, resp } => {
-                let _ = resp.send(self.query_windows(space_id));
-            }
-            QueryRequest::ActiveWorkspace { space_id, resp } => {
-                let _ = resp.send(self.query_active_workspace(space_id));
-            }
             QueryRequest::Displays(resp) => {
                 let _ = resp.send(self.query_displays());
             }
-            QueryRequest::WorkspaceLayouts { space_id, workspace_id, resp } => {
-                let _ = resp.send(self.query_workspace_layouts(space_id, workspace_id));
-            }
-            QueryRequest::WindowInfo { window_id, resp } => {
-                let _ = resp.send(self.query_window_info(window_id));
-            }
-            QueryRequest::Applications(resp) => {
-                let _ = resp.send(self.query_applications());
-            }
             QueryRequest::LayoutState { space_id, workspace_id, resp } => {
                 let _ = resp.send(self.query_layout_state(space_id, workspace_id));
-            }
-            QueryRequest::Metrics(resp) => {
-                let _ = resp.send(self.query_metrics());
             }
         }
     }
@@ -373,7 +279,7 @@ impl Reactor {
                         let position = (!engine.is_window_floating(*wid))
                             .then(|| positions.get(wid))
                             .flatten();
-                        position.map_or((1, usize::MAX, usize::MAX), |p| (0, p.column, p.row))
+                        layout_position_sort_key(position)
                     });
                     let predicted = self.predict_inactive_workspace_frames(
                         target,
@@ -443,10 +349,7 @@ impl Reactor {
         )
     }
 
-    pub fn query_workspaces(
-        &mut self,
-        space_id_param: Option<SpaceId>,
-    ) -> Vec<RuntimeWorkspaceData> {
+    pub fn query_workspaces(&self, space_id_param: Option<SpaceId>) -> Vec<RuntimeWorkspaceData> {
         let mut workspaces = Vec::new();
 
         let focused_space = self.default_query_space();
@@ -490,7 +393,7 @@ impl Reactor {
                     windows.push(wd);
                 }
             }
-            sort_by_layout_position(&mut windows);
+            windows.sort_by_key(|w| layout_position_sort_key(w.layout_position.as_ref()));
 
             let belongs = |id: &WindowId| windows.iter().any(|w| w.id == *id);
             let focused_window = is_active
@@ -525,7 +428,7 @@ impl Reactor {
     }
 
     pub fn query_workspace_layouts(
-        &mut self,
+        &self,
         space_id_param: Option<SpaceId>,
         workspace_id: Option<usize>,
     ) -> Vec<WorkspaceLayoutData> {
@@ -548,14 +451,6 @@ impl Reactor {
                 }
             })
             .collect()
-    }
-
-    pub fn query_active_workspace(
-        &self,
-        space_id_param: Option<SpaceId>,
-    ) -> Option<VirtualWorkspaceId> {
-        let space_id = space_id_param.or_else(|| self.default_query_space())?;
-        self.layout_manager.layout_engine.workspaces().active_workspace(space_id)
     }
 
     pub fn query_displays(&self) -> Vec<RuntimeDisplayData> {
@@ -667,7 +562,7 @@ impl Reactor {
                     Some(wd)
                 })
                 .collect();
-            sort_by_layout_position(&mut windows);
+            windows.sort_by_key(|w| layout_position_sort_key(w.layout_position.as_ref()));
             windows
         } else {
             self.windows
@@ -773,34 +668,29 @@ impl Reactor {
         snapshot.container_tree.frame = protocol_rect(tiling_area);
         propagate_single_child_allocations(&mut snapshot.container_tree);
         let workspace_windows = self.windows.workspace_windows(snapshot.workspace_id);
-        let floating_windows: Vec<WindowId> = workspace_windows
-            .iter()
-            .filter(|&&wid| self.layout_manager.layout_engine.is_window_floating(wid))
-            .copied()
-            .collect();
-
-        let tiled_windows: Vec<WindowId> = workspace_windows
-            .iter()
-            .filter(|&&wid| !self.layout_manager.layout_engine.is_window_floating(wid))
-            .copied()
-            .collect();
-
         let focused_window = self.main_window().filter(|wid| workspace_windows.contains(wid));
+        let mut floating_windows = Vec::new();
+        let mut tiled_windows = Vec::new();
+        for wid in workspace_windows {
+            if self.layout_manager.layout_engine.is_window_floating(wid) {
+                floating_windows.push(wid.into());
+            } else {
+                tiled_windows.push(wid.into());
+            }
+        }
 
         Some(LayoutStateData {
             space_id: space_id.get(),
             workspace_id: snapshot.workspace_index,
             is_active_workspace: snapshot.is_active,
             mode: snapshot.mode.to_string(),
-            floating_windows: floating_windows.into_iter().map(Into::into).collect(),
-            tiled_windows: tiled_windows.into_iter().map(Into::into).collect(),
+            floating_windows,
+            tiled_windows,
             focused_window: focused_window.map(Into::into),
             selected_window: snapshot.selected_window.map(Into::into),
             container_tree: snapshot.container_tree,
         })
     }
-
-    pub fn query_metrics(&self) -> serde_json::Value { serde_json::json!(self.metrics()) }
 
     pub(crate) fn metrics(&self) -> impl Serialize {
         #[derive(Serialize)]

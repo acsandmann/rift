@@ -113,12 +113,10 @@ impl ViewportWindow {
         }
     }
 
-    pub(super) fn cancel(&mut self, store: Option<&WindowTxStore>) {
+    pub(super) fn cancel(&mut self, store: &WindowTxStore) {
         self.leased = false;
         self.handle.cancel_window_animation(self.wid);
-        if let Some(store) = store
-            && let Some(wsid) = self.wsid
-        {
+        if let Some(wsid) = self.wsid {
             store.clear_target_if_current(&wsid, self.txid);
         }
     }
@@ -307,7 +305,7 @@ impl CameraAnimation {
     pub(super) fn cancel_windows(&mut self, windows: &[WindowId]) {
         self.windows.retain_mut(|window| {
             if windows.binary_search(&window.wid).is_ok() {
-                window.cancel(Some(&self.store));
+                window.cancel(&self.store);
                 false
             } else {
                 true
@@ -328,7 +326,7 @@ impl CameraAnimation {
     pub(in crate::actor::reactor) fn stop(&mut self) {
         if std::mem::replace(&mut self.active, false) {
             for window in &mut self.windows {
-                window.cancel(Some(&self.store));
+                window.cancel(&self.store);
             }
         }
     }
@@ -403,8 +401,7 @@ impl Reactor {
         if self.refreshes_blocked() {
             return;
         }
-        let control = self.animation_tx.as_ref().map(|tx| tx.control.clone());
-        let control = control.as_ref().map(|c| c.lock());
+        let control = self.animation_tx.as_ref().map(|tx| tx.control.lock());
         let mut completed = Vec::new();
         for (space, camera) in &self.presentations {
             let state = camera.state.lock();
@@ -442,6 +439,7 @@ impl Reactor {
                 completed.push(*space);
             }
         }
+        drop(control);
         for space in completed {
             self.presentations.remove(&space);
             if self
@@ -623,22 +621,28 @@ impl Reactor {
         };
         covered.extend(next.windows.iter().map(|w| w.wid));
         let ids = next.windows.iter().map(|w| w.wid).collect();
-        self.presentations.insert(space, ViewportHandle {
-            identity,
-            state,
-            windows: ids,
-            headless: None,
-        });
-        if let Some(tx) = &self.animation_tx {
+        let headless = if let Some(tx) = &self.animation_tx {
             if previous.is_some() {
                 next.replace(previous);
             }
-            let _ = tx.send(Message::Camera(Box::new(next)));
+            if tx.send(Message::Camera(Box::new(next))).is_err() {
+                tracing::warn!(?space, "Camera presenter disconnected");
+                return None;
+            }
+            None
         } else {
             next.replace(previous);
             next.begin();
             next.sample(now);
-            self.presentations.get_mut(&space).unwrap().headless = Some(next);
+            Some(next)
+        };
+        self.presentations.insert(space, ViewportHandle {
+            identity,
+            state,
+            windows: ids,
+            headless,
+        });
+        if self.animation_tx.is_none() {
             self.commit_presentations();
         }
         Some(covered)

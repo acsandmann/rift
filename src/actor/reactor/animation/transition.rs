@@ -308,8 +308,6 @@ impl Animation {
         });
     }
 
-    pub(super) fn mark_handled(&mut self, wid: WindowId) { self.handled_windows.push(wid); }
-
     pub(super) fn is_empty(&self) -> bool { self.windows.is_empty() }
 
     pub(super) fn is_complete(&self) -> bool {
@@ -461,7 +459,7 @@ impl Animation {
         self.sample_into(sample, frames);
     }
 
-    pub fn skip_to_end(&self) {
+    pub(super) fn skip_to_end(&self) {
         for window in &self.windows {
             _ = window.handle.send(Request::set_window_frame(
                 window.wid,
