@@ -251,6 +251,11 @@ impl Dispatcher {
             )
             | CGSEventType::Known(KnownCGSEvent::WindowManagerSpaceFrontConnectionChanged)
             | CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged) => {
+                if event == CGSEventType::Known(KnownCGSEvent::WindowReordered)
+                    && let Some(id) = evt.window_id
+                {
+                    events_tx.send(Event::WindowReordered(WindowServerId::new(id)));
+                }
                 focus_wake.notify()
             }
             CGSEventType::Known(KnownCGSEvent::WindowHidden | KnownCGSEvent::WindowUnhidden) => {

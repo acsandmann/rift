@@ -187,6 +187,8 @@ pub enum Event {
     #[serde(skip)]
     CameraFinished,
     #[serde(skip)]
+    WindowReordered(WindowServerId),
+    #[serde(skip)]
     OverviewSelectWorkspace {
         display: String,
         workspace: crate::model::VirtualWorkspaceId,
@@ -1175,6 +1177,10 @@ impl Reactor {
                 }
                 return;
             }
+            Event::WindowReordered(id) => {
+                self.layout_manager.parking_occluders.reorder(id);
+                return;
+            }
             Event::CameraFinished => {
                 self.commit_presentations();
                 return;
@@ -1699,12 +1705,6 @@ impl Reactor {
             }
             Event::WindowServerFocusChanged(window, reported_space, sampled_at) => {
                 let selection = self.observe_focus(window, reported_space, sampled_at);
-                if selection.is_some()
-                    && !self.refreshes_blocked()
-                    && !self.is_mission_control_active()
-                {
-                    self.layout_manager.parking_occluders.refresh_backgrounds(&self.windows);
-                }
                 if self.window_needs_inventory(window) {
                     // Recover stale admission before the cached-layout-focus
                     // fast path as well, without rescanning excluded windows.
@@ -2304,6 +2304,12 @@ impl Reactor {
                 return Ok(());
             }
             Event::MouseUp(button) => {
+                if self.apps.iter().any(|(&pid, app)| {
+                    self.main_window_tracker.is_globally_frontmost(pid)
+                        && app.info.bundle_id.as_deref() == Some("com.apple.finder")
+                }) {
+                    self.layout_manager.parking_occluders.desktop_changed();
+                }
                 self.reconcile_mouse_up(changes, button);
                 return Ok(());
             }
