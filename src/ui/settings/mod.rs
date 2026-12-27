@@ -353,8 +353,7 @@ impl Router {
         {
             self.layouts().select_target(layout);
         }
-        self.host
-            .reveal_setting(target.section, target.title, target.identifier);
+        self.host.reveal_setting(target.section, target.title, target.identifier);
     }
 
     fn open_search(&self, entry: &search::Entry) {

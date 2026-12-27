@@ -20,9 +20,10 @@ pub(super) fn new(ui: &Ui, select: impl FnMut(Category) + 'static) -> SettingsSi
                 Category::Workspaces => SettingsBadge::Violet,
                 Category::Rules => SettingsBadge::Brown,
                 Category::Keyboard | Category::Mouse => SettingsBadge::Slate,
-                Category::Animations | Category::MenuBar | Category::Overview | Category::StackTabs => {
-                    SettingsBadge::Teal
-                }
+                Category::Animations
+                | Category::MenuBar
+                | Category::Overview
+                | Category::StackTabs => SettingsBadge::Teal,
             },
             starts_group: matches!(
                 id,
