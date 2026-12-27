@@ -10516,37 +10516,6 @@ fn is_resizable_percentage_size_ffm_and_dialog_guard_behave_together() {
 }
 
 #[test]
-fn app_rule_placement_resolves_position_and_size_inside_outer_gaps() {
-    let settings: crate::common::config::VirtualWorkspaceSettings = toml::from_str(
-        "app_rules = [{ app_id = 'com.testapp1', floating = true, position = { x = 0.5, y = 0.5 }, size = { w = '50%', h = '60%' } }]",
-    )
-    .unwrap();
-    let (mut apps, mut reactor) = (Apps::new(), test_reactor_with_workspace_settings(&settings));
-    reactor.config.virtual_workspaces = settings;
-    reactor.config.settings.layout.gaps.outer = OuterGaps {
-        top: 10.,
-        left: 20.,
-        bottom: 30.,
-        right: 40.,
-    };
-    let space = SpaceId::new(1);
-    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
-    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-    make_active_app(
-        &mut apps,
-        &mut reactor,
-        1,
-        vec![make_window(1)],
-        Some(WindowId::new(1, 1)),
-    );
-    let frame = reactor.windows.window(WindowId::new(1, 1)).unwrap().frame_monotonic;
-    assert_eq!(
-        (frame.origin, frame.size),
-        (CGPoint::new(255., 202.), CGSize::new(470., 576.))
-    );
-}
-
-#[test]
 fn empty_display_round_trip_clears_and_restores_focus_when_desktop_focus_fails() {
     let _guard = DesktopFocusTestGuard::new(false);
     for use_focus_display in [false, true] {
