@@ -117,6 +117,8 @@ fn spawn_supervised<F: Future<Output = ()> + 'static>(
 fn main() {
     let entry = rift_wm::ui::settings::timing::start();
     let opt = Cli::parse();
+    // Resolve the running version before an upgrade can replace it.
+    std::sync::LazyLock::force(&rift_wm::sys::updates::UPDATES);
 
     if opt.recover_windows {
         rift_wm::sys::window_recovery::run().expect("window recovery failed");

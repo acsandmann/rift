@@ -305,6 +305,13 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         About,
         None,
         "About",
+        "Report an Issue",
+        "bug problem feedback github help",
+    ),
+    (
+        About,
+        None,
+        "About",
         "Sponsor Rift",
         "donate support sponsorship",
     ),
@@ -338,6 +345,7 @@ fn catalog() -> &'static [Entry] {
         }
         let mut out = Vec::new();
         append::<Settings>(&mut out, "general", General, None, "General › Startup");
+        append::<Settings>(&mut out, "updates", General, None, "General › Updates");
         append::<Settings>(&mut out, "animations", Animations, None, "Animations");
         append::<Settings>(&mut out, "advanced", Advanced, None, "Advanced");
         append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse & Trackpad › Focus");

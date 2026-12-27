@@ -1,23 +1,21 @@
 use cgs::ui::app::Application;
-use cgs::ui::collection::SettingsList;
 use cgs::ui::controls::{
     Button, ChipEdit, LayoutPreview, NumberField, Popup, PreviewAnimation, PreviewWindow,
     ValueChips,
 };
-use cgs::ui::image::{ImageView, Symbol};
 use cgs::ui::input::{KeyRecorder, ModifierRecorder, Modifiers};
-use cgs::ui::layout::{Disclosure, GroupBox, HStack, Spacer, VStack};
+use cgs::ui::layout::{Disclosure, HStack, Spacer, VStack};
 use cgs::ui::settings::{Section, SettingsPage, SettingsRow, ValidationMessage};
-use cgs::ui::style::Font;
 use cgs::ui::tabs::TabSelector;
 use cgs::ui::text::{Caption, Label, SubsectionTitle};
 use cgs::ui::view::{Metrics, NativeControl, NativeView, WeakView};
+use cgs::ui::window::Alert;
 use cgs::ui::{CGPoint, CGRect, CGSize, Insets, Ui};
-use objc2_app_kit::NSAccessibility;
 
 use super::*;
 use crate::common::config::*;
 use crate::layout_engine::Orientation;
+use crate::sys::updates::UPDATES;
 
 /// Popup choices for every layout mode.
 pub(super) fn layouts() -> &'static [(&'static str, LayoutMode)] {
@@ -60,7 +58,7 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
         Category::Overview => super::interface::overview(ui, model),
         Category::StackTabs => super::interface::stack_tabs(ui, model),
         Category::Animations => super::animations::page(ui, model),
-        Category::About => FormBuilder::new(ui, model).finish(about(ui, &model.env)),
+        Category::About => super::about::page(ui, model),
         Category::Advanced => advanced(ui, model),
         Category::Layouts => unreachable!("Layouts owns its inline inspector"),
     }
@@ -69,251 +67,94 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
 fn general(ui: Ui, model: &Rc<Model>) -> Page {
     let mut f = FormBuilder::new(ui, model);
     let section = f.schema_section("Startup", "general", |s| &s.settings, |s| &mut s.settings);
-    f.finish(SettingsPage::new(&ui, "").section(section))
+    let updates = update_settings(&mut f, model);
+    f.finish(SettingsPage::new(&ui, "").section(section).section(updates))
 }
 
-/// Stable window identities let the emblem demonstrate Rift without rebuilding views.
-fn about_layout(index: usize) -> [PreviewWindow; 3] {
-    let frames = match index {
-        1 => [
-            (0.0, 0.0, 76.0, 140.0),
-            (84.0, 0.0, 68.0, 140.0),
-            (160.0, 0.0, 76.0, 140.0),
-        ],
-        2 => [
-            (0.0, 0.0, 114.0, 66.0),
-            (122.0, 0.0, 114.0, 66.0),
-            (0.0, 74.0, 236.0, 66.0),
-        ],
-        _ => [
-            (0.0, 0.0, 138.0, 140.0),
-            (146.0, 0.0, 90.0, 66.0),
-            (146.0, 74.0, 90.0, 66.0),
-        ],
+/// Each step needs the one before it. Unavailable automation can still be turned off, but
+/// not on.
+fn update_settings(f: &mut FormBuilder, model: &Rc<Model>) -> Section {
+    let homebrew = UPDATES.homebrew().is_some();
+    let service = crate::sys::service::SERVICE.is_current();
+
+    let download = f.field("auto_download_updates", |s| &s.settings, |s| &mut s.settings);
+    let download = if homebrew {
+        download.description("Rift’s menu bar icon shows when an update is ready.")
+    } else {
+        download.warning("Requires Rift to be installed with Homebrew.")
     };
-    std::array::from_fn(|id| {
-        let (x, y, w, h) = frames[id];
-        PreviewWindow::new(id as u64, CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)))
-    })
+    f.enabled(&download, move |s| homebrew || s.settings.auto_download_updates);
+
+    let install = f
+        .field("auto_install_updates", |s| &s.settings, |s| &mut s.settings)
+        .description("The new version is used the next time Rift starts.");
+    f.enabled(&install, move |s| {
+        homebrew && s.settings.auto_download_updates || s.settings.auto_install_updates
+    });
+
+    let message = Rc::new(ValidationMessage::new(&f.ui));
+    let change = f.assign(
+        |s| s.settings.auto_restart_after_updates,
+        |s, value| s.settings.auto_restart_after_updates = value,
+        Rc::downgrade(&message),
+    );
+    let input = Switch::new(&f.ui);
+    let (ui, view, model) = (f.ui, WeakView::new(&input), Rc::downgrade(model));
+    let input = Rc::new(input.on_change(move |on| {
+        change(on);
+        if on && let Some(window) = view.load().and_then(|view| view.window()) {
+            recommend_persistence(&ui, &window, &model);
+        }
+    }));
+    f.sync_when(
+        &input,
+        |s| s.settings.auto_restart_after_updates,
+        |input, value| input.set_value(*value),
+    );
+    let field = crate::common::config::Settings::field("auto_restart_after_updates").unwrap();
+    let restart = f.row(field.title, input, message);
+    let restart = f.schema_metadata(restart, field, |s| &s.settings);
+    let restart = if service {
+        restart.description("Waits until your Mac has been idle for five minutes.")
+    } else {
+        restart.warning("Requires Rift to be started with “rift service start”.")
+    };
+    f.enabled(&restart, move |s| {
+        let s = &s.settings;
+        homebrew && service && s.auto_download_updates && s.auto_install_updates
+            || s.auto_restart_after_updates
+    });
+    Section::new(&ui, "Updates").row(download).row(install).row(restart)
 }
 
-fn about_identity(ui: &Ui) -> VStack {
-    let preview = Rc::new(LayoutPreview::illustration(ui, CGSize::new(236.0, 140.0)));
-    preview.set_windows(&about_layout(0), PreviewAnimation::Immediate);
-    preview.ns_view().setAccessibilityElement(false);
-    let weak_preview = Rc::downgrade(&preview);
-    let mut layout = 0;
-    let emblem = Button::new(ui, "").borderless().on_click(move || {
-        if let Some(preview) = weak_preview.upgrade() {
-            layout = (layout + 1) % 3;
-            preview.set_windows(
-                &about_layout(layout),
-                PreviewAnimation::Animated(std::time::Duration::from_millis(280)),
+/// Unattended restarts lose the arrangement unless Rift saves it.
+fn recommend_persistence(ui: &Ui, window: &objc2_app_kit::NSWindow, model: &Weak<Model>) {
+    if model
+        .upgrade()
+        .is_none_or(|model| model.source.borrow().settings.persist_state_between_restarts)
+    {
+        return;
+    }
+    let model = model.clone();
+    Alert::new(
+        ui,
+        "Keep your layout when Rift restarts?",
+        "Rift will restart on its own after updates. Turn on “Persist state between restarts” so your windows return to the same layout.",
+    )
+    .button("Turn On")
+    .button("Not Now")
+    .show_sheet(window, move |response| {
+        if response == objc2_app_kit::NSAlertFirstButtonReturn {
+            Model::submit(
+                &model,
+                Box::new(|source| {
+                    source.settings.persist_state_between_restarts = true;
+                    Ok(())
+                }),
+                Weak::new(),
             );
         }
     });
-    emblem.width(268.0);
-    emblem.height(144.0);
-    emblem.accessibility_label("Rearrange windows");
-    emblem.accessibility_help("Show another Rift layout. Respects Reduce Motion.");
-    emblem.tooltip("A place for every window. Click to try another layout.");
-    emblem.ns_button().setFocusRingType(objc2_app_kit::NSFocusRingType::Exterior);
-    emblem.ns_view().addSubview(preview.ns_view());
-    preview
-        .ns_view()
-        .centerXAnchor()
-        .constraintEqualToAnchor(&emblem.ns_view().centerXAnchor())
-        .setActive(true);
-    preview
-        .ns_view()
-        .centerYAnchor()
-        .constraintEqualToAnchor(&emblem.ns_view().centerYAnchor())
-        .setActive(true);
-    let centered = |text: &str, font: &objc2_app_kit::NSFont, color: &objc2_app_kit::NSColor| {
-        let label = Label::new(ui, text).font(font).color(color).wrapping();
-        label.ns_text_field().setAlignment(objc2_app_kit::NSTextAlignment::Center);
-        label
-    };
-    VStack::new(ui)
-        .spacing(6.0)
-        .push(stage(ui, emblem, None))
-        .push(centered(
-            "Rift",
-            &objc2_app_kit::NSFont::systemFontOfSize_weight(28.0, unsafe {
-                objc2_app_kit::NSFontWeightSemibold
-            }),
-            &cgs::ui::style::Color::label(),
-        ))
-        .push(centered(
-            &format!("Version {}", env!("CARGO_PKG_VERSION")),
-            &Font::caption(),
-            &cgs::ui::style::Color::secondary_label(),
-        ))
-        .keep(preview)
-}
-
-fn about_updates(ui: &Ui, env: &Rc<Env>) -> Section {
-    let status = Rc::new(
-        Label::new(ui, "Not checked yet")
-            .wrapping()
-            .color(&cgs::ui::style::Color::label()),
-    );
-    status.accessibility_label("Update status");
-    let icon = Rc::new(ImageView::symbol(ui, "arrow.triangle.2.circlepath").unwrap());
-    icon.width(16.0);
-    icon.height(16.0);
-    icon.ns_image_view()
-        .setContentTintColor(Some(&cgs::ui::style::Color::secondary_label()));
-    icon.ns_view().setAccessibilityElement(false);
-    let check = Button::new(ui, "Check for Updates…");
-    check.accessibility_label("Check for Updates…");
-    let weak_button = WeakView::new(&check);
-    let weak_status = Rc::downgrade(&status);
-    let weak_icon = Rc::downgrade(&icon);
-    let weak_env = Rc::downgrade(env);
-    let check = check.on_click(move || {
-        let Some(env) = weak_env.upgrade() else { return };
-        if let Some(status) = weak_status.upgrade() {
-            status.set_text("Checking for updates…");
-            status.ns_text_field().setTextColor(Some(&cgs::ui::style::Color::label()));
-        }
-        if let Some(icon) = weak_icon.upgrade() {
-            icon.ns_image_view()
-                .setImage(Symbol::named("arrow.triangle.2.circlepath").as_deref());
-            icon.ns_image_view()
-                .setContentTintColor(Some(&cgs::ui::style::Color::secondary_label()));
-        }
-        weak_button.set_enabled(false);
-        let (status, icon, button) = (weak_status.clone(), weak_icon.clone(), weak_button.clone());
-        // Pending network work must never retain a closed page or its environment.
-        env.send(
-            Action::CheckUpdates(Box::new(move |result| {
-                let (text, symbol, color) = match result {
-                    Ok(updates::Release::Current) => (
-                        "Rift is up to date.".to_owned(),
-                        "checkmark.circle",
-                        cgs::ui::style::Color::secondary_label(),
-                    ),
-                    Ok(updates::Release::Available(version)) => (
-                        format!("Version {version} is available."),
-                        "arrow.down.circle",
-                        cgs::ui::style::Color::control_accent(),
-                    ),
-                    Err(error) => (
-                        error,
-                        "exclamationmark.circle",
-                        objc2_app_kit::NSColor::systemOrangeColor(),
-                    ),
-                };
-                if let Some(status) = status.upgrade() {
-                    status.set_text(&text);
-                }
-                if let Some(icon) = icon.upgrade() {
-                    icon.ns_image_view().setImage(Symbol::named(symbol).as_deref());
-                    icon.ns_image_view().setContentTintColor(Some(&color));
-                }
-                button.set_enabled(true);
-            })),
-            Box::new(|_| {}),
-        );
-    });
-    let row = HStack::new(ui)
-        .spacing(10.0)
-        .push(icon)
-        .push(status)
-        .push(Spacer::new(ui))
-        .push(check);
-    row.min_height(24.0);
-    Section::new(ui, "Software Update").content(GroupBox::new(ui, row))
-}
-
-fn about_resources(ui: &Ui) -> Section {
-    const RESOURCES: [(&str, &str, &str); 4] = [
-        ("Documentation", "book", "https://rift.software/"),
-        (
-            "Release Notes",
-            "clock.arrow.circlepath",
-            "https://github.com/acsandmann/rift/releases",
-        ),
-        (
-            "Matrix Room",
-            "bubble.left.and.bubble.right",
-            "https://matrix.to/#/#rift:matrix.org",
-        ),
-        ("Sponsor Rift", "heart", "https://github.com/sponsors/acsandmann"),
-    ];
-    let resource_group = |rows: Vec<(&'static str, &'static str, &'static str)>| {
-        let destinations = rows.clone();
-        let list = SettingsList::new(
-            ui,
-            |item: &(&str, &str, &str)| item.0.to_owned(),
-            |_| String::new(),
-        )
-        .external_links()
-        .full_length()
-        .symbols(|item| item.1.to_owned())
-        .on_open(move |index| {
-            if let Some((_, _, url)) = destinations.get(index) {
-                Application::open(url);
-            }
-        });
-        list.set_rows(rows);
-        list
-    };
-    Section::new(ui, "Resources").content(
-        VStack::new(ui)
-            .spacing(12.0)
-            .push(resource_group(RESOURCES[..3].to_vec()))
-            .push(resource_group(RESOURCES[3..].to_vec())),
-    )
-}
-
-fn about(ui: Ui, env: &Rc<Env>) -> SettingsPage {
-    let caption = |text: &str| {
-        Label::new(&ui, text)
-            .font(&Font::caption())
-            .color(&cgs::ui::style::Color::secondary_label())
-    };
-    let heart = ImageView::symbol(&ui, "heart.fill").unwrap();
-    heart.width(11.0);
-    heart.height(11.0);
-    heart
-        .ns_image_view()
-        .setContentTintColor(Some(&objc2_app_kit::NSColor::systemRedColor()));
-    heart.accessibility_label("love");
-    let credit = HStack::new(&ui)
-        .spacing(4.0)
-        .push(caption("made with"))
-        .push(heart)
-        .push(caption("by acsandmann"));
-    let footer = VStack::new(&ui).spacing(4.0).push(centered(&ui, credit));
-    let (top, bottom) = (Spacer::new(&ui), Spacer::new(&ui));
-    top.height(8.0);
-    bottom.min_height(8.0);
-    let content = VStack::new(&ui)
-        .spacing(0.0)
-        .push(top)
-        .push(
-            VStack::new(&ui)
-                .spacing(20.0)
-                .push(about_identity(&ui))
-                .push(
-                    VStack::new(&ui)
-                        .spacing(18.0)
-                        .push(about_updates(&ui, env))
-                        .push(about_resources(&ui)),
-                )
-                .push(footer),
-        )
-        .push(bottom);
-    let page = SettingsPage::new(&ui, "").content_width(648.0).section(content);
-    let scroll = page.ns_scroll_view();
-    let document = scroll.documentView().unwrap();
-    document
-        .heightAnchor()
-        .constraintGreaterThanOrEqualToAnchor(&scroll.contentView().heightAnchor())
-        .setActive(true);
-    page
 }
 
 /// The shared new-window position each layout follows unless it overrides it.
@@ -516,7 +357,7 @@ pub(super) fn layout_spacing(ui: Ui, model: &Rc<Model>) -> Page {
     f.finish(page)
 }
 
-fn centered(ui: &Ui, view: impl NativeView) -> HStack {
+pub(super) fn centered(ui: &Ui, view: impl NativeView) -> HStack {
     let (leading, trailing) = (Spacer::new(ui), Spacer::new(ui));
     let equal = leading.ns_view().widthAnchor();
     let other = trailing.ns_view().widthAnchor();

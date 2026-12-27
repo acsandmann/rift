@@ -28,7 +28,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::actor::config::SourceEdit;
 use crate::common::config::{ConfigSchema, ConfigSource};
 use crate::sys::screen::ScreenInfo;
+use crate::sys::updates::{Operation, Status};
 
+mod about;
 mod animations;
 mod applications;
 mod commands;
@@ -43,7 +45,6 @@ mod search;
 mod sidebar;
 use sidebar::SettingsSidebar;
 pub mod timing;
-mod updates;
 
 pub type Finish = Box<dyn FnOnce(Result<(), String>)>;
 
@@ -51,7 +52,8 @@ pub enum Action {
     Edit(SourceEdit),
     Reload,
     RefreshRuntime,
-    CheckUpdates(updates::Completion),
+    /// Reports until the status is no longer busy.
+    Update(Operation, Box<dyn Fn(Status)>),
 }
 pub struct Request {
     pub action: Action,

@@ -200,6 +200,9 @@ impl FormBuilder {
                 field.key,
                 "animate"
                     | "default_disable"
+                    | "auto_download_updates"
+                    | "auto_install_updates"
+                    | "auto_restart_after_updates"
                     | "mouse_follows_focus"
                     | "mouse_hides_on_focus"
                     | "focus_follows_mouse"

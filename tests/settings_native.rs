@@ -48,6 +48,7 @@ fn main() {
         println!("Animations page controls, preview transitions and teardown passed");
     } else if args.iter().any(|arg| arg == "--about") {
         settings::native_tests::run_about(ui);
+        settings::native_tests::run_update_settings(ui);
         println!("About update states and pending-request teardown passed");
     } else {
         objc2::rc::autoreleasepool(|_| settings::native_tests::run(ui));

@@ -25,6 +25,17 @@ respect_reduce_motion = true
 # Save the layout to the master file when Rift quits and restore it on the next start.
 persist_state_between_restarts = false
 
+# Updates
+# - auto_download_updates: check for new versions and fetch them with Homebrew.
+#   Only works when Rift was installed with Homebrew.
+# - auto_install_updates: install downloaded updates in the background, ready for Rift's
+#   next start. Only works with auto_download_updates.
+# - auto_restart_after_updates: restart Rift after an update is installed, once the Mac has
+#   been idle for five minutes. Only works with auto_install_updates and `rift service`.
+auto_download_updates = false
+auto_install_updates = false
+auto_restart_after_updates = false
+
 # Mouse/Focus behavior
 # - focus_follows_mouse: moving the mouse into a window focuses it
 # - mouse_follows_focus: when focus changes, move the mouse to the focused window

@@ -758,6 +758,32 @@ pub struct Settings {
         aliases = "save restore layout quit startup master file"
     )]
     pub persist_state_between_restarts: bool,
+    #[serde(default)]
+    /// Check for new versions and fetch them with Homebrew. Requires a Homebrew install.
+    #[setting(
+        label = "Automatically download updates",
+        group = "updates",
+        aliases = "autoupdate auto update upgrade homebrew brew release version"
+    )]
+    pub auto_download_updates: bool,
+    #[serde(default)]
+    /// Install downloaded updates in the background, ready for Rift's next start. Requires
+    /// `auto_download_updates`.
+    #[setting(
+        label = "Automatically install updates",
+        group = "updates",
+        aliases = "autoupdate auto update upgrade version"
+    )]
+    pub auto_install_updates: bool,
+    #[serde(default)]
+    /// Restart Rift after an update is installed, once the Mac is idle. Requires
+    /// `auto_install_updates` and `rift service`.
+    #[setting(
+        label = "Automatically restart after updates",
+        group = "updates",
+        aliases = "autoupdate auto update upgrade relaunch service version"
+    )]
+    pub auto_restart_after_updates: bool,
     #[serde(default = "yes")]
     /// Move the pointer into the window when focus changes.
     #[setting(

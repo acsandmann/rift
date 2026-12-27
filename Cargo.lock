@@ -172,9 +172,9 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "cgs"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a2808c188c7b08281d5100fb31c2451253a057aca930b86ed9d97095844be73"
+checksum = "94affc8fcf82247bcd8451f7cd9361a6413ac88656459ab3da1ea224f7523fde"
 dependencies = [
  "block2",
  "dispatch2",
@@ -190,6 +190,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "objc2-screen-capture-kit",
+ "serde_json",
  "tracing",
 ]
 

@@ -1,6 +1,6 @@
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -9,7 +9,8 @@ use block2::RcBlock;
 use cgs::ui::Ui;
 use cgs::ui::drawing::Canvas;
 use cgs::ui::image::Symbol;
-use cgs::ui::menu::{Menu, MenuItem, StatusItem};
+use cgs::ui::menu::{Menu, MenuItem, StatusItem, title_with_symbol};
+use cgs::ui::updates::UpdateItem;
 use cgs::ui::window::{OpenPanel, SavePanel};
 use objc2::Message;
 use objc2::rc::Retained;
@@ -25,10 +26,7 @@ use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRetained, CFString, CGAffineTransform, CGFloat, CGPoint,
     CGRect, CGSize,
 };
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBlendMode,
-    CGColorSpace, CGContext, CGImageAlphaInfo,
-};
+use objc2_core_graphics::{CGBlendMode, CGContext};
 use objc2_core_text::{CTLine, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedStringKey, NSDictionary, NSMutableDictionary, NSNumber,
@@ -48,6 +46,7 @@ use crate::common::config::{
 use crate::layout_engine::{LayoutCommand, LayoutEngine, RestoreScope, RestoreSource};
 use crate::sys::hotkey::{Hotkey, KeyCode, Modifiers};
 use crate::sys::screen::SpaceId;
+use crate::sys::updates::{Status, UPDATES};
 use crate::ui::common::compute_window_layout_metrics;
 
 const CELL_WIDTH: f64 = 20.0;
@@ -57,6 +56,8 @@ const SEPARATOR_SPACING: f64 = 3.0;
 const SEPARATOR_BOTTOM_PADDING: f64 = 3.0;
 // Compact point-space geometry: single digits stay square, longer labels expand.
 const LABEL_HEIGHT: f64 = 16.0;
+const NOTICE_SIZE: f64 = 13.0;
+const NOTICE_SPACING: f64 = 5.0;
 const LABEL_SPACING: f64 = 3.0;
 const LABEL_BORDER_WIDTH: f64 = 1.0;
 const LABEL_CORNER_RADIUS: f64 = 2.0;
@@ -88,6 +89,8 @@ pub enum MenuAction {
     OpenSponsor,
     OpenSettings,
     ReloadConfig,
+    /// Install or restart into the update the menu shows.
+    Update,
     QuitRift,
 }
 
@@ -95,6 +98,8 @@ pub struct MenuIcon {
     status_item: StatusItem,
     view: MenuIconView,
     _menu: Rc<Menu>,
+    update: Rc<OnceCell<UpdateItem>>,
+    update_symbol: Option<&'static str>,
     menu_handler: Rc<MenuActionHandler>,
     layout_items: Vec<(LayoutMode, Retained<NSMenuItem>)>,
     workspace_item: Retained<NSMenuItem>,
@@ -172,6 +177,8 @@ impl MenuIcon {
             status_item,
             view,
             _menu: built.menu,
+            update: built.update,
+            update_symbol: None,
             menu_handler,
             layout_items: built.layout_items,
             workspace_item: built.workspace_item,
@@ -310,12 +317,28 @@ impl MenuIcon {
         }
     }
 
+    /// Offer an update that is downloaded, but not installed. The icon follows on its next
+    /// `update_status_icon`.
+    pub fn set_update(&self, status: Option<Status>) {
+        if let Some(item) = self.update.get() {
+            item.set(status);
+        }
+    }
+
     pub fn update_status_icon(
         &mut self,
         displays: &[DisplayWorkspaces],
         settings: &MenuBarSettings,
         binding_mode: &str,
     ) {
+        let update_symbol = self.update.get().and_then(UpdateItem::refresh);
+        if self.update_symbol != update_symbol {
+            self.update_symbol = update_symbol;
+            self.render_key = None;
+            if let Some(text) = &mut self.text_indicator {
+                text.labels.clear();
+            }
+        }
         let binding_mode = if settings.show_binding_mode && binding_mode != "default" {
             binding_mode
         } else {
@@ -327,7 +350,7 @@ impl MenuIcon {
         }
         if self.text_indicator.take().is_some() {
             if let Some(button) = self.status_item.ns_status_item().button(self.mtm) {
-                set_status_button_content(&button, "", None);
+                set_status_button_content(&button, "", None, None);
                 button.setAccessibilityLabel(None);
             }
             self.view.setHidden(false);
@@ -348,7 +371,10 @@ impl MenuIcon {
         }
 
         if render_changed || self.rendered_binding_mode != binding_mode {
-            let layout = build_layout(&render_inputs, &self.view.text_attrs, binding_mode);
+            let mut layout = build_layout(&render_inputs, &self.view.text_attrs, binding_mode);
+            if let Some(image) = self.update_symbol.and_then(notice_image) {
+                layout.push_notice(image);
+            }
             self.rendered_binding_mode.clear();
             self.rendered_binding_mode.push_str(binding_mode);
             self.view.set_layout(layout);
@@ -405,6 +431,8 @@ impl MenuIcon {
             button.setAlignment(NSTextAlignment::Center);
             TextIndicator::default()
         });
+        let notice = self.update_symbol.and_then(notice_image);
+        let notice = notice.as_deref();
         let show_fullscreen = settings.show_fullscreen_indicator;
         let (style, mode_title) = settings.text_indicator(binding_mode);
         let highlight = settings.show_binding_mode
@@ -431,7 +459,9 @@ impl MenuIcon {
                 for fullscreen in [false, true].into_iter().take(1 + usize::from(show_fullscreen)) {
                     for &style in styles {
                         let image = text.workspace_image(workspace, fullscreen, style, settings);
-                        set_status_workspace(&button, workspace, fullscreen, mode_title, image);
+                        set_status_workspace(
+                            &button, workspace, fullscreen, mode_title, image, notice,
+                        );
                         // fittingSize would wrap the title to the current item length.
                         width = width.max(button.intrinsicContentSize().width.ceil());
                     }
@@ -455,13 +485,19 @@ impl MenuIcon {
             || displayed != Some((active_workspace.index, &active_workspace.name, fullscreen))
         {
             let image = text.workspace_image(active_workspace, fullscreen, style, settings);
-            set_status_workspace(&button, active_workspace, fullscreen, mode_title, image);
-            let description = (image.is_some() || mode_title != binding_mode).then(|| {
+            set_status_workspace(&button, active_workspace, fullscreen, mode_title, image, notice);
+            let update = if notice.is_some() {
+                ", update ready"
+            } else {
+                ""
+            };
+            let described = image.is_some() || mode_title != binding_mode || notice.is_some();
+            let description = described.then(|| {
                 let name = text_indicator_label(active_workspace, fullscreen);
                 let label = if binding_mode.is_empty() {
-                    format!("Rift, {name}")
+                    format!("Rift, {name}{update}")
                 } else {
-                    format!("Rift, {name}, binding mode {binding_mode}")
+                    format!("Rift, {name}, binding mode {binding_mode}{update}")
                 };
                 NSString::from_str(&label)
             });
@@ -476,6 +512,7 @@ impl MenuIcon {
 }
 
 const BADGE_SIDE: f64 = 20.0;
+const BADGE_CANVAS: CGSize = CGSize::new(BADGE_SIDE, BADGE_SIDE);
 const BADGE_INSET: f64 = 3.0;
 const BADGE_CONTENT: f64 = BADGE_SIDE - 2.0 * BADGE_INSET;
 const MAX_BADGE_WIDTH: f64 = 160.0;
@@ -523,75 +560,8 @@ fn badge_image(size: CGSize, draw: impl Fn(&CGContext, CGRect) + 'static) -> Ret
     image
 }
 
-fn symbol_ink_bounds(symbol: &NSImage) -> Option<CGRect> {
-    let s = symbol.size();
-    let (w, h) = ((s.width * 2.0).ceil() as usize, (s.height * 2.0).ceil() as usize);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let cs = CGColorSpace::new_device_rgb()?;
-    let cg = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            w,
-            h,
-            8,
-            0,
-            Some(&cs),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }?;
-    CGContext::clear_rect(
-        Some(&cg),
-        CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
-    );
-    CGContext::scale_ctm(Some(&cg), 2.0, 2.0);
-    NSGraphicsContext::saveGraphicsState_class();
-    NSGraphicsContext::setCurrentContext(Some(
-        &NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, false),
-    ));
-    symbol.drawInRect_fromRect_operation_fraction(
-        CGRect::new(CGPoint::ZERO, s),
-        CGRect::ZERO,
-        NSCompositingOperation::SourceOver,
-        1.0,
-    );
-    NSGraphicsContext::restoreGraphicsState_class();
-    let stride = CGBitmapContextGetBytesPerRow(Some(&cg));
-    let data = std::ptr::NonNull::new(CGBitmapContextGetData(Some(&cg)).cast::<u8>())?;
-    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr(), stride * h) };
-    let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
-    for (y, row) in bytes.chunks_exact(stride).enumerate() {
-        for (x, px) in row[..w * 4].chunks_exact(4).enumerate() {
-            if px[3] > u8::MAX / 5 {
-                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
-            }
-        }
-    }
-    (l < r && t < b).then(|| {
-        CGRect::new(
-            CGPoint::new(l as f64 / 2.0, (h - b) as f64 / 2.0),
-            CGSize::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
-        )
-    })
-}
-
-fn centered_symbol_rect(symbol: &NSImage, content: CGSize) -> Option<CGRect> {
-    let (s, ink) = (symbol.size(), symbol_ink_bounds(symbol)?);
-    let scale = (content.width / ink.size.width).min(content.height / ink.size.height).min(1.0);
-
-    Some(CGRect::new(
-        CGPoint::new(
-            BADGE_SIDE / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale,
-            BADGE_SIDE / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale,
-        ),
-        CGSize::new(s.width * scale, s.height * scale),
-    ))
-}
-
-// AppKit positions raw symbols by their alignment rects, which are often off-center.
 fn plain_symbol(symbol: Retained<NSImage>) -> Option<Retained<NSImage>> {
-    let rect = centered_symbol_rect(&symbol, PLAIN_SYMBOL_CONTENT)?;
+    let rect = Symbol::centered(&symbol, BADGE_CANVAS, PLAIN_SYMBOL_CONTENT)?;
     let handler = RcBlock::new(move |_: CGRect| {
         symbol.drawInRect_fromRect_operation_fraction(
             rect,
@@ -601,11 +571,7 @@ fn plain_symbol(symbol: Retained<NSImage>) -> Option<Retained<NSImage>> {
         );
         Bool::YES
     });
-    let image = NSImage::imageWithSize_flipped_drawingHandler(
-        CGSize::new(BADGE_SIDE, BADGE_SIDE),
-        false,
-        &handler,
-    );
+    let image = NSImage::imageWithSize_flipped_drawingHandler(BADGE_CANVAS, false, &handler);
     image.setTemplate(true);
 
     Some(image)
@@ -620,8 +586,8 @@ fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
             &NSImageSymbolConfiguration::configurationPreferringMonochrome(),
         );
     let symbol = symbol.imageWithSymbolConfiguration(&config)?;
-    let rect = centered_symbol_rect(&symbol, CGSize::new(BADGE_CONTENT, BADGE_CONTENT))?;
-    Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, _| {
+    let rect = Symbol::centered(&symbol, BADGE_CANVAS, CGSize::new(BADGE_CONTENT, BADGE_CONTENT))?;
+    Some(badge_image(BADGE_CANVAS, move |_, _| {
         symbol.drawInRect_fromRect_operation_fraction(
             rect,
             CGRect::ZERO,
@@ -686,21 +652,30 @@ fn set_status_workspace(
     fullscreen: bool,
     binding_mode: &str,
     image: Option<&NSImage>,
+    notice: Option<&NSImage>,
 ) {
     let title = if image.is_some() {
         Cow::Borrowed(binding_mode)
     } else {
         decorated_title(workspace, fullscreen, binding_mode)
     };
-    set_status_button_content(button, &title, image);
+    set_status_button_content(button, &title, image, notice);
 }
 
-fn set_status_button_content(button: &NSStatusBarButton, title: &str, image: Option<&NSImage>) {
-    let title = NSString::from_str(title);
+fn set_status_button_content(
+    button: &NSStatusBarButton,
+    title: &str,
+    image: Option<&NSImage>,
+    notice: Option<&NSImage>,
+) {
     // Changing the title can reset the status button's image and image position.
-    button.setTitle(&title);
+    match notice {
+        Some(notice) => button.setAttributedTitle(&title_with_symbol(title, notice)),
+        None => button.setTitle(&NSString::from_str(title)),
+    }
+    let title_is_empty = title.is_empty() && notice.is_none();
     button.setImage(image);
-    button.setImagePosition(match (image.is_some(), title.is_empty()) {
+    button.setImagePosition(match (image.is_some(), title_is_empty) {
         (true, true) => NSCellImagePosition::ImageOnly,
         (true, false) => NSCellImagePosition::ImageLeading,
         (false, _) => NSCellImagePosition::NoImage,
@@ -758,6 +733,15 @@ struct MenuIconLayout {
     separators: Vec<f64>,
     separator_line: Option<CachedTextLine>,
     binding_mode: Option<(f64, CachedTextLine)>,
+    notice: Option<(f64, Retained<NSImage>)>,
+}
+
+impl MenuIconLayout {
+    fn push_notice(&mut self, image: Retained<NSImage>) {
+        let x = self.size.width + NOTICE_SPACING;
+        self.size.width = x + image.size().width;
+        self.notice = Some((x, image));
+    }
 }
 
 struct WorkspaceRenderData {
@@ -1036,8 +1020,21 @@ fn layout_library_files_in(directory: &Path) -> Vec<(String, PathBuf)> {
     layouts
 }
 
+/// A symbol sized to sit beside the workspaces, in the menu bar's own color.
+fn notice_image(symbol: &str) -> Option<Retained<NSImage>> {
+    let config =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(NOTICE_SIZE, unsafe {
+            NSFontWeightMedium
+        })
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::labelColor()),
+        );
+    Symbol::named(symbol)?.imageWithSymbolConfiguration(&config)
+}
+
 struct BuiltStatusMenu {
     menu: Rc<Menu>,
+    update: Rc<OnceCell<UpdateItem>>,
     layout_items: Vec<(LayoutMode, Retained<NSMenuItem>)>,
     workspace_item: Retained<NSMenuItem>,
     workspace_submenu: Rc<Menu>,
@@ -1055,7 +1052,12 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     // pointer raises whatever window sits underneath and dismisses it.
     let reactor = handler.reactor_tx.clone();
     let pid = std::process::id() as i32;
+    let update = Rc::new(OnceCell::<UpdateItem>::new());
+    let notice = update.clone();
     let menu = Rc::new(Menu::new(&Ui::new(mtm)).on_tracking(move |open| {
+        if open && let Some(item) = notice.get() {
+            item.refresh();
+        }
         reactor.send(if open {
             ReactorEvent::MenuOpened(pid)
         } else {
@@ -1063,6 +1065,11 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
         });
     }));
     menu.ns_menu().setTitle(&NSString::from_str("Rift"));
+
+    let proceed = handler.clone();
+    let _ = update.set(UpdateItem::new(&Ui::new(mtm), &menu, &UPDATES, move || {
+        proceed.emit(MenuAction::Update)
+    }));
 
     let tiling_item = handler.add(&menu, mtm, "Tiling", |h| {
         h.emit(MenuAction::ToggleSpaceActivated)
@@ -1144,6 +1151,7 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
 
     BuiltStatusMenu {
         menu,
+        update,
         layout_items,
         workspace_item,
         workspace_submenu,
@@ -1949,6 +1957,7 @@ fn build_layout(
         separators,
         separator_line,
         binding_mode,
+        notice: None,
         size: CGSize::new(width, height),
     }
 }
@@ -2129,6 +2138,12 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
             + line.descent;
         CGContext::set_text_position(Some(cg), *x, baseline);
         unsafe { line.line.draw(cg) };
+    }
+
+    if let Some((x, image)) = &layout.notice {
+        let size = image.size();
+        let y = centered_origin(y_offset, layout.size.height, size.height);
+        image.drawInRect(CGRect::new(CGPoint::new(*x, y), size));
     }
 
     if let Some(line) = &layout.separator_line {

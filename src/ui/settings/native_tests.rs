@@ -12,6 +12,7 @@ use objc2_app_kit::{
 };
 
 use super::*;
+use crate::sys::updates::{Progress, Release};
 
 fn find<T: objc2::DowncastTarget + 'static>(view: &NSView) -> Option<Retained<T>> {
     find_where(view, &|_| true)
@@ -2255,7 +2256,72 @@ fn interface_controls(
     settings.router.navigate(Category::General);
 }
 
-/// Exercise the real About controls without network access, including a completion
+/// Unattended restarts recommend saving the layout, once, and only when it isn't saved.
+pub fn run_update_settings(ui: Ui) {
+    let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    let mut source = source();
+    source.settings.persist_state_between_restarts = false;
+    let path = "/tmp/native-updates-test.toml".into();
+    let settings = Settings::new(ui, source.clone(), path, vec![], vec![], requests, || {});
+    let window = settings.window.ns_window();
+    let restart = {
+        let id = schema::setting_identifier::<crate::common::config::Settings>(
+            "auto_restart_after_updates",
+        );
+        find_where(&window.contentView().unwrap(), &|input: &NSSwitch| {
+            use objc2_app_kit::NSUserInterfaceItemIdentification;
+            input.identifier().is_some_and(|value| value.to_string() == id)
+        })
+        .unwrap()
+    };
+    assert!(!restart.isEnabled(), "a local build cannot update itself");
+    for reason in ["installed with Homebrew", "rift service start"] {
+        let shown =
+            |label: &objc2_app_kit::NSTextField| label.stringValue().to_string().contains(reason);
+        assert!(
+            find_where(&window.contentView().unwrap(), &shown).is_some(),
+            "{reason}"
+        );
+    }
+    let toggle = |on: bool| {
+        restart.setState(isize::from(on));
+        assert!(unsafe { restart.sendAction_to(restart.action(), restart.target().as_deref()) });
+    };
+    let mut apply = |source: &mut ConfigSource| {
+        let Action::Edit(edit) = pending.try_recv().expect("an edit").action else {
+            panic!("edit action")
+        };
+        edit(source).unwrap();
+        settings.synchronize(source.clone());
+    };
+
+    toggle(true);
+    apply(&mut source);
+    assert!(source.settings.auto_restart_after_updates);
+    let sheet = window.attachedSheet().expect("a recommendation to persist state");
+    let accept = find_where(&sheet.contentView().unwrap(), &|button: &NSButton| {
+        button.title().to_string() == "Turn On"
+    });
+    unsafe { accept.unwrap().performClick(None) };
+    for _ in 0..100 {
+        if window.attachedSheet().is_none() {
+            break;
+        }
+        objc2_foundation::NSRunLoop::currentRunLoop()
+            .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.02));
+    }
+    apply(&mut source);
+    assert!(source.settings.persist_state_between_restarts);
+
+    toggle(false);
+    apply(&mut source);
+    toggle(true);
+    apply(&mut source);
+    assert!(window.attachedSheet().is_none(), "already persisted");
+    window.orderOut(None);
+}
+
+/// Exercise the real About controls without network access, including a report
 /// delivered after teardown. This catches lost/strong callbacks and stuck checking UI.
 pub fn run_about(ui: Ui) {
     use objc2_app_kit::NSTextField;
@@ -2270,46 +2336,103 @@ pub fn run_about(ui: Ui) {
             requests,
             || {},
         );
+        let window = settings.window.ns_window();
+        let content = window.contentView().unwrap();
+        window.setContentSize(CGSize::new(1120.0, 720.0));
+        content.layoutSubtreeIfNeeded();
+        let frame = window.frame();
         settings.router.navigate(Category::About);
+        content.layoutSubtreeIfNeeded();
+        window.displayIfNeeded();
+        assert_eq!(window.frame(), frame, "opening About preserves the window frame");
         assert!(
             pending.try_recv().is_err(),
             "opening About never checks the network"
         );
+        let pending = RefCell::new(pending);
         let page = settings.router.pages.borrow()[Category::About.index()]
             .as_ref()
             .unwrap()
             .view
             .clone();
+        let updates = named::<NSTableView>(page.ns_view(), "Automatic updates").unwrap();
+        assert!(
+            updates.frame().size.width > 648.0,
+            "About fills the wider detail pane"
+        );
         let button = named::<NSButton>(page.ns_view(), "Check for Updates…").unwrap();
         let status = named::<NSTextField>(page.ns_view(), "Update status").unwrap();
-        assert_eq!(status.stringValue().to_string(), "Not checked yet");
-        for (result, expected) in [
-            (Ok(updates::Release::Current), "Rift is up to date."),
-            (
-                Ok(updates::Release::Available("0.7.0".into())),
-                "Version 0.7.0 is available.",
-            ),
-            (
-                Err("Couldn’t connect. Try again.".into()),
-                "Couldn’t connect. Try again.",
-            ),
-        ] {
+        let click = || {
             assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
-            assert!(!button.isEnabled(), "one check at a time");
-            assert_eq!(status.stringValue().to_string(), "Checking for updates…");
-            let request = pending.try_recv().expect("a user-initiated update request");
-            let Action::CheckUpdates(done) = request.action else {
+            let request = pending.borrow_mut().try_recv().expect("one update request per click");
+            let Action::Update(operation, report) = request.action else {
                 panic!("update action")
             };
-            done(result);
             (request.finish)(Ok(()));
-            assert!(button.isEnabled(), "success and failure both allow retry");
-            assert_eq!(status.stringValue().to_string(), expected);
-            assert!(
-                pending.try_recv().is_err(),
-                "completion never starts another check"
-            );
-        }
+            assert!(!button.isEnabled(), "one operation at a time");
+            (operation, report)
+        };
+        let shows = |title: &str, action: &str, enabled: bool| {
+            assert_eq!(status.stringValue().to_string(), title);
+            assert_eq!(button.title().to_string(), action);
+            assert_eq!(button.isEnabled(), enabled);
+        };
+        let release = Release {
+            version: "9.9.9".into(),
+            size: None,
+        };
+
+        let (operation, report) = click();
+        assert!(matches!(operation, Operation::Check));
+        report(Status::Checking);
+        shows("Checking for updates…", "Check for Updates…", false);
+        report(Status::Failed("Offline".into()));
+        shows("Couldn’t check for updates", "Try Again", true);
+
+        let (operation, report) = click();
+        assert!(matches!(operation, Operation::Check), "retry what failed");
+        report(Status::Current);
+        shows("Rift is up to date", "Check for Updates…", true);
+
+        click().1(Status::Available {
+            release: release.clone(),
+            installable: true,
+        });
+        shows("Rift 9.9.9 is available", "Update", true);
+        let (operation, report) = click();
+        assert!(matches!(operation, Operation::Install(release) if release.version == "9.9.9"));
+        report(Status::Updating("9.9.9".into(), Progress::Preparing));
+        let bar = named::<objc2_app_kit::NSProgressIndicator>(page.ns_view(), "Update progress");
+        let bar = bar.unwrap();
+        assert!(!bar.isHidden() && bar.isIndeterminate());
+        report(Status::Updating("9.9.9".into(), Progress::Downloading(0.4)));
+        assert!(!bar.isIndeterminate() && bar.doubleValue() == 0.4);
+        assert_eq!(status.stringValue().to_string(), "Updating to Rift 9.9.9");
+        assert!(button.isHidden() && !button.isEnabled());
+        report(Status::Failed("Homebrew is busy".into()));
+        assert!(bar.isHidden());
+        shows("Couldn’t update Rift", "Try Again", true);
+
+        let (operation, report) = click();
+        assert!(matches!(operation, Operation::Install(_)), "retry what failed");
+        report(Status::Ready {
+            version: "9.9.9".into(),
+            can_restart: true,
+        });
+        shows("Rift 9.9.9 is ready", "Restart Rift", true);
+        let (operation, report) = click();
+        assert!(matches!(operation, Operation::Restart));
+        // Without the service, Rift cannot relaunch itself; offer only another check.
+        report(Status::Ready {
+            version: "9.9.9".into(),
+            can_restart: false,
+        });
+        shows("Rift 9.9.9 is ready", "Check for Updates…", true);
+        let mut pending = pending.into_inner();
+        assert!(
+            pending.try_recv().is_err(),
+            "reports never start another operation"
+        );
         // A second request stays pending while its entire Settings hierarchy closes.
         assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
         let request = pending.try_recv().unwrap();
@@ -2339,10 +2462,10 @@ pub fn run_about(ui: Ui) {
     );
     assert!(button.load().is_none());
     assert!(status.load().is_none());
-    let Action::CheckUpdates(done) = pending_update.action else {
+    let Action::Update(_, report) = pending_update.action else {
         panic!("update action")
     };
-    done(Err("A late result after Settings closed".into()));
+    report(Status::Failed("A late result after Settings closed".into()));
     (pending_update.finish)(Ok(()));
 }
 
@@ -2547,7 +2670,7 @@ pub fn render(
         .unwrap();
         assert!(png.writeToFile_atomically(&NSString::from_str(path), true));
     };
-    let (requests, _pending) = tokio::sync::mpsc::unbounded_channel();
+    let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
     let mut snapshot = source();
     if page == Some(Category::Keyboard.index()) && scope == Some(35) {
         snapshot.keys.clear();
@@ -2790,13 +2913,36 @@ pub fn render(
         let current = settings.router.current().title();
         sidebar.scrollRowToVisible(navigation_row(&sidebar, current) as isize);
     }
-    if page == Some(Category::About.index()) && matches!(scope, Some(14 | 15)) {
-        let emblem = named::<NSButton>(&content, "Rearrange windows").unwrap();
-        for _ in 0..scope.unwrap() - 13 {
-            assert!(unsafe { emblem.sendAction_to(emblem.action(), emblem.target().as_deref()) });
-        }
-        objc2_foundation::NSRunLoop::currentRunLoop()
-            .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.35));
+    // Each stage of an update, from available to failed.
+    if page == Some(Category::About.index())
+        && let Some(scope @ 40..=46) = scope
+    {
+        let button = named::<NSButton>(&content, "Check for Updates…").unwrap();
+        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
+        let Ok(Request {
+            action: Action::Update(_, report),
+            ..
+        }) = pending.try_recv()
+        else {
+            panic!("update action")
+        };
+        let version = || "0.9.6".to_owned();
+        report(match scope {
+            40 => Status::Checking,
+            41 => Status::Current,
+            42 | 46 => Status::Available {
+                release: Release { version: version(), size: None },
+                installable: scope == 42,
+            },
+            43 => Status::Updating(version(), Progress::Downloading(0.64)),
+            44 => Status::Ready {
+                version: version(),
+                can_restart: true,
+            },
+            _ => Status::Failed(
+                "Couldn’t connect. Check your internet connection and try again.".into(),
+            ),
+        });
         content.layoutSubtreeIfNeeded();
     }
     if scope == Some(36) {

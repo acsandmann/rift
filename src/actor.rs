@@ -16,6 +16,7 @@ pub mod process;
 pub mod reactor;
 pub mod spaces;
 pub mod stack_line;
+pub mod updater;
 pub mod window_notify;
 pub mod wm_controller;
 

@@ -9,6 +9,7 @@ use objc2_core_foundation::CGRect;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::actor::updater::Updater;
 use crate::actor::{config, reactor};
 use crate::common::config::Config;
 use crate::layout_engine::LayoutCommand;
@@ -75,6 +76,7 @@ pub struct Menu {
     action_rx: tokio::sync::mpsc::UnboundedReceiver<MenuAction>,
     icon: Option<MenuIcon>,
     settings: Option<SettingsChild>,
+    updater: Updater,
     mtm: MainThreadMarker,
     config_path: std::path::PathBuf,
     last_signature: Option<u64>,
@@ -119,6 +121,7 @@ impl Menu {
         Self {
             icon,
             settings: None,
+            updater: Updater::new(&config.settings),
             config,
             rx,
             reactor_tx,
@@ -163,6 +166,7 @@ impl Menu {
                 Some(()) = refresh_layouts.next() => {
                     self.handle_action(MenuAction::RefreshLayoutFiles);
                 }
+                () = self.updater.changed() => self.show_update(),
 
                 maybe = self.rx.recv() => {
                     match maybe {
@@ -175,13 +179,7 @@ impl Menu {
                                 }
                                 Event::BindingModeChanged(mode) => {
                                     self.binding_mode = mode;
-                                    if let (Some(icon), Some(update)) = (&mut self.icon, &self.last_update) {
-                                        icon.update_status_icon(
-                                            &update.displays,
-                                            &self.config.settings.ui.menu_bar,
-                                            &self.binding_mode,
-                                        );
-                                    }
+                                    self.redraw_icon();
                                 }
                                 Event::ConfigUpdated(cfg) => self.handle_config_updated(cfg),
                                 Event::OpenSettings => self.open_settings(),
@@ -217,21 +215,21 @@ impl Menu {
         }
         self.settings = None;
         let timing = crate::ui::settings::timing::start();
-        let child = std::env::current_exe().and_then(|exe| {
-            let exe = exe
-                .canonicalize()
-                .ok()
-                .filter(|path| path.parent().is_some_and(|dir| dir.ends_with("Contents/MacOS")))
-                .unwrap_or(exe);
-            let mut command = std::process::Command::new(exe);
-            if timing.is_some() {
-                command.env(
-                    "RIFT_SETTINGS_SPAWN_TIME_NS",
-                    crate::ui::settings::timing::spawn_time_ns().to_string(),
-                );
-            }
-            command.arg("--settings").arg("--config").arg(&self.config_path).spawn()
-        });
+        // Settings must match this version even after an upgrade replaced the launch path.
+        let running = crate::sys::updates::UPDATES.executable().filter(|path| path.is_file());
+        let child =
+            running
+                .map_or_else(std::env::current_exe, |path| Ok(path.into()))
+                .and_then(|exe| {
+                    let mut command = std::process::Command::new(exe);
+                    if timing.is_some() {
+                        command.env(
+                            "RIFT_SETTINGS_SPAWN_TIME_NS",
+                            crate::ui::settings::timing::spawn_time_ns().to_string(),
+                        );
+                    }
+                    command.arg("--settings").arg("--config").arg(&self.config_path).spawn()
+                });
         crate::ui::settings::timing::finish(timing, "parent process spawn");
         match child {
             Ok(child) => {
@@ -277,6 +275,7 @@ impl Menu {
         let should_enable = new_config.settings.ui.menu_bar.enabled;
 
         self.config = new_config;
+        self.updater.configure(&self.config.settings);
 
         if should_enable && self.icon.is_none() {
             let layout_folder = self.config.settings.ui.menu_bar.resolved_layout_folder();
@@ -293,6 +292,8 @@ impl Menu {
         if let Some(icon) = &mut self.icon {
             icon.update_config(&self.config.settings.ui.menu_bar, &self.config.keys);
         }
+
+        self.show_update();
 
         self.last_signature = None;
         if let Some(update) = self.last_update.take() {
@@ -363,11 +364,32 @@ impl Menu {
                     icon.refresh_layout_library();
                 }
             }
+            MenuAction::Update => {
+                self.updater.proceed();
+                self.show_update();
+            }
             MenuAction::QuitRift => {
                 self.reactor_tx.send(reactor::Event::Command(reactor::Command::Reactor(
                     reactor::ReactorCommand::SaveAndExit,
                 )));
             }
+        }
+    }
+
+    fn show_update(&mut self) {
+        if let Some(icon) = &self.icon {
+            icon.set_update(self.updater.status());
+        }
+        self.redraw_icon();
+    }
+
+    fn redraw_icon(&mut self) {
+        if let (Some(icon), Some(update)) = (&mut self.icon, &self.last_update) {
+            icon.update_status_icon(
+                &update.displays,
+                &self.config.settings.ui.menu_bar,
+                &self.binding_mode,
+            );
         }
     }
 
