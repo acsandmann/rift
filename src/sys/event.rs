@@ -35,11 +35,10 @@ pub(crate) fn is_right_mouse_down() -> bool {
     mouse_button_state(CGMouseButton::Right) == MouseState::Down
 }
 
+#[cfg_attr(test, allow(unused_variables, unreachable_code))]
 fn mouse_button_state(button: CGMouseButton) -> MouseState {
     #[cfg(test)]
-    if let Some(state) = TEST_MOUSE_STATE.with(|state| state.get()) {
-        return state;
-    }
+    return TEST_MOUSE_STATE.with(|state| state.get()).unwrap_or(MouseState::Up);
 
     if CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, button) {
         MouseState::Down

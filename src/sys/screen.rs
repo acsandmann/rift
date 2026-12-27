@@ -655,11 +655,10 @@ pub fn current_space_for_display_uuid(display_uuid: &str) -> Option<SpaceId> {
     }
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn displays_have_separate_spaces() -> bool {
     #[cfg(test)]
-    if let Some(separate) = TEST_SEPARATE_SPACES.with(|separate| separate.get()) {
-        return separate;
-    }
+    return TEST_SEPARATE_SPACES.with(|separate| separate.get()).unwrap_or(true);
 
     unsafe { SLSGetSpaceManagementMode(main_connection()) == 1 }
 }

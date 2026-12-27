@@ -277,11 +277,15 @@ impl Input {
         mask
     }
 
+    #[cfg_attr(test, allow(unused_variables, unreachable_code))]
     fn create_tap_with_mask(
         &self,
         mask: CGEventMask,
         recovery_tx: RecoverySender,
     ) -> Option<crate::sys::event_tap::EventTap> {
+        #[cfg(test)]
+        return None;
+
         let tap_generation = self.tap_generation.get().wrapping_add(1);
         let ctx = Box::new(CallbackCtx {
             this: self as *const Input,
@@ -330,6 +334,7 @@ impl Input {
             return;
         }
         let Some(new_tap) = self.create_tap_with_mask(next_mask, recovery_tx.clone()) else {
+            #[cfg(not(test))]
             warn!("Failed to rebuild event tap with updated mask");
             return;
         };
@@ -338,6 +343,7 @@ impl Input {
         self.event_mask.set(next_mask);
     }
 
+    #[cfg_attr(test, allow(unused_variables, unreachable_code))]
     fn check_access(&self, tx: &RecoverySender) {
         if !self.session_on_console.get() {
             return;
@@ -350,6 +356,9 @@ impl Input {
         // still forwards events. Release it before contacting tccd, even on wake.
         self.drop_event_tap();
         self.tap_access.set(TapAccess::Checking);
+        #[cfg(test)]
+        return;
+
         let queue = dispatchr::queue::global(QoS::UserInitiated).unwrap();
         queue.after_f_s(Time::NOW, tx.clone(), |tx| {
             if tx.is_closed() {
@@ -798,6 +807,9 @@ impl Input {
         self.reset_gestures();
         state.captured_button = None;
         self.events_tx.send(Event::DragCancel);
+        #[cfg(test)]
+        let flags = CGEventFlags::empty();
+        #[cfg(not(test))]
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         debug!(?flags, "Reconciling pressed keys after an input interruption");
         state.reconcile_after_event_tap_reenabled(flags);
@@ -1701,6 +1713,10 @@ fn relative_point(cursor: Option<CGPoint>, from: Option<CGRect>, to: CGRect) -> 
 mod tests {
     use super::*;
 
+    fn test_event_source() -> CFRetained<CGEventSource> {
+        CGEventSource::new(CGEventSourceStateID::Private).unwrap()
+    }
+
     #[test]
     fn relative_warp_keeps_cursor_spot_or_centers() {
         use objc2_core_foundation::CGSize;
@@ -1785,8 +1801,9 @@ mod tests {
             16_000_000
         );
         input.mouse_move_min_interval_ticks.set(interval);
+        let src = test_event_source();
         let event = CGEvent::new_mouse_event(
-            None,
+            Some(&src),
             CGEventType::MouseMoved,
             CGPoint::new(20.0, 30.0),
             objc2_core_graphics::CGMouseButton::Left,
@@ -1818,8 +1835,9 @@ mod tests {
         let (tx, mut rx) = actor::channel();
         *input.mission_control_tx.borrow_mut() = Some(tx);
         input.mission_control_active.set(true);
+        let src = test_event_source();
         let event = CGEvent::new_mouse_event(
-            None,
+            Some(&src),
             CGEventType::RightMouseDragged,
             CGPoint::new(30.0, 40.0),
             objc2_core_graphics::CGMouseButton::Right,
@@ -1870,8 +1888,9 @@ mod tests {
         let (tx, mut rx) = actor::channel();
         *input.mission_control_tx.borrow_mut() = Some(tx);
         input.mission_control_active.set(true);
+        let src = test_event_source();
         let event = CGEvent::new_scroll_wheel_event2(
-            None,
+            Some(&src),
             objc2_core_graphics::CGScrollEventUnit::Pixel,
             2,
             -60,
@@ -2060,7 +2079,8 @@ mod tests {
             } else {
                 CGEventFlags::empty()
             };
-            let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+            let src = test_event_source();
+            let key = CGEvent::new_keyboard_event(Some(&src), 0, true).unwrap();
             CGEvent::set_flags(Some(&key), flags);
             assert!(!input.on_event(CGEventType::KeyDown, &key, None));
             assert!(matches!(
@@ -2074,7 +2094,7 @@ mod tests {
             }
             // Caps Lock is not a held modifier and must not prevent activation.
             let caps = CGEventFlags::MaskAlphaShift;
-            let modifier = CGEvent::new_keyboard_event(None, 58, false).unwrap();
+            let modifier = CGEvent::new_keyboard_event(Some(&src), 58, false).unwrap();
             if modified && modifiers_first {
                 CGEvent::set_flags(Some(&modifier), CGEventFlags::MaskControl | caps);
                 input.on_event(CGEventType::FlagsChanged, &modifier, None);
@@ -2140,8 +2160,9 @@ mod tests {
         let overview_settings = initial.settings.ui.mission_control.clone();
         input.on_request(Request::ConfigUpdated(Arc::new(initial)), &recovery);
         input.on_request(Request::EnableHotkeys, &recovery);
+        let src = test_event_source();
         let key = |code| {
-            let event = CGEvent::new_keyboard_event(None, code, true).unwrap();
+            let event = CGEvent::new_keyboard_event(Some(&src), code, true).unwrap();
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
             input.on_event(CGEventType::KeyDown, &event, None)
         };
@@ -2231,7 +2252,8 @@ mod tests {
                     command,
                 ])]),
             ];
-            let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+            let src = test_event_source();
+            let key = CGEvent::new_keyboard_event(Some(&src), 0, true).unwrap();
             CGEvent::set_flags(Some(&key), CGEventFlags::MaskAlternate);
             assert!(!input.on_event(CGEventType::KeyDown, &key, None));
             match (index, rx.try_recv().unwrap().1) {
@@ -2271,7 +2293,8 @@ mod tests {
             .insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyA), vec![
                 WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
             ]);
-        let event = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        let src = test_event_source();
+        let event = CGEvent::new_keyboard_event(Some(&src), 0, true).unwrap();
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &event, None));
         assert!(wm_rx.try_recv().unwrap().0.is_none());
@@ -2305,12 +2328,13 @@ mod tests {
         input.hotkeys_active.set(true);
         input.rebuild_binding_maps();
 
-        let b = CGEvent::new_keyboard_event(None, 11, true).unwrap();
+        let src = test_event_source();
+        let b = CGEvent::new_keyboard_event(Some(&src), 11, true).unwrap();
         CGEvent::set_flags(Some(&b), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &b, None));
         assert_eq!(input.active_mode.get(), 1);
 
-        let a = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        let a = CGEvent::new_keyboard_event(Some(&src), 0, true).unwrap();
         CGEvent::set_flags(Some(&a), CGEventFlags::empty());
         assert!(input.on_event(CGEventType::KeyDown, &a, None));
         assert!(wm_rx.try_recv().is_err());
@@ -2319,7 +2343,7 @@ mod tests {
         assert!(input.on_event(CGEventType::KeyDown, &b, None));
         assert_eq!(input.active_mode.get(), 1);
 
-        let escape = CGEvent::new_keyboard_event(None, 53, true).unwrap();
+        let escape = CGEvent::new_keyboard_event(Some(&src), 53, true).unwrap();
         CGEvent::set_flags(Some(&escape), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &escape, None));
         assert_eq!(input.active_mode.get(), 0);
@@ -2368,8 +2392,9 @@ mod tests {
             state.mouse_features_enabled = true;
             state.captured_button = Some(crate::actor::drag::MouseButton::Left);
         }
+        let src = test_event_source();
         let right_up = CGEvent::new_mouse_event(
-            None,
+            Some(&src),
             CGEventType::RightMouseUp,
             CGPoint::new(20.0, 30.0),
             objc2_core_graphics::CGMouseButton::Right,
@@ -2389,8 +2414,9 @@ mod tests {
     #[test]
     fn drag_motion_publishes_only_for_captured_or_native_drags() {
         let (input, _, mut events_rx) = input();
+        let src = test_event_source();
         let event = CGEvent::new_mouse_event(
-            None,
+            Some(&src),
             CGEventType::LeftMouseDragged,
             CGPoint::new(20.0, 30.0),
             objc2_core_graphics::CGMouseButton::Left,

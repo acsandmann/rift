@@ -219,6 +219,7 @@ impl Control {
         self.reset(tx);
     }
 
+    #[cfg_attr(test, allow(unreachable_code))]
     fn begin(&self, time: Duration, fingers: usize) -> Option<DeviceSession> {
         let epoch = {
             let r = self.routing.lock();
@@ -227,6 +228,12 @@ impl Control {
             }
             r.epoch
         };
+        #[cfg(test)]
+        {
+            let point =
+                crate::sys::window_server::current_cursor_location().unwrap_or(CGPoint::ZERO);
+            return self.begin_at(time, fingers, point, epoch);
+        }
         // Exactly one cursor lookup per candidate count, outside the routing lock.
         let event = CGEvent::new(None)?;
         self.begin_at(time, fingers, CGEvent::location(Some(&event)), epoch)
@@ -707,10 +714,7 @@ mod tests {
         let (_, control, tx, mut rx) = setup_settings(true, 4, false);
         let settings = control.routing.lock().settings;
         control.configure(settings, true, vec![(
-            CGRect::new(
-                objc2_core_foundation::CGPoint::new(-1e9, -1e9),
-                objc2_core_foundation::CGSize::new(2e9, 2e9),
-            ),
+            CGRect::new(CGPoint::ZERO, objc2_core_foundation::CGSize::new(1440.0, 900.0)),
             SpaceId::new(10),
             LayoutMode::Scrolling,
         )]);

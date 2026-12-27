@@ -395,7 +395,13 @@ fn repost(event: &CGEvent) {
 
 #[cfg(test)]
 mod tests {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
+
     use super::*;
+
+    fn test_event_source() -> CFRetained<CGEventSource> {
+        CGEventSource::new(CGEventSourceStateID::Private).unwrap()
+    }
     #[test]
     fn ownership_transitions_preserve_native_sequences() {
         let now = Instant::now();
@@ -440,7 +446,8 @@ mod tests {
     }
     #[test]
     fn unrelated_and_reposted_events_pass() {
-        let event = CGEvent::new(None).unwrap();
+        let src = test_event_source();
+        let event = CGEvent::new(Some(&src)).unwrap();
         CGEvent::set_integer_value_field(
             Some(&event),
             CGEventField(55),
@@ -472,7 +479,8 @@ mod tests {
     }
     #[test]
     fn cancellation_clears_native_velocity_and_scroll_momentum() {
-        let event = CGEvent::new(None).unwrap();
+        let src = test_event_source();
+        let event = CGEvent::new(Some(&src)).unwrap();
         CGEvent::set_integer_value_field(
             Some(&event),
             CGEventField(55),
@@ -488,7 +496,7 @@ mod tests {
         assert_eq!(CGEvent::double_value_field(Some(&event), VELOCITY), 42.0);
 
         let scroll = CGEvent::new_scroll_wheel_event2(
-            None,
+            Some(&src),
             objc2_core_graphics::CGScrollEventUnit::Pixel,
             2,
             1,
@@ -521,9 +529,10 @@ mod tests {
     }
     #[test]
     fn claimed_trackpad_sequence_does_not_swallow_a_mouse_wheel_after_lift() {
+        let src = test_event_source();
         let scroll = |phase| {
             let event = CGEvent::new_scroll_wheel_event2(
-                None,
+                Some(&src),
                 objc2_core_graphics::CGScrollEventUnit::Pixel,
                 2,
                 1,
