@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "rift-wm"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "ascii_tree",
