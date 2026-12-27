@@ -91,7 +91,7 @@ pub struct EventTap {
 }
 
 impl EventTap {
-    /// Creates a tap on the current run loop (Rift input uses active HID).
+    /// Creates an active tap on the current run loop.
     /// On failure the caller retains ownership of `user_info`.
     pub unsafe fn new(
         location: CGTapLoc,

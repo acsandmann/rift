@@ -1,4 +1,5 @@
-//! Keyboard, mouse and native gesture arbitration on one HID input thread.
+//! Keyboard, mouse and native gesture arbitration on a HID tap, with a
+//! Session keyboard fallback for remote-injected and off-console events.
 
 use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
@@ -24,7 +25,7 @@ use super::reactor::{self, Event};
 use crate::actor;
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::{self, WmCommand, WmEvent};
-use crate::common::collections::{HashMap, HashSet};
+use crate::common::collections::HashMap;
 use crate::common::config::{
     BindingModeSpecs, Config, DragDropSettings, HorizontalMouseWarp, MissionControlSettings,
     MouseAction, MouseModifier, OverviewCommand,
@@ -32,8 +33,8 @@ use crate::common::config::{
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::event::{self, Hotkey, KeyCode};
 use crate::sys::hotkey::{
-    Modifiers, is_modifier_key, key_code_from_event, modifier_key_is_active, modifiers_from_flags,
-    modifiers_from_flags_with_keys,
+    hotkey_matches_disable_state, is_modifier_key, key_code_from_event, modifiers_from_flags,
+    specific_modifiers_from_flags,
 };
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
@@ -100,8 +101,6 @@ pub struct Input {
     events_tx: reactor::Sender,
     requests_rx: Option<Receiver>,
     state: RefCell<State>,
-    /// Mask of the installed tap. Zero whenever the tap is absent.
-    event_mask: Cell<CGEventMask>,
     session_on_console: Cell<bool>,
     tap_access: Cell<TapAccess>,
     mission_control_active: Cell<bool>,
@@ -119,8 +118,7 @@ pub struct Input {
     native_motion_active: Arc<AtomicBool>,
     gesture_control: super::gesture::Control,
     gesture_filter: RefCell<gesture::Filter>,
-    tap: RefCell<Option<crate::sys::event_tap::EventTap>>,
-    tap_generation: Cell<u64>,
+    taps: [TapSlot; 2],
     disable_hotkey: RefCell<Option<Hotkey>>,
     binding_mode_specs: RefCell<BindingModeSpecs>,
     hotkeys: RefCell<Vec<HashMap<Hotkey, Vec<WmCommand>>>>,
@@ -135,7 +133,9 @@ impl Drop for Input {
     fn drop(&mut self) {
         // Unregister callbacks before their state is destroyed.
         self.gesture_control.stop(&self.events_tx);
-        self.tap.get_mut().take();
+        for slot in &mut self.taps {
+            slot.tap.get_mut().take();
+        }
     }
 }
 
@@ -146,8 +146,8 @@ struct State {
     event_processing_enabled: bool,
     focus_follows_mouse_enabled: bool,
     disable_hotkey_active: bool,
+    disable_hotkey_key_down: bool,
     low_power_mode: bool,
-    pressed_keys: HashSet<KeyCode>,
     current_flags: CGEventFlags,
     screen_spaces: Vec<(CGRect, SpaceId)>,
     layout_mode_by_space: HashMap<SpaceId, crate::common::config::LayoutMode>,
@@ -166,8 +166,8 @@ impl Default for State {
             event_processing_enabled: false,
             focus_follows_mouse_enabled: true,
             disable_hotkey_active: false,
+            disable_hotkey_key_down: false,
             low_power_mode: power::is_low_power_mode_enabled(),
-            pressed_keys: HashSet::with_capacity_and_hasher(256, Default::default()),
             current_flags: CGEventFlags::empty(),
             screen_spaces: Vec::new(),
             layout_mode_by_space: HashMap::default(),
@@ -184,16 +184,39 @@ pub type Receiver = actor::Receiver<Request>;
 
 type RecoverySender = tokio::sync::mpsc::UnboundedSender<Recovery>;
 
+const HID_TAP: usize = 0;
+const KEY_TAP: usize = 1;
+
+struct TapSlot {
+    location: CGTapLoc,
+    tap: RefCell<Option<crate::sys::event_tap::EventTap>>,
+    /// Mask of the installed tap. Zero whenever the tap is absent.
+    mask: Cell<CGEventMask>,
+    generation: Cell<u64>,
+}
+
+impl TapSlot {
+    fn new(location: CGTapLoc) -> Self {
+        Self {
+            location,
+            tap: RefCell::new(None),
+            mask: Cell::new(0),
+            generation: Cell::new(0),
+        }
+    }
+}
+
 struct CallbackCtx {
-    // Input owns the tap; the callback cannot outlive it or leave its thread.
+    // Input owns the taps; callbacks cannot outlive it or leave its thread.
     this: *const Input,
     recovery_tx: RecoverySender,
+    tap_index: usize,
     tap_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Recovery {
-    TapInvalidated(u64),
+    TapInvalidated(usize, u64),
     AccessChecked(bool),
     NativeGestureHeld,
 }
@@ -223,32 +246,38 @@ fn session_is_on_console() -> Option<bool> {
 }
 
 impl Input {
-    fn desired_event_mask(&self) -> CGEventMask {
-        if !self.session_on_console.get() || self.tap_access.get() != TapAccess::Ready {
-            return 0;
+    fn desired_masks(&self) -> [CGEventMask; 2] {
+        if self.tap_access.get() != TapAccess::Ready {
+            return [0, 0];
         }
-        let state = self.state.borrow();
         let disable_hotkey = self.disable_hotkey.borrow();
         let keyed_disable =
             disable_hotkey.as_ref().is_some_and(|key| !is_modifier_key(key.key_code));
         let hotkeys_enabled = self.hotkeys.borrow().iter().any(|map| !map.is_empty());
+        let overview_release = self.activate_on_hotkey_release.get() && hotkeys_enabled;
+        // Keyboard launchers must end wake/unlock suppression even without bindings.
+        let mut key_mask = 1u64 << CGEventType::KeyDown.0;
+        if disable_hotkey.is_some() || overview_release {
+            key_mask |= 1u64 << CGEventType::FlagsChanged.0;
+        }
+        if keyed_disable || overview_release {
+            key_mask |= 1u64 << CGEventType::KeyUp.0;
+        }
+
+        if !self.session_on_console.get() {
+            return [0, key_mask];
+        }
+        let state = self.state.borrow();
         let overview = self.mission_control_active.get();
         let enabled = state.event_processing_enabled;
         let warp = enabled && self.horizontal_mouse_warp.get().is_some();
         let right_drag = enabled
             && state.mouse_features_enabled
             && state.mouse_settings.action2 != MouseAction::None;
-        // Keyboard launchers must end wake/unlock suppression even without bindings.
-        let mut mask = (1u64 << CGEventType::KeyDown.0)
+        let mut hid_mask = key_mask
             | (1u64 << CGEventType::LeftMouseDown.0)
             | (1u64 << CGEventType::LeftMouseUp.0)
             | (1u64 << CGEventType::RightMouseUp.0);
-        if hotkeys_enabled || disable_hotkey.is_some() {
-            mask |= 1u64 << CGEventType::FlagsChanged.0;
-        }
-        if keyed_disable || (self.activate_on_hotkey_release.get() && hotkeys_enabled) {
-            mask |= 1u64 << CGEventType::KeyUp.0;
-        }
         if overview
             || warp
             || (enabled
@@ -256,47 +285,60 @@ impl Input {
                     || (state.focus_follows_mouse_config_enabled
                         && state.focus_follows_mouse_enabled)))
         {
-            mask |= 1u64 << CGEventType::MouseMoved.0;
+            hid_mask |= 1u64 << CGEventType::MouseMoved.0;
         }
         // AX can acquire a drag before optional input processing is enabled.
         if state.mouse_features_enabled || overview || warp {
-            mask |= 1u64 << CGEventType::LeftMouseDragged.0;
+            hid_mask |= 1u64 << CGEventType::LeftMouseDragged.0;
         }
         if overview || right_drag || (enabled && state.mouse_hides_on_focus) {
-            mask |= 1u64 << CGEventType::RightMouseDown.0;
+            hid_mask |= 1u64 << CGEventType::RightMouseDown.0;
         }
         if overview || right_drag || warp {
-            mask |= 1u64 << CGEventType::RightMouseDragged.0;
+            hid_mask |= 1u64 << CGEventType::RightMouseDragged.0;
         }
         if overview {
-            mask |= 1u64 << CGEventType::ScrollWheel.0;
+            hid_mask |= 1u64 << CGEventType::ScrollWheel.0;
         }
         if state.gesture_settings.enabled() || overview {
-            mask |= gesture::EVENT_MASK;
+            hid_mask |= gesture::EVENT_MASK;
         }
-        mask
+        [hid_mask, key_mask]
+    }
+
+    fn tap_generations(&self) -> [u64; 2] { self.taps.each_ref().map(|slot| slot.generation.get()) }
+
+    fn needs_tap_retry(&self) -> bool {
+        let desired = self.desired_masks();
+        self.taps
+            .iter()
+            .enumerate()
+            .any(|(i, slot)| slot.mask.get() == 0 && desired[i] != 0)
     }
 
     #[cfg_attr(test, allow(unused_variables, unreachable_code))]
     fn create_tap_with_mask(
         &self,
+        index: usize,
         mask: CGEventMask,
         recovery_tx: RecoverySender,
     ) -> Option<crate::sys::event_tap::EventTap> {
         #[cfg(test)]
         return None;
 
-        let tap_generation = self.tap_generation.get().wrapping_add(1);
+        let slot = &self.taps[index];
+        let tap_generation = slot.generation.get().wrapping_add(1);
         let ctx = Box::new(CallbackCtx {
             this: self as *const Input,
             recovery_tx,
+            tap_index: index,
             tap_generation,
         });
         let ctx_ptr = Box::into_raw(ctx) as *mut std::ffi::c_void;
 
         let tap = unsafe {
             crate::sys::event_tap::EventTap::new(
-                CGTapLoc::HIDEventTap,
+                slot.location,
                 CGTapOpt::Default,
                 mask,
                 Some(input_callback),
@@ -308,53 +350,56 @@ impl Input {
         };
 
         if tap.is_some() {
-            self.tap_generation.set(tap_generation);
+            slot.generation.set(tap_generation);
         } else {
             unsafe { drop(Box::from_raw(ctx_ptr as *mut CallbackCtx)) };
         }
         tap
     }
 
-    fn drop_event_tap(&self) {
-        if self.event_mask.replace(0) == 0 {
+    fn drop_tap(&self, index: usize) {
+        let slot = &self.taps[index];
+        if slot.mask.replace(0) == 0 {
             return;
         }
-        self.tap.borrow_mut().take();
-        self.reset_gestures();
+        slot.tap.borrow_mut().take();
+        if index == HID_TAP {
+            self.reset_gestures();
+        }
     }
 
     fn rebuild_event_tap_mask_if_needed(&self, recovery_tx: &RecoverySender) {
-        let next_mask = self.desired_event_mask();
-        if next_mask == self.event_mask.get() {
-            return;
+        for (index, next_mask) in self.desired_masks().into_iter().enumerate() {
+            let slot = &self.taps[index];
+            if next_mask == slot.mask.get() {
+                continue;
+            }
+            self.drop_tap(index);
+            if next_mask == 0 {
+                continue;
+            }
+            let Some(new_tap) = self.create_tap_with_mask(index, next_mask, recovery_tx.clone())
+            else {
+                #[cfg(not(test))]
+                warn!(tap = index, "Failed to rebuild event tap with updated mask");
+                continue;
+            };
+            *slot.tap.borrow_mut() = Some(new_tap);
+            slot.mask.set(next_mask);
         }
-
-        self.drop_event_tap();
-        if next_mask == 0 {
-            return;
-        }
-        let Some(new_tap) = self.create_tap_with_mask(next_mask, recovery_tx.clone()) else {
-            #[cfg(not(test))]
-            warn!("Failed to rebuild event tap with updated mask");
-            return;
-        };
-
-        *self.tap.borrow_mut() = Some(new_tap);
-        self.event_mask.set(next_mask);
     }
 
     #[cfg_attr(test, allow(unused_variables, unreachable_code))]
     fn check_access(&self, tx: &RecoverySender) {
-        if !self.session_on_console.get() {
-            return;
-        }
         if self.tap_access.get().pending() {
             self.tap_access.set(TapAccess::CheckAgain);
             return;
         }
-        // A successful trust check cannot tell us whether the existing HID tap
-        // still forwards events. Release it before contacting tccd, even on wake.
-        self.drop_event_tap();
+        // A successful trust check cannot tell us whether existing taps still
+        // forward events. Release them before contacting tccd, even on wake.
+        for index in 0..self.taps.len() {
+            self.drop_tap(index);
+        }
         self.tap_access.set(TapAccess::Checking);
         #[cfg(test)]
         return;
@@ -373,25 +418,34 @@ impl Input {
         let again = self.tap_access.replace(TapAccess::Denied) == TapAccess::CheckAgain;
         if again {
             self.check_access(tx);
-        } else if granted && self.session_on_console.get() {
-            let generation = self.tap_generation.get();
+        } else if granted {
+            let generations = self.tap_generations();
             self.tap_access.set(TapAccess::Ready);
             self.rebuild_event_tap_mask_if_needed(tx);
-            if self.event_mask.get() == 0 {
+            if self.needs_tap_retry() {
                 self.tap_access.set(TapAccess::Denied);
-            } else if generation != self.tap_generation.get() {
+            } else if generations != self.tap_generations() {
                 self.reconcile_after_tap_reenabled();
             }
         }
     }
 
-    fn rebuild_invalidated_event_tap(&self, generation: u64, recovery_tx: &RecoverySender) {
-        if generation != self.tap_generation.get() || self.event_mask.get() == 0 {
-            debug!(generation, "Ignoring invalidation from a replaced event tap");
+    fn rebuild_invalidated_event_tap(
+        &self,
+        index: usize,
+        generation: u64,
+        recovery_tx: &RecoverySender,
+    ) {
+        let slot = &self.taps[index];
+        if generation != slot.generation.get() || slot.mask.get() == 0 {
+            debug!(
+                tap = index,
+                generation, "Ignoring invalidation from a replaced event tap"
+            );
             return;
         }
 
-        self.drop_event_tap();
+        self.drop_tap(index);
         self.reconcile_after_tap_reenabled();
         self.rebuild_event_tap_mask_if_needed(recovery_tx);
     }
@@ -425,7 +479,6 @@ impl Input {
             events_tx,
             requests_rx: Some(requests_rx),
             state: RefCell::new(state),
-            event_mask: Cell::new(0),
             session_on_console: Cell::new(true),
             tap_access: Cell::new(TapAccess::Ready),
             mission_control_active: Cell::new(false),
@@ -445,8 +498,10 @@ impl Input {
             native_motion_active,
             gesture_control,
             gesture_filter: RefCell::new(gesture::Filter::default()),
-            tap: RefCell::new(None),
-            tap_generation: Cell::new(0),
+            taps: [
+                TapSlot::new(CGTapLoc::HIDEventTap),
+                TapSlot::new(CGTapLoc::SessionEventTap),
+            ],
             disable_hotkey: RefCell::new(disable_hotkey),
             binding_mode_specs: RefCell::new(Vec::new()),
             hotkeys: RefCell::new(Vec::new()),
@@ -485,7 +540,7 @@ impl Input {
         let mut armed = None;
         let mut tap_deadline = None;
         loop {
-            if this.event_mask.get() == 0 && this.desired_event_mask() != 0 {
+            if this.needs_tap_retry() {
                 tap_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
             } else {
                 tap_deadline = None;
@@ -507,16 +562,19 @@ impl Input {
                         continue;
                     }
                     tap_deadline = None;
+                    let generations = this.tap_generations();
                     this.rebuild_event_tap_mask_if_needed(&recovery_tx);
-                    if this.event_mask.get() != 0 { this.reconcile_after_tap_reenabled(); }
+                    if generations != this.tap_generations() {
+                        this.reconcile_after_tap_reenabled();
+                    }
                 }
                 maybe_recovery = recovery_rx.recv() => {
                     let Some(recovery) = maybe_recovery else { break };
                     match recovery {
                         Recovery::NativeGestureHeld => {}
                         Recovery::AccessChecked(granted) => this.access_checked(granted, &recovery_tx),
-                        Recovery::TapInvalidated(generation) => {
-                            this.rebuild_invalidated_event_tap(generation, &recovery_tx);
+                        Recovery::TapInvalidated(index, generation) => {
+                            this.rebuild_invalidated_event_tap(index, generation, &recovery_tx);
                         }
                     }
                 }
@@ -566,7 +624,7 @@ impl Input {
                 match (self.session_on_console.replace(on_console), on_console) {
                     (false, true) => self.check_access(recovery_tx),
                     (true, false) => {
-                        self.drop_event_tap();
+                        self.drop_tap(HID_TAP);
                         self.reconcile_after_tap_reenabled();
                     }
                     _ => {}
@@ -708,7 +766,10 @@ impl Input {
                     .focus_follows_mouse_disable_hotkey
                     .clone()
                     .and_then(|spec| spec.to_hotkey());
-                *self.disable_hotkey.borrow_mut() = disable_hotkey;
+                if *self.disable_hotkey.borrow() != disable_hotkey {
+                    state.disable_hotkey_key_down = false;
+                    *self.disable_hotkey.borrow_mut() = disable_hotkey;
+                }
                 let prev_mouse_hides_on_focus = state.mouse_hides_on_focus;
                 let prev_focus_follows_mouse_config_enabled =
                     state.focus_follows_mouse_config_enabled;
@@ -785,15 +846,16 @@ impl Input {
     }
 
     fn refresh_disable_hotkey_state(&self, state: &mut State) {
-        let Some(target) = self.disable_hotkey.borrow().as_ref().cloned() else {
-            return;
-        };
+        if let Some(target) = self.disable_hotkey.borrow().as_ref() {
+            self.refresh_disable_hotkey_state_for(target, state);
+        }
+    }
+
+    fn refresh_disable_hotkey_state_for(&self, target: &Hotkey, state: &mut State) {
         let prev_active = state.disable_hotkey_active;
-        state.disable_hotkey_active = state.compute_disable_hotkey_active(&target);
-        if state.disable_hotkey_active != prev_active {
-            if !state.disable_hotkey_active {
-                self.reset_mouse_move_sample_gate();
-            }
+        state.disable_hotkey_active = state.compute_disable_hotkey_active(target);
+        if prev_active && !state.disable_hotkey_active {
+            self.reset_mouse_move_sample_gate();
         }
     }
 
@@ -810,8 +872,8 @@ impl Input {
         #[cfg(test)]
         let flags = CGEventFlags::empty();
         #[cfg(not(test))]
-        let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
-        debug!(?flags, "Reconciling pressed keys after an input interruption");
+        let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+        debug!(?flags, "Reconciling input state after an input interruption");
         state.reconcile_after_event_tap_reenabled(flags);
         self.refresh_disable_hotkey_state(&mut state);
     }
@@ -1129,15 +1191,12 @@ impl Input {
             return true;
         }
 
-        // Recover modifier state at the sampled rate instead of once per raw
-        // mouse event. Normal modifier transitions arrive through
-        // FlagsChanged; this is only the defensive reconciliation path for
-        // events lost while macOS UI interrupts the tap.
+        // Sample modifier flags for focus-follows-mouse suppression rather than
+        // tapping every FlagsChanged event during ordinary typing.
         if self.disable_hotkey.borrow().is_some() || state.mouse_features_enabled {
             let flags = CGEvent::flags(Some(event));
             if flags != state.current_flags {
                 state.current_flags = flags;
-                state.reconcile_modifier_keys();
                 self.refresh_disable_hotkey_state(&mut state);
             }
         }
@@ -1176,6 +1235,13 @@ impl Input {
     }
 
     #[inline]
+    fn should_ignore_session_key_event(&self, event: &CGEvent) -> bool {
+        self.taps[HID_TAP].mask.get() != 0
+            && CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID)
+                == 0
+    }
+
+    #[inline]
     fn admit_mouse_move(&self, event: &CGEvent) -> Option<CGPoint> {
         let timestamp = CGEvent::timestamp(Some(event));
         let last_timestamp = self.mouse_move_last_timestamp.get();
@@ -1197,9 +1263,6 @@ impl Input {
         state: &mut State,
     ) -> bool {
         let key_code_opt = key_code_from_event(event);
-
-        // FlagsChanged must be interpreted using the flags from this event,
-        // rather than the previous event's modifier state.
         let flags = CGEvent::flags(Some(event));
         state.current_flags = flags;
         if let Some(mut hotkey) = self.overview_hotkey.get() {
@@ -1211,33 +1274,22 @@ impl Input {
             self.finish_overview_hotkey();
         }
 
-        if let Some(key_code) = key_code_opt {
-            match event_type {
-                CGEventType::KeyDown => {
-                    if self
-                        .disable_hotkey
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|key| key.key_code == key_code)
-                    {
-                        state.note_key_down(key_code);
-                    }
+        if let Some(target) = self.disable_hotkey.borrow().as_ref() {
+            if !is_modifier_key(target.key_code) && key_code_opt == Some(target.key_code) {
+                match event_type {
+                    CGEventType::KeyDown => state.disable_hotkey_key_down = true,
+                    CGEventType::KeyUp => state.disable_hotkey_key_down = false,
+                    _ => {}
                 }
-                CGEventType::KeyUp => state.note_key_up(key_code),
-                CGEventType::FlagsChanged => state.note_flags_changed(key_code),
-                _ => {}
             }
+            self.refresh_disable_hotkey_state_for(target, state);
         }
-        self.refresh_disable_hotkey_state(state);
 
         if event_type == CGEventType::KeyDown {
             use super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
             let overview_active = self.mission_control_active.get();
             if let Some(key_code) = key_code_opt {
-                let hotkey = Hotkey::new(
-                    modifiers_from_flags_with_keys(state.current_flags, &state.pressed_keys),
-                    key_code,
-                );
+                let hotkey = Hotkey::new(specific_modifiers_from_flags(flags), key_code);
                 if overview_active && let Some(command) = self.overview_keys.borrow().get(&hotkey) {
                     self.send_overview(OverviewEvent::Input(match command {
                         OverviewCommand::ZoomIn => OverviewInput::ZoomStep(1),
@@ -1439,6 +1491,11 @@ unsafe extern "C-unwind" fn input_callback(
     // actor/state path. Edge crossings are checked before sampling so a quick
     // movement cannot stall at the edge.
     let this = unsafe { &*ctx.this };
+    // While the HID tap is active it already processes hardware keys (pid == 0)
+    // and swallows local hotkeys before macOS session shortcuts see them.
+    if ctx.tap_index == KEY_TAP && this.should_ignore_session_key_event(event) {
+        return event_ref.as_ptr();
+    }
     let mouse_point = if event_type == CGEventType::MouseMoved {
         if event::is_rift_synthetic_event(event) {
             return event_ref.as_ptr();
@@ -1496,7 +1553,9 @@ unsafe extern "C-unwind" fn event_tap_invalidated(user_info: *mut std::ffi::c_vo
         return;
     }
     let ctx = unsafe { &*(user_info as *const CallbackCtx) };
-    let _ = ctx.recovery_tx.send(Recovery::TapInvalidated(ctx.tap_generation));
+    let _ = ctx
+        .recovery_tx
+        .send(Recovery::TapInvalidated(ctx.tap_index, ctx.tap_generation));
 }
 
 impl State {
@@ -1516,78 +1575,13 @@ impl State {
         }
     }
 
-    fn note_key_down(&mut self, key_code: KeyCode) { self.pressed_keys.insert(key_code); }
-
-    fn note_key_up(&mut self, key_code: KeyCode) { self.pressed_keys.remove(&key_code); }
-
-    fn note_flags_changed(&mut self, key_code: KeyCode) {
-        if !is_modifier_key(key_code) {
-            return;
-        }
-        // Use the device-dependent side bit; the family-wide mask cannot
-        // distinguish (for example) AltLeft from AltRight.
-        if modifier_key_is_active(self.current_flags, key_code) {
-            self.pressed_keys.insert(key_code);
-        } else {
-            self.pressed_keys.remove(&key_code);
-        }
-    }
-
-    fn reconcile_modifier_keys(&mut self) {
-        self.pressed_keys.retain(|key| {
-            if is_modifier_key(*key) {
-                modifier_key_is_active(self.current_flags, *key)
-            } else {
-                true // non-modifier keys are not reconciled here
-            }
-        });
-    }
-
     fn reconcile_after_event_tap_reenabled(&mut self, flags: CGEventFlags) {
-        // Any key-up may have occurred while the tap was disabled. Discard the
-        // edge-triggered cache and use the authoritative live modifier state.
-        self.pressed_keys.clear();
+        self.disable_hotkey_key_down = false;
         self.current_flags = flags;
     }
 
     fn compute_disable_hotkey_active(&self, target: &Hotkey) -> bool {
-        let active_mods = modifiers_from_flags_with_keys(self.current_flags, &self.pressed_keys);
-
-        let check_modifier = |left: Modifiers, right: Modifiers| -> bool {
-            let target_has_left = target.modifiers.contains(left);
-            let target_has_right = target.modifiers.contains(right);
-            let active_has_left = active_mods.contains(left);
-            let active_has_right = active_mods.contains(right);
-
-            if target_has_left && target_has_right {
-                active_has_left || active_has_right
-            } else if target_has_left {
-                active_has_left
-            } else if target_has_right {
-                active_has_right
-            } else {
-                true
-            }
-        };
-
-        let shift_ok = check_modifier(Modifiers::SHIFT_LEFT, Modifiers::SHIFT_RIGHT);
-        let ctrl_ok = check_modifier(Modifiers::CONTROL_LEFT, Modifiers::CONTROL_RIGHT);
-        let alt_ok = check_modifier(Modifiers::ALT_LEFT, Modifiers::ALT_RIGHT);
-        let meta_ok = check_modifier(Modifiers::META_LEFT, Modifiers::META_RIGHT);
-
-        if !(shift_ok && ctrl_ok && alt_ok && meta_ok) {
-            return false;
-        }
-
-        self.base_key_active(target.key_code)
-    }
-
-    fn base_key_active(&self, key_code: KeyCode) -> bool {
-        if is_modifier_key(key_code) {
-            modifier_key_is_active(self.current_flags, key_code)
-        } else {
-            self.pressed_keys.contains(&key_code)
-        }
+        hotkey_matches_disable_state(self.current_flags, target, self.disable_hotkey_key_down)
     }
 }
 
@@ -1712,6 +1706,7 @@ fn relative_point(cursor: Option<CGPoint>, from: Option<CGRect>, to: CGRect) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::hotkey::Modifiers;
 
     fn test_event_source() -> CFRetained<CGEventSource> {
         CGEventSource::new(CGEventSourceStateID::Private).unwrap()
@@ -1929,26 +1924,53 @@ mod tests {
     fn permission_changes_suspend_recovery_until_revalidated() {
         let (input, _, _) = input();
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let mask = input.desired_event_mask();
-        assert_ne!(mask, 0);
-        input.event_mask.set(mask);
+        let [hid_mask, key_mask] = input.desired_masks();
+        assert_ne!(hid_mask, 0);
+        assert_ne!(key_mask, 0);
+        assert_eq!(hid_mask & key_mask, key_mask);
+        input.taps[HID_TAP].mask.set(hid_mask);
+        input.taps[KEY_TAP].mask.set(key_mask);
         input.on_request(Request::AccessibilityChanged, &tx);
         // A slow or stalled permission check must leave ordinary typing alone.
-        assert_eq!(input.event_mask.get(), 0);
-        assert_eq!(input.desired_event_mask(), 0);
+        assert_eq!(
+            [
+                input.taps[HID_TAP].mask.get(),
+                input.taps[KEY_TAP].mask.get()
+            ],
+            [0, 0]
+        );
+        assert_eq!(input.desired_masks(), [0, 0]);
         input.rebuild_event_tap_mask_if_needed(&tx);
-        assert_eq!(input.event_mask.get(), 0);
+        assert_eq!(
+            [
+                input.taps[HID_TAP].mask.get(),
+                input.taps[KEY_TAP].mask.get()
+            ],
+            [0, 0]
+        );
 
         input.on_request(Request::AccessibilityChanged, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::CheckAgain);
         input.access_checked(true, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::Checking);
-        assert_eq!(input.event_mask.get(), 0);
-        assert_eq!(input.desired_event_mask(), 0);
+        assert_eq!(
+            [
+                input.taps[HID_TAP].mask.get(),
+                input.taps[KEY_TAP].mask.get()
+            ],
+            [0, 0]
+        );
+        assert_eq!(input.desired_masks(), [0, 0]);
         input.access_checked(false, &tx);
         assert_eq!(input.tap_access.get(), TapAccess::Denied);
-        assert_eq!(input.event_mask.get(), 0);
-        assert_eq!(input.desired_event_mask(), 0);
+        assert_eq!(
+            [
+                input.taps[HID_TAP].mask.get(),
+                input.taps[KEY_TAP].mask.get()
+            ],
+            [0, 0]
+        );
+        assert_eq!(input.desired_masks(), [0, 0]);
     }
 
     fn input() -> (Input, actor::Receiver<WmEvent>, actor::Receiver<Event>) {
@@ -1986,55 +2008,127 @@ mod tests {
             | (1u64 << CGEventType::LeftMouseUp.0)
             | (1u64 << CGEventType::RightMouseUp.0);
         let native_drag_mask = 1u64 << CGEventType::LeftMouseDragged.0;
-        assert_eq!(
-            input.desired_event_mask(),
-            keyboard_mask | stable_release_mask | native_drag_mask
-        );
+        assert_eq!(input.desired_masks(), [
+            keyboard_mask | stable_release_mask | native_drag_mask,
+            keyboard_mask
+        ]);
         input.state.borrow_mut().mouse_features_enabled = false;
         input.state.borrow_mut().event_processing_enabled = true;
-        assert_eq!(input.desired_event_mask(), stable_release_mask | keyboard_mask);
+        assert_eq!(
+            input.desired_masks()[HID_TAP],
+            keyboard_mask | stable_release_mask
+        );
         input.state.borrow_mut().focus_follows_mouse_config_enabled = true;
         assert_eq!(
-            input.desired_event_mask(),
-            stable_release_mask | keyboard_mask | (1u64 << CGEventType::MouseMoved.0)
+            input.desired_masks()[HID_TAP],
+            keyboard_mask | stable_release_mask | (1u64 << CGEventType::MouseMoved.0)
         );
         input.state.borrow_mut().mouse_settings.action2 = MouseAction::Move;
         input.state.borrow_mut().mouse_features_enabled = true;
-        let mouse_mask = input.desired_event_mask();
+        let mouse_mask = input.desired_masks()[HID_TAP];
         assert_ne!(mouse_mask & (1u64 << CGEventType::LeftMouseDown.0), 0);
         assert_ne!(mouse_mask & (1u64 << CGEventType::RightMouseDown.0), 0);
         assert_ne!(mouse_mask & (1u64 << CGEventType::LeftMouseDragged.0), 0);
         assert_ne!(mouse_mask & (1u64 << CGEventType::RightMouseDragged.0), 0);
         input.state.borrow_mut().mouse_settings.action2 = MouseAction::None;
-        let left_only_mask = input.desired_event_mask();
+        let left_only_mask = input.desired_masks()[HID_TAP];
         assert_ne!(left_only_mask & (1u64 << CGEventType::LeftMouseDown.0), 0);
         assert_eq!(left_only_mask & (1u64 << CGEventType::RightMouseDown.0), 0);
         assert_eq!(left_only_mask & (1u64 << CGEventType::RightMouseDragged.0), 0);
         input.state.borrow_mut().focus_follows_mouse_config_enabled = false;
         input.state.borrow_mut().mouse_features_enabled = false;
         input.mission_control_active.set(true);
-        let mask = input.desired_event_mask();
-        assert_ne!(mask & (1u64 << CGEventType::ScrollWheel.0), 0);
-        assert_ne!(mask & (1u64 << CGEventType::KeyDown.0), 0);
-        assert_eq!(mask & (1u64 << CGEventType::KeyUp.0), 0);
-        assert_ne!(mask & (1u64 << CGEventType::RightMouseDown.0), 0);
-        assert_ne!(mask & (1u64 << CGEventType::LeftMouseDragged.0), 0);
+        let [hid_mask, key_mask] = input.desired_masks();
+        assert_ne!(hid_mask & (1u64 << CGEventType::ScrollWheel.0), 0);
+        assert_ne!(hid_mask & (1u64 << CGEventType::RightMouseDown.0), 0);
+        assert_ne!(hid_mask & (1u64 << CGEventType::LeftMouseDragged.0), 0);
+        assert_ne!(hid_mask & (1u64 << CGEventType::KeyDown.0), 0);
+        assert_eq!(hid_mask & (1u64 << CGEventType::KeyUp.0), 0);
+        assert_eq!(key_mask, keyboard_mask);
         input.mission_control_active.set(false);
         *input.disable_hotkey.borrow_mut() = Some(Hotkey::new(Modifiers::empty(), KeyCode::KeyA));
-        assert_ne!(input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0), 0);
+        assert_ne!(
+            input.desired_masks()[KEY_TAP] & (1u64 << CGEventType::KeyUp.0),
+            0
+        );
+        assert_ne!(
+            input.desired_masks()[KEY_TAP] & (1u64 << CGEventType::FlagsChanged.0),
+            0
+        );
         *input.disable_hotkey.borrow_mut() =
             Some(Hotkey::new(Modifiers::empty(), KeyCode::ShiftLeft));
-        assert_eq!(input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0), 0);
+        assert_eq!(
+            input.desired_masks()[KEY_TAP] & (1u64 << CGEventType::KeyUp.0),
+            0
+        );
+        assert_ne!(
+            input.desired_masks()[KEY_TAP] & (1u64 << CGEventType::FlagsChanged.0),
+            0
+        );
+        *input.disable_hotkey.borrow_mut() = None;
+        assert_eq!(
+            input.desired_masks()[KEY_TAP] & (1u64 << CGEventType::FlagsChanged.0),
+            0
+        );
 
         let (recovery_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        input.on_request(Request::AccessibilityChanged, &recovery_tx);
+        // Going off-console suspends the HID tap while keeping the session key tap eligible.
         input.on_request(Request::SetSessionOnConsole(false), &recovery_tx);
-        input.on_request(Request::AccessibilityChanged, &recovery_tx);
-        input.access_checked(true, &recovery_tx);
-        assert_eq!(input.desired_event_mask(), 0);
+        assert_eq!(input.desired_masks(), [0, keyboard_mask]);
         input.on_request(Request::SetSessionOnConsole(true), &recovery_tx);
         assert_eq!(input.tap_access.get(), TapAccess::Checking);
-        assert_eq!(input.desired_event_mask(), 0);
+        assert_eq!(input.desired_masks(), [0, 0]);
+    }
+
+    #[test]
+    fn remote_style_modifiers_dispatch_without_side_bits_or_flags_changed() {
+        let (input, mut wm_rx, _) = input();
+        let config = Config::parse(
+            r#"
+                [settings]
+                [keys]
+                "Alt + H" = "reload_config"
+                "Ctrl + J" = "reload_config"
+            "#,
+        )
+        .unwrap();
+        input.install_binding_specs(config.binding_mode_specs);
+        input.hotkeys_active.set(true);
+        input.rebuild_binding_maps();
+        assert_eq!(
+            input.desired_masks()[KEY_TAP] & (1u64 << CGEventType::FlagsChanged.0),
+            0
+        );
+
+        let src = test_event_source();
+        for (code, flags) in [
+            (4, CGEventFlags::MaskAlternate),
+            (38, CGEventFlags::MaskControl),
+        ] {
+            let key = CGEvent::new_keyboard_event(Some(&src), code, true).unwrap();
+            CGEvent::set_flags(Some(&key), flags);
+            assert!(!input.on_event(CGEventType::KeyDown, &key, None));
+            assert!(matches!(
+                wm_rx.try_recv().unwrap().1,
+                WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig))
+            ));
+            // Clearing flags without a FlagsChanged event leaves no stale modifier state.
+            CGEvent::set_flags(Some(&key), CGEventFlags::empty());
+            assert!(input.on_event(CGEventType::KeyDown, &key, None));
+            assert!(wm_rx.try_recv().is_err());
+        }
+
+        // Session key tap skips hardware events (pid == 0) while HID tap is active,
+        // accepts injected remote events (pid != 0), and accepts all events off-console.
+        let event = CGEvent::new_keyboard_event(Some(&src), 4, true).unwrap();
+        input.taps[HID_TAP].mask.set(input.desired_masks()[HID_TAP]);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, 0);
+        assert!(input.should_ignore_session_key_event(&event));
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, 42);
+        assert!(!input.should_ignore_session_key_event(&event));
+        input.taps[HID_TAP].mask.set(0);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, 0);
+        assert!(!input.should_ignore_session_key_event(&event));
     }
 
     #[test]
@@ -2071,7 +2165,7 @@ mod tests {
             input.hotkeys_active.set(true);
             input.rebuild_binding_maps();
             assert_eq!(
-                input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0) != 0,
+                input.desired_masks()[HID_TAP] & (1u64 << CGEventType::KeyUp.0) != 0,
                 enabled
             );
             let flags = if modified {

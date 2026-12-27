@@ -40,7 +40,7 @@ fn mouse_button_state(button: CGMouseButton) -> MouseState {
     #[cfg(test)]
     return TEST_MOUSE_STATE.with(|state| state.get()).unwrap_or(MouseState::Up);
 
-    if CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, button) {
+    if CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, button) {
         MouseState::Down
     } else {
         MouseState::Up

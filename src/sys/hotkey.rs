@@ -967,36 +967,51 @@ pub fn modifiers_from_flags(flags: CGEventFlags) -> Modifiers {
     mods
 }
 
-pub fn modifiers_from_flags_with_keys<S: std::hash::BuildHasher>(
-    flags: CGEventFlags,
-    pressed_keys: &std::collections::HashSet<KeyCode, S>,
-) -> Modifiers {
+/// Resolves active modifiers from `CGEventFlags` to specific left/right bits.
+///
+/// Hardware events carry device-dependent left/right bits; synthetic remote
+/// events that only set the family mask default to the left side.
+pub fn specific_modifiers_from_flags(flags: CGEventFlags) -> Modifiers {
     let mut mods = Modifiers::empty();
-
     for m in MOD_FAMILIES {
         if !m.is_active(flags) {
             continue;
         }
-
-        // Prefer the tracked key set during normal event processing, while
-        // retaining side information directly from the event flags when
-        // recovering after a dropped event or re-enabled tap.
-        let has_left = pressed_keys.contains(&m.left_key) || m.left_is_active(flags);
-        let has_right = pressed_keys.contains(&m.right_key) || m.right_is_active(flags);
-
-        if has_left {
+        let (left, right) = (m.left_is_active(flags), m.right_is_active(flags));
+        if left || !right {
             mods.insert(m.left);
         }
-        if has_right {
+        if right {
             mods.insert(m.right);
         }
-
-        if !has_left && !has_right {
-            mods.insert(m.left);
-        }
     }
-
     mods
+}
+
+pub fn hotkey_matches_disable_state(flags: CGEventFlags, target: &Hotkey, key_down: bool) -> bool {
+    let active = specific_modifiers_from_flags(flags);
+    let mods_ok = MOD_FAMILIES.iter().all(|m| {
+        if target.modifiers.contains(m.generic) {
+            active.intersects(m.generic)
+        } else {
+            active.contains(Modifiers(target.modifiers.0 & m.generic.0))
+        }
+    });
+    if !mods_ok {
+        return false;
+    }
+    if let Some(m) = MOD_FAMILIES
+        .iter()
+        .find(|m| target.key_code == m.left_key || target.key_code == m.right_key)
+    {
+        return target.modifiers.intersects(m.generic)
+            || modifier_key_is_active(flags, target.key_code);
+    }
+    if is_modifier_key(target.key_code) {
+        modifier_key_is_active(flags, target.key_code)
+    } else {
+        key_down
+    }
 }
 
 pub fn modifier_flag_for_key(key_code: KeyCode) -> Option<CGEventFlags> {
@@ -1453,9 +1468,22 @@ mod tests {
         assert!(modifier_key_is_active(right_alt, KeyCode::AltRight));
         assert!(!modifier_key_is_active(right_alt, KeyCode::AltLeft));
 
-        let recovered =
-            modifiers_from_flags_with_keys(right_alt, &std::collections::HashSet::new());
+        let recovered = specific_modifiers_from_flags(right_alt);
         assert!(recovered.contains(Modifiers::ALT_RIGHT));
         assert!(!recovered.contains(Modifiers::ALT_LEFT));
+
+        // Synthetic remote-desktop flags carry only the family mask (no side bits).
+        let synthetic_alt = CGEventFlags::MaskAlternate;
+        assert_eq!(specific_modifiers_from_flags(synthetic_alt), Modifiers::ALT_LEFT);
+        let generic_alt =
+            HotkeySpec::ModifiersOnly { modifiers: Modifiers::ALT }.to_hotkey().unwrap();
+        assert!(hotkey_matches_disable_state(left_alt, &generic_alt, false));
+        assert!(hotkey_matches_disable_state(right_alt, &generic_alt, false));
+        assert!(hotkey_matches_disable_state(synthetic_alt, &generic_alt, false));
+        assert!(!hotkey_matches_disable_state(
+            CGEventFlags::empty(),
+            &generic_alt,
+            false
+        ));
     }
 }
