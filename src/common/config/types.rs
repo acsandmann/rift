@@ -734,6 +734,14 @@ pub struct Settings {
     )]
     pub animation_easing: AnimationEasing,
     #[serde(default = "yes")]
+    /// Keep layout animations off while macOS Reduce Motion is enabled, even when `animate` is on.
+    #[setting(
+        label = "Respect system Reduce Motion",
+        group = "general",
+        aliases = "accessibility motion animation reduce motion"
+    )]
+    pub respect_reduce_motion: bool,
+    #[serde(default = "yes")]
     /// Start Rift with automatic tiling turned off.
     #[setting(
         label = "Start with tiling disabled",

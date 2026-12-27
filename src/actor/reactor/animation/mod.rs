@@ -478,7 +478,7 @@ impl AnimationManager {
         let setting = reactor.layout_manager.layout_engine.layout_specific_animate_settings(space);
         setting.unwrap_or(reactor.config.settings.animate)
             && !(setting.is_none() && power::is_low_power_mode_enabled())
-            && !reduce_motion_enabled()
+            && !(reactor.config.settings.respect_reduce_motion && reduce_motion_enabled())
     }
 
     #[cfg(test)]
