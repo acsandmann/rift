@@ -437,11 +437,9 @@ impl Reactor {
             || members.iter().any(|&window| {
                 window.pid <= 0
                     || !self.apps.contains_key(&window.pid)
-                    || !self.can_select_window(space, window)
                     || self.windows.workspace_for_window(window) != Some(workspace)
                     || self.windows.native_space(window).is_some_and(|native| native != space)
                     || engine.is_window_floating(window)
-                    || !system.window_participates(window)
             })
         {
             return;
@@ -458,7 +456,22 @@ impl Reactor {
         } else {
             (index + 1) % len
         };
-        self.focus_window_in_space(changes, space, members[next]);
+        let target = members[next];
+        // A minimized sibling keeps its slot. It can neither receive focus
+        // nor block a step between two other members of the same stack.
+        let eligible = members.iter().all(|&window| {
+            if system.window_participates(window) {
+                return self.can_select_window(space, window);
+            }
+            window != focused
+                && window != target
+                && self.windows.window(window).is_some_and(|w| w.info.is_minimized)
+                && self.windows.can_move_assigned_window(window)
+                && !self.windows.is_window_native_fullscreen_suspended(window)
+        });
+        if eligible {
+            self.focus_window_in_space(changes, space, target);
+        }
     }
 
     pub(in crate::actor::reactor) fn focus_window(

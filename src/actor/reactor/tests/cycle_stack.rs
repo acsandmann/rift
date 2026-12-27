@@ -261,18 +261,70 @@ fn cycle_stack_ignores_floating_focus_and_other_layouts() {
 }
 
 #[test]
-fn cycle_stack_ignores_missing_focus_and_minimized_members() {
+fn cycle_stack_preserves_the_slot_of_a_minimized_sibling() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = bsp_stack_fixture(Direction::Right);
+    let tile = apps.windows[&a].frame;
+    let neighbor = apps.windows[&d].frame;
+    reactor.handle_event(Event::WindowMinimized(b));
+    apps.simulate_until_quiet(&mut reactor);
+
+    // A -> B is blocked. A -> C and C -> A still wrap around the full leaf.
+    reactor.handle_event(cycle_stack(false));
+    assert!(apps.requests().is_empty());
+    assert_eq!(reactor.main_window(), Some(a));
+    for (backwards, target) in [(true, c), (false, a)] {
+        reactor.handle_event(cycle_stack(backwards));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.main_window(), Some(target));
+        assert_eq!(
+            reactor.layout_manager.layout_engine.selected_window(space),
+            Some(target)
+        );
+        assert_eq!(apps.windows[&target].frame, tile);
+        assert!(reactor.windows.window(b).unwrap().info.is_minimized);
+        assert_eq!(apps.windows[&d].frame, neighbor);
+    }
+
+    // A minimized sibling must still have a valid identity and retained ownership.
+    assert!(reactor.windows.invalidate_ax_identity(b));
+    reactor.handle_event(cycle_stack(true));
+    assert!(apps.requests().is_empty());
+    assert_eq!(reactor.main_window(), Some(a));
+
+    assert!(reactor.windows.validate_ax_identity(b));
+    reactor.windows.suspend_window_to_native_fullscreen(
+        b,
+        Some(reactor.test_window_server_id(b)),
+        Some(space),
+        SpaceId::new(2),
+        NativeFullscreenTransition::Suspended,
+    );
+    reactor.handle_event(cycle_stack(true));
+    assert!(apps.requests().is_empty());
+    assert_eq!(reactor.main_window(), Some(a));
+}
+
+#[test]
+fn cycle_stack_reaches_a_restored_member_in_its_original_slot() {
     let (mut apps, mut reactor, _, [a, b, ..]) = bsp_stack_fixture(Direction::Right);
     reactor.handle_event(Event::WindowMinimized(b));
     apps.simulate_until_quiet(&mut reactor);
-    assert_eq!(reactor.main_window(), Some(a));
-    // A suspended member remains in the leaf. Require a fully participating stack.
-    reactor.handle_event(cycle_stack(false));
-    reactor.handle_event(cycle_stack(true));
-    assert!(apps.requests().is_empty());
-
     reactor.handle_event(Event::WindowDeminiaturized(b));
     apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: a.into(),
+        window_server_id: None,
+    })));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(reactor.main_window(), Some(a));
+    reactor.handle_event(cycle_stack(false));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(reactor.main_window(), Some(b));
+}
+
+#[test]
+fn cycle_stack_ignores_missing_focus() {
+    let (mut apps, mut reactor, _, [a, ..]) = bsp_stack_fixture(Direction::Right);
     reactor.handle_event(Event::ApplicationGloballyDeactivated(a.pid));
     assert_eq!(reactor.main_window(), None);
     reactor.handle_event(cycle_stack(true));
