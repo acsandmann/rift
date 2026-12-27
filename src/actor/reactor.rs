@@ -4954,7 +4954,13 @@ impl Reactor {
                 warn!(window = ?placement.window, space = ?placement.space, "App-rule placement needs screen geometry");
                 return;
             };
-            screen.frame
+            let gaps = self
+                .config
+                .settings
+                .layout
+                .gaps
+                .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin);
+            crate::layout_engine::utils::compute_tiling_area(screen.frame, &gaps)
         } else {
             CGRect::default()
         };
