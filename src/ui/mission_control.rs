@@ -522,18 +522,23 @@ impl SceneWindow {
     }
 }
 
-// Translate scrolling workspaces once around remembered focus; camera motion never relayouts them.
+fn is_overview_window(w: &RuntimeWindowData) -> bool {
+    !w.info.is_minimized && w.info.is_standard && w.info.sys_id.is_some()
+}
+
+// Translate scrolling workspaces around remembered focus; camera motion never relayouts them.
 fn workspace_offset(ws: &RuntimeWorkspaceData, info: &ScreenInfo) -> f64 {
     if ws.layout_mode != "scrolling" {
         return (info.frame.size.width - ws.display_frame.size.width) / 2.;
     }
     ws.focused_window
-        .and_then(|id| ws.windows.iter().find(|w| w.id == id))
+        .and_then(|id| ws.windows.iter().find(|w| w.id == id && is_overview_window(w)))
+        .or_else(|| ws.windows.iter().find(|w| is_overview_window(w)))
         .map(|w| {
             let frame = w.layout_frame.unwrap_or(w.info.frame);
             info.frame.size.width / 2. - (frame.mid().x - ws.display_frame.origin.x)
         })
-        .unwrap_or(0.)
+        .unwrap_or((info.frame.size.width - ws.display_frame.size.width) / 2.)
 }
 
 struct WorkspaceRegion {
@@ -869,12 +874,15 @@ impl DisplayOverview {
         for ws in &self.workspaces {
             let home = if ws.layout_mode == "scrolling" {
                 // Native viewport scrolling is a shared translation. Preserve a
-                // stable anchor while real topology/size edits move its neighbors.
+                // stable tiled anchor while real topology/size edits move its neighbors.
                 old.iter()
-                    .filter(|w| w.workspace == ws.workspace_id)
+                    .filter(|w| w.workspace == ws.workspace_id && !w.data.is_floating)
                     .find_map(|w| {
                         let data = ws.windows.iter().find(|data| {
-                            data.id == w.data.id && data.layout_position == w.data.layout_position
+                            data.id == w.data.id
+                                && !data.is_floating
+                                && data.layout_frame.is_some()
+                                && data.layout_position == w.data.layout_position
                         })?;
                         let native = data.layout_frame.unwrap_or(data.info.frame);
                         Some(CGPoint::new(
@@ -887,7 +895,7 @@ impl DisplayOverview {
                 self.window_origin(ws)
             };
             for data in &ws.windows {
-                if data.info.is_minimized || !data.info.is_standard || data.info.sys_id.is_none() {
+                if !is_overview_window(data) {
                     continue;
                 }
                 if let Some(i) = old.iter().position(|w| w.data.id == data.id) {
@@ -1595,8 +1603,7 @@ struct ViewState {
     anchor: CGPoint,
     workspace: Option<crate::model::VirtualWorkspaceId>,
     selection: Selection,
-    homes: Vec<(crate::model::VirtualWorkspaceId, CGPoint)>,
-    windows: Vec<(RuntimeWindowData, crate::model::VirtualWorkspaceId, CGRect)>,
+    homes: Vec<(crate::model::VirtualWorkspaceId, f64)>,
     capture_dirty: Arc<AtomicBool>,
 }
 #[derive(Default)]
@@ -1647,83 +1654,40 @@ impl PreviewCache {
         {
             d.home_anchor = state.anchor;
             for region in &mut d.regions {
-                if let Some((_, origin)) = state.homes.iter().find(|(id, _)| *id == region.id) {
-                    region.origin.y = origin.y;
+                if let Some((_, y)) = state.homes.iter().find(|(id, _)| *id == region.id) {
+                    region.origin.y = *y;
                 }
             }
             d.home = state.camera;
-            if state.workspace
-                == d.workspaces.iter().find(|ws| ws.is_active).map(|ws| ws.workspace_id)
-                && d.workspaces.iter().any(|ws| ws.index == state.selection.workspace)
+            let active_ws = d.workspaces.iter().find(|ws| ws.is_active);
+            if state.workspace == active_ws.map(|ws| ws.workspace_id)
+                && let Some(ws) =
+                    d.workspaces.iter().find(|ws| ws.index == state.selection.workspace)
             {
-                d.selection = state.selection;
-                if !d.windows.iter().any(|w| Some(w.data.id) == d.selection.window) {
-                    d.selection.window = None;
-                }
+                d.selection = Selection {
+                    workspace: ws.index,
+                    window: ws
+                        .focused_window
+                        .filter(|id| d.windows.iter().any(|w| w.data.id == *id)),
+                };
             }
             d.home.position.x =
                 d.info.frame.size.width / 2. - d.bounds.size.width / (2. * d.home.zoom);
-            if state.workspace
-                != d.workspaces.iter().find(|ws| ws.is_active).map(|ws| ws.workspace_id)
-            {
-                let origin = d
-                    .workspaces
-                    .iter()
-                    .find(|ws| ws.is_active)
-                    .map_or(CGPoint::ZERO, |ws| d.workspace_origin(ws.index));
+            if state.workspace != active_ws.map(|ws| ws.workspace_id) {
+                let origin = active_ws.map_or(CGPoint::ZERO, |ws| d.workspace_origin(ws.index));
                 d.home.position.y =
                     origin.y + d.workspace_height / 2. - d.bounds.size.height / (2. * d.home.zoom);
             }
             for ws in &d.workspaces {
-                let home = d.workspace_origin(ws.index);
                 let origin = d.window_origin(ws);
-                let old = state.windows.iter().find(|(_, id, _)| *id == ws.workspace_id);
-                let shift = old.and_then(|(old, _, _)| {
-                    ws.windows.iter().find(|w| w.id == old.id).map(|current| {
-                        let a = old.layout_frame.unwrap_or(old.info.frame);
-                        let b = current.layout_frame.unwrap_or(current.info.frame);
-                        CGPoint::new(b.origin.x - a.origin.x, b.origin.y - a.origin.y)
-                    })
-                });
-                let unchanged = shift.is_some_and(|shift| {
-                    ws.windows.iter().all(|current| {
-                        state
-                            .windows
-                            .iter()
-                            .find(|(old, id, _)| old.id == current.id && *id == ws.workspace_id)
-                            .is_none_or(|(old, _, _)| {
-                                let a = old.layout_frame.unwrap_or(old.info.frame);
-                                let b = current.layout_frame.unwrap_or(current.info.frame);
-                                old.layout_position == current.layout_position
-                                    && a.size == b.size
-                                    && (b.origin.x - a.origin.x - shift.x).abs() < 1.
-                                    && (b.origin.y - a.origin.y - shift.y).abs() < 1.
-                            })
-                    })
-                });
                 for w in d.windows.iter_mut().filter(|w| w.workspace == ws.workspace_id) {
                     let native = w.data.layout_frame.unwrap_or(w.data.info.frame);
-                    let old = state.windows.iter().find(|(data, _, _)| data.id == w.data.id);
-                    w.world = if unchanged && let Some((_, _, world)) = old {
-                        let previous = state
-                            .homes
-                            .iter()
-                            .find(|(id, _)| *id == ws.workspace_id)
-                            .map_or(CGPoint::ZERO, |(_, p)| *p);
-                        rect(
-                            world.origin.x + home.x - previous.x,
-                            world.origin.y,
-                            world.size.width,
-                            world.size.height,
-                        )
-                    } else {
-                        rect(
-                            native.origin.x + origin.x,
-                            native.origin.y + origin.y,
-                            native.size.width,
-                            native.size.height,
-                        )
-                    };
+                    w.world = rect(
+                        native.origin.x + origin.x,
+                        native.origin.y + origin.y,
+                        native.size.width,
+                        native.size.height,
+                    );
                 }
             }
             d.reconcile();
@@ -2014,12 +1978,7 @@ impl OverviewSession {
                         .find(|ws| ws.is_active)
                         .map(|ws| ws.workspace_id),
                     selection: d.selection,
-                    homes: d.regions.iter().map(|r| (r.id, r.origin)).collect(),
-                    windows: d
-                        .windows
-                        .iter()
-                        .map(|w| (w.data.clone(), w.workspace, w.world))
-                        .collect(),
+                    homes: d.regions.iter().map(|r| (r.id, r.origin.y)).collect(),
                     capture_dirty: d.capture_dirty.clone(),
                 };
                 cache.captures.push((d.info.clone(), d.bounds, d.scale, m, state));
@@ -2144,6 +2103,10 @@ impl OverviewSession {
             if let Some(workspace) = moved
                 .and_then(|id| d.workspaces.iter().find(|ws| ws.windows.iter().any(|w| w.id == id)))
             {
+                if let Some(region) = d.regions.iter_mut().find(|r| r.id == workspace.workspace_id)
+                {
+                    region.origin.x = workspace_offset(workspace, &d.info);
+                }
                 let home = d.window_origin(workspace);
                 for window in &workspace.windows {
                     if let Some(w) = d.windows.iter_mut().find(|w| w.data.id == window.id) {
@@ -2525,6 +2488,14 @@ impl OverviewSession {
             window: ws.focused_window,
         };
         let mut target = d.camera;
+        let center_x = if ws.layout_mode == "scrolling" {
+            ws.focused_window
+                .and_then(|id| d.windows.iter().find(|w| w.data.id == id))
+                .map_or(d.info.frame.size.width / 2., |w| w.world.mid().x)
+        } else {
+            d.info.frame.size.width / 2.
+        };
+        target.position.x = center_x - d.bounds.size.width / (2. * target.zoom);
         target.position.y = d.workspace_origin(ws.index).y + d.workspace_height / 2.
             - d.bounds.size.height / (2. * target.zoom);
         d.sample(Instant::now());
@@ -3921,5 +3892,116 @@ mod tests {
             }
             assert!((previous - 1.).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn scrolling_workspace_centers_on_focused_window_across_scroll_offsets() {
+        use crate::sys::app::WindowInfo;
+        use crate::sys::screen::{ScreenId, SpaceId};
+        use crate::sys::window_server::WindowServerId;
+
+        let display_frame = rect(1440., 25., 1600., 875.);
+        let info = ScreenInfo {
+            id: ScreenId::new(1),
+            frame: display_frame,
+            backing_scale: 2.,
+            is_builtin: false,
+            display_uuid: "display-1".into(),
+            name: None,
+            space: Some(SpaceId::new(1)),
+        };
+        let make_window = |idx: u32, x: f64, width: f64, is_minimized: bool| RuntimeWindowData {
+            layout_frame: Some(rect(x, 25., width, 875.)),
+            id: WindowId::new(42, idx + 1),
+            is_floating: false,
+            externally_managed: false,
+            is_focused: false,
+            layout_position: Some(rift_protocol::WindowLayoutPosition {
+                column: idx as usize,
+                row: 0,
+            }),
+            app_name: Some("App".into()),
+            info: WindowInfo {
+                has_native_tabs: false,
+                is_standard: true,
+                is_root: true,
+                is_minimized,
+                is_resizable: true,
+                title: String::new(),
+                frame: rect(x, 25., width, 875.),
+                min_size: None,
+                max_size: None,
+                sys_id: Some(WindowServerId::new(100 + idx)),
+                bundle_id: None,
+                path: None,
+                ax_role: None,
+                ax_subrole: None,
+                ignores_mouse_events: false,
+            },
+        };
+
+        let workspace_id = crate::model::VirtualWorkspaceId::default();
+        for (scroll_shift, focused_idx) in [(0., 0), (-720., 1), (-1600., 2), (450., 0)] {
+            let windows = vec![
+                make_window(0, display_frame.origin.x + scroll_shift, 700., false),
+                make_window(1, display_frame.origin.x + 720. + scroll_shift, 700., false),
+                make_window(2, display_frame.origin.x + 1440. + scroll_shift, 900., false),
+            ];
+            let focused_id = windows[focused_idx].id;
+            let ws = RuntimeWorkspaceData {
+                workspace_id,
+                focused_window: Some(focused_id),
+                display_frame,
+                space: SpaceId::new(1),
+                id: "ws1".into(),
+                index: 0,
+                name: "1".into(),
+                layout_mode: "scrolling".into(),
+                is_active: true,
+                display_uuid: Some("display-1".into()),
+                is_focused: true,
+                window_count: windows.len(),
+                windows,
+            };
+            let origin_x = workspace_offset(&ws, &info) - ws.display_frame.origin.x;
+            let focused = ws.windows.iter().find(|w| w.id == focused_id).unwrap();
+            let focused_native = focused.layout_frame.unwrap();
+            let focused_world_mid = focused_native.mid().x + origin_x;
+            assert!(
+                (focused_world_mid - info.frame.size.width / 2.).abs() < 1e-9,
+                "shift={scroll_shift}, focused={focused_idx}: expected centered at {}, got {focused_world_mid}",
+                info.frame.size.width / 2.,
+            );
+            // Relative strip spacing stays invariant across native scroll offsets.
+            let w0_world = ws.windows[0].layout_frame.unwrap().origin.x + origin_x;
+            let w1_world = ws.windows[1].layout_frame.unwrap().origin.x + origin_x;
+            let w2_world = ws.windows[2].layout_frame.unwrap().origin.x + origin_x;
+            assert!((w1_world - w0_world - 720.).abs() < 1e-9);
+            assert!((w2_world - w1_world - 720.).abs() < 1e-9);
+        }
+
+        // Minimized focused windows are skipped in favor of visible overview windows.
+        let windows = vec![
+            make_window(0, display_frame.origin.x - 5000., 700., true),
+            make_window(1, display_frame.origin.x + 300., 700., false),
+        ];
+        let ws = RuntimeWorkspaceData {
+            workspace_id,
+            focused_window: Some(windows[0].id),
+            display_frame,
+            space: SpaceId::new(1),
+            id: "ws1".into(),
+            index: 0,
+            name: "1".into(),
+            layout_mode: "scrolling".into(),
+            is_active: true,
+            display_uuid: Some("display-1".into()),
+            is_focused: true,
+            window_count: windows.len(),
+            windows,
+        };
+        let origin_x = workspace_offset(&ws, &info) - ws.display_frame.origin.x;
+        let visible_mid = ws.windows[1].layout_frame.unwrap().mid().x + origin_x;
+        assert!((visible_mid - info.frame.size.width / 2.).abs() < 1e-9);
     }
 }
