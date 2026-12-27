@@ -8,7 +8,6 @@ use crate::layout_engine::systems::{Focus, WindowQuery};
 use crate::layout_engine::{LayoutEvent, LayoutSystemKind};
 use crate::model::VirtualWorkspace;
 use crate::model::virtual_workspace::WorkspaceTransferReason;
-use crate::sys::window_server::WindowServerId;
 
 type Inventory<'a> = &'a [(&'a str, &'a [SpaceId])];
 
@@ -443,6 +442,61 @@ fn startup_slots_stay_dormant_until_matched_and_admitted() {
         let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, restarted));
         assert!(engine.workspaces[workspace].layout_system.window_participates(restarted));
         assert_eq!(frames(&mut engine)[0].0, restarted, "{mode:?}");
+    }
+}
+
+#[test]
+fn discovery_keeps_slots_of_live_windows_it_missed() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(900);
+    // The WindowServer test double owns every window as pid 1234.
+    let (missed, closed) = (win(1234, 1), win(7, 2));
+    let saved = session(&settings, &[(space, "display", &[missed, closed])]);
+    let (mut engine, mut store) = boot(&settings, &saved);
+    resolve(&mut engine, &mut store, &[(space, "display")], &[(
+        "display",
+        &[space],
+    )]);
+    let workspace = ws(&engine, space, 0);
+    // Another process of the same app finishes, then the owner without this window.
+    engine.discard_unmatched_candidates_for_app(8, Some("com.example.app1234"), &[space]);
+    engine.discard_unmatched_candidates_for_app(missed.pid, None, &[space]);
+    engine.discard_unmatched_candidates_for_app(closed.pid, None, &[space]);
+    assert_eq!(tree(&engine, workspace), [missed]);
+    store.insert_window(missed, live_state(missed));
+    assert!(observe(
+        &mut engine,
+        &mut store,
+        space,
+        missed,
+        &evidence(missed)
+    ));
+}
+
+#[test]
+fn same_title_window_only_takes_the_slot_of_a_closed_window() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(900);
+    // The WindowServer test double owns every window as pid 1234.
+    for (saved, taken) in [(win(1234, 1), false), (win(7, 1), true)] {
+        let file = session(&settings, &[(space, "display", &[saved])]);
+        let (mut engine, mut store) = boot(&settings, &file);
+        resolve(&mut engine, &mut store, &[(space, "display")], &[(
+            "display",
+            &[space],
+        )]);
+        let live = win(8, 2);
+        store.insert_window(live, live_state(live));
+        let fingerprint = WindowFingerprint {
+            window_server_id: Some(10_002),
+            ..evidence(saved)
+        };
+        assert_eq!(
+            observe(&mut engine, &mut store, space, live, &fingerprint),
+            taken
+        );
+        let owner = if taken { live } else { saved };
+        assert_eq!(tree(&engine, ws(&engine, space, 0)), [owner]);
     }
 }
 

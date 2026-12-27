@@ -2,11 +2,13 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
-use rift_wm::actor::config::ConfigActor;
+use rift_wm::actor::config::{self, ConfigActor};
 use rift_wm::actor::config_watcher::ConfigWatcher;
 use rift_wm::actor::input::Input;
 use rift_wm::actor::menu_bar::Menu;
@@ -14,7 +16,7 @@ use rift_wm::actor::mission_control::MissionControlActor;
 use rift_wm::actor::mission_control_observer::NativeMissionControl;
 use rift_wm::actor::notification_center::NotificationCenter;
 use rift_wm::actor::process::ProcessActor;
-use rift_wm::actor::reactor::{self, Reactor};
+use rift_wm::actor::reactor::{self, Command, Event, QueryRequest, Reactor, ReactorCommand};
 use rift_wm::actor::spaces::SpacesActor;
 use rift_wm::actor::stack_line::StackLine;
 use rift_wm::actor::window_notify as window_notify_actor;
@@ -34,6 +36,9 @@ use rift_wm::sys::skylight::{
     CGEnableEventStateCombining, CGSEventType, CGSetLocalEventsSuppressionInterval, KnownCGSEvent,
     SLSWindowManagementBridgeSetDelegate,
 };
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 use tokio::join;
 
 embed_plist::embed_info_plist!(concat!(env!("OUT_DIR"), "/Info.plist"));
@@ -216,7 +221,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     let (broadcast_tx, mut broadcast_rx) = rift_wm::actor::channel();
 
-    let mut layout = if opt.restore {
+    let mut layout = if opt.restore || config.settings.persist_state_between_restarts {
         let path = restore_file();
         match LayoutEngine::load_for_startup_restore(path.clone()) {
             Ok(layout) => layout,
@@ -395,6 +400,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         join!(
             async move {
                 if startup_ready.await.is_ok() {
+                    // Until now a signal just exits: there is no complete layout to save.
+                    save_before_termination(reactor.sender(), config_tx, config_path)
+                        .expect("could not install signal handlers");
                     execute_startup_commands(&startup_commands);
                 }
             },
@@ -416,6 +424,40 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
             supervise("process_actor", process_actor.run()),
         );
     });
+}
+
+/// Service restarts and Ctrl-C arrive as signals. Save first if configured, then die by the same
+/// signal so launchd and shells see the usual exit status.
+fn save_before_termination(
+    reactor: reactor::Sender,
+    config_tx: config::Sender,
+    path: PathBuf,
+) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            // Prefer the file, as the next start will, so an edit not yet reloaded counts.
+            let config = Config::read(&path).ok().or_else(|| {
+                let (tx, running) = sync_channel(1);
+                config_tx.send(config::Event::QueryConfig(tx));
+                running.recv_timeout(Duration::from_millis(500)).ok()
+            });
+            if config.is_some_and(|c| c.settings.persist_state_between_restarts) {
+                let path = restore_file();
+                reactor.send(Event::Command(Command::Reactor(ReactorCommand::SaveLayout {
+                    path,
+                })));
+                // The reply follows the save. `rift service` waits three seconds for the exit.
+                let (tx, saved) = sync_channel(1);
+                reactor.send(Event::Query(QueryRequest::Displays(tx)));
+                if saved.recv_timeout(Duration::from_secs(2)).is_err() {
+                    tracing::warn!("Exiting before the layout save was confirmed");
+                }
+            }
+            let _ = emulate_default_handler(signal);
+        }
+    });
+    Ok(())
 }
 
 #[cfg(panic = "unwind")]

@@ -27,7 +27,8 @@ pub fn is_mach_server_registered() -> bool {
     let bs_name = bs_name();
     unsafe {
         let service_port = mach_get_bs_port(&bs_name);
-        if service_port == 0 {
+        // A server that just died can still be listed, with a dead port.
+        if service_port == MACH_PORT_NULL || service_port == MACH_PORT_DEAD {
             return false;
         }
         // bootstrap_look_up gives this task a send-right reference.
@@ -56,6 +57,7 @@ const MACH_RCV_TIMEOUT: mach_msg_option_t = 0x0000_0100;
 
 const MACH_MSG_TIMEOUT_NONE: u32 = 0;
 const MACH_PORT_NULL: u32 = 0;
+const MACH_PORT_DEAD: u32 = u32::MAX;
 const MACH_SEND_SYNC_OVERRIDE: u32 = 0x0010_0000;
 const MACH_SEND_PROPAGATE_QOS: u32 = 0x0020_0000;
 const MACH_RCV_SYNC_WAIT: u32 = 0x0000_4000;

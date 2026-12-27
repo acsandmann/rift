@@ -9,6 +9,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use super::app::running_apps;
 use super::axuielement::{AX_WINDOW_ROLE, AXUIElement};
 use super::enhanced_ui::EnhancedUi;
+use super::mach::is_mach_server_registered;
 use super::screen::ScreenCache;
 use crate::model::hidden_window_placement::HiddenWindowPlacement;
 
@@ -77,6 +78,11 @@ fn recover(mtm: MainThreadMarker) {
             };
             if window.fullscreen().unwrap_or(false) {
                 continue;
+            }
+            // A restarted daemon registers before it can park, and then owns every window.
+            if is_mach_server_registered() {
+                enhanced_ui.restore_if_needed(&app);
+                return;
             }
             enhanced_ui.acquire(&app);
             if frame.size != attributes.frame.size {

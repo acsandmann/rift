@@ -749,6 +749,14 @@ pub struct Settings {
         aliases = "floating startup automatic tiling"
     )]
     pub default_disable: bool,
+    #[serde(default)]
+    /// Save the layout when Rift quits and restore it on the next start.
+    #[setting(
+        label = "Persist state between restarts",
+        group = "general",
+        aliases = "save restore layout quit startup master file"
+    )]
+    pub persist_state_between_restarts: bool,
     #[serde(default = "yes")]
     /// Move the pointer into the window when focus changes.
     #[setting(

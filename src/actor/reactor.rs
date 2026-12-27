@@ -76,7 +76,7 @@ use crate::sys::window_server::{
 
 pub type Sender = actor::Sender<Event>;
 type Receiver = actor::Receiver<Event>;
-pub use query::ReactorQueryHandle;
+pub use query::{QueryRequest, ReactorQueryHandle};
 
 pub(crate) use crate::model::reactor::{AppState, WindowState};
 pub use crate::model::reactor::{

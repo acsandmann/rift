@@ -22,6 +22,9 @@ respect_reduce_motion = true
 # Default is true; uncomment to change.
 #default_disable = false
 
+# Save the layout to the master file when Rift quits and restore it on the next start.
+persist_state_between_restarts = false
+
 # Mouse/Focus behavior
 # - focus_follows_mouse: moving the mouse into a window focuses it
 # - mouse_follows_focus: when focus changes, move the mouse to the focused window
