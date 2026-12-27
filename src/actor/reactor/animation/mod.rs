@@ -9,7 +9,7 @@ use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use parking_lot::Mutex;
 use tracing::{debug, trace};
-pub use transition::Animation;
+pub use transition::{Animation, SpringStep, ease, interpolate_frame, spring_progress};
 pub use viewport::CameraAnimation;
 pub(super) use viewport::{ViewportHandle, scrolling_bounds};
 

@@ -699,7 +699,7 @@ pub struct Settings {
     /// Animate windows when their layout changes.
     #[setting(
         label = "Animate window changes",
-        group = "general",
+        group = "animations",
         aliases = "animation transitions motion"
     )]
     pub animate: bool,
@@ -709,7 +709,7 @@ pub struct Settings {
         label = "Animation duration",
         scale = 1000.0,
         unit = "ms",
-        group = "general",
+        group = "animations",
         enabled_by = "animate",
         aliases = "animation speed seconds spring"
     )]
@@ -717,17 +717,18 @@ pub struct Settings {
     #[serde(default)]
     /// Maximum window animation frame rate. Zero follows the display.
     #[setting(
-        label = "Frame rate limit (0 = automatic)",
-        group = "general",
+        label = "Frame rate limit",
+        unit = "fps",
+        group = "animations",
         enabled_by = "animate",
-        aliases = "animation fps performance"
+        aliases = "animation fps performance automatic 0"
     )]
     pub animation_fps: f64,
     #[serde(default)]
     /// Easing curve for layout transitions (`spring` default; fixed curves include `ease_out_cubic`).
     #[setting(
         label = "Animation easing",
-        group = "general",
+        group = "animations",
         choices,
         enabled_by = "animate",
         aliases = "transition curve spring motion easing"
@@ -737,7 +738,7 @@ pub struct Settings {
     /// Keep layout animations off while macOS Reduce Motion is enabled, even when `animate` is on.
     #[setting(
         label = "Respect system Reduce Motion",
-        group = "general",
+        group = "animations",
         aliases = "accessibility motion animation reduce motion"
     )]
     pub respect_reduce_motion: bool,

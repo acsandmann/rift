@@ -43,6 +43,9 @@ fn main() {
     } else if args.iter().any(|arg| arg == "--keyboard") {
         objc2::rc::autoreleasepool(|_| settings::native_tests::run_keyboard(ui));
         println!("Keyboard manager native controls, recording, conflicts and catalog passed");
+    } else if args.iter().any(|arg| arg == "--animations") {
+        settings::native_tests::run_animations(ui);
+        println!("Animations page controls, preview transitions and teardown passed");
     } else if args.iter().any(|arg| arg == "--about") {
         settings::native_tests::run_about(ui);
         println!("About update states and pending-request teardown passed");

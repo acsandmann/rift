@@ -245,6 +245,13 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         "stackline indicator color position thickness interaction",
     ),
     (
+        Animations,
+        None,
+        "Animations",
+        "Animations",
+        "motion easing spring duration fps reduce motion transitions curve",
+    ),
+    (
         Advanced,
         None,
         "Advanced",
@@ -330,7 +337,8 @@ fn catalog() -> &'static [Entry] {
             }
         }
         let mut out = Vec::new();
-        append::<Settings>(&mut out, "general", General, None, "General › Window behavior");
+        append::<Settings>(&mut out, "general", General, None, "General › Startup");
+        append::<Settings>(&mut out, "animations", Animations, None, "Animations");
         append::<Settings>(&mut out, "advanced", Advanced, None, "Advanced");
         append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse & Trackpad › Focus");
         append::<VirtualWorkspaceSettings>(&mut out, "", Workspaces, None, "Workspaces");
@@ -517,6 +525,10 @@ mod tests {
             ("screen edges", "Screen edges", Layouts, None),
             ("per display override", "Display overrides", Layouts, None),
             ("overview shortcuts zoom in", "Zoom In", Overview, None),
+            ("easing", "Animation easing", Animations, None),
+            ("animation duration", "Animation duration", Animations, None),
+            ("frame rate", "Frame rate limit", Animations, None),
+            ("reduce motion", "Respect system Reduce Motion", Animations, None),
         ] {
             let found = results(query);
             let first = found.first().expect("find a setting, not just its section");

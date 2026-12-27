@@ -59,6 +59,7 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
         Category::MenuBar => super::interface::menu_bar(ui, model),
         Category::Overview => super::interface::overview(ui, model),
         Category::StackTabs => super::interface::stack_tabs(ui, model),
+        Category::Animations => super::animations::page(ui, model),
         Category::About => FormBuilder::new(ui, model).finish(about(ui, &model.env)),
         Category::Advanced => advanced(ui, model),
         Category::Layouts => unreachable!("Layouts owns its inline inspector"),
@@ -67,12 +68,7 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
 
 fn general(ui: Ui, model: &Rc<Model>) -> Page {
     let mut f = FormBuilder::new(ui, model);
-    let section = f.schema_section(
-        "Window behavior",
-        "general",
-        |s| &s.settings,
-        |s| &mut s.settings,
-    );
+    let section = f.schema_section("Startup", "general", |s| &s.settings, |s| &mut s.settings);
     f.finish(SettingsPage::new(&ui, "").section(section))
 }
 

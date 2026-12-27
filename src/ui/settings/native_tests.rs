@@ -127,7 +127,7 @@ fn hover_shortcut_action(button: &NSView, hovered: bool) {
     }
 }
 
-fn press(button: &NSButton, code: u16, key: &str, flags: objc2_app_kit::NSEventModifierFlags) {
+fn press(button: &NSControl, code: u16, key: &str, flags: objc2_app_kit::NSEventModifierFlags) {
     let key = objc2_foundation::NSString::from_str(key);
     button.keyDown(&objc2_app_kit::NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             objc2_app_kit::NSEventType::KeyDown, CGPoint::ZERO, flags, 0.0, 0, None, &key, &key, false, code,
@@ -1232,6 +1232,7 @@ pub fn run(ui: Ui) {
             "synchronization must not write config"
         );
         interface_controls(&settings, &mut pending);
+        animations_page(&settings, &mut pending);
         drop(page);
         drop(popup);
         drop(keyboard);
@@ -1842,6 +1843,224 @@ pub fn run_keyboard(ui: Ui) {
     keyboard_controls(ui, &settings, &mut pending);
 }
 
+pub fn run_animations(ui: Ui) {
+    let (model, host) = autoreleasepool(|_| {
+        let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::new(
+            ui,
+            source(),
+            "/tmp/native-animations-test.toml".into(),
+            vec![],
+            vec![],
+            requests,
+            || {},
+        );
+        animations_page(&settings, &mut pending);
+        let weak = (
+            Rc::downgrade(settings.model()),
+            objc2::rc::Weak::new(settings.router.host.ns_view()),
+        );
+        settings.window.ns_window().close();
+        drop(settings);
+        weak
+    });
+    assert!(
+        model.upgrade().is_none(),
+        "closing must release the Settings model"
+    );
+    autoreleasepool(|_| {
+        objc2_foundation::NSRunLoop::currentRunLoop()
+            .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.05))
+    });
+    assert!(host.load().is_none(), "closing must release the page host");
+}
+
+fn animations_page(
+    settings: &Settings,
+    pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+) {
+    use cgs::ui::app::Application;
+
+    use crate::common::config::AnimationEasing;
+
+    let ui = settings.router.ui;
+    let app = Application::shared(&ui);
+    assert!(cgs::ui::image::image_from_bytes(super::APP_ICON).is_some());
+    let prior = app.icon();
+    assert!(app.set_fallback_icon(super::APP_ICON));
+    let installed = app.icon().expect("fallback icon installed");
+    assert!(installed.size().width > 0.0);
+    assert!(!app.set_fallback_icon(b"not-an-image"));
+    assert!(app.icon().is_some_and(|current| current.size() == installed.size()));
+    app.set_icon(prior.as_deref());
+
+    let root = root_window(settings);
+    settings.router.navigate(Category::General);
+    {
+        let pages = settings.router.pages.borrow();
+        let general = pages[Category::General.index()].as_ref().unwrap().view.ns_view();
+        let has_label = |title: &str| {
+            find_where(general, &|field: &objc2_app_kit::NSTextField| {
+                field.stringValue().to_string() == title
+            })
+            .is_some()
+        };
+        assert!(has_label("Startup"));
+        assert!(!has_label("Window behavior"));
+    }
+    assert!(named::<NSSwitch>(&root, "Start with tiling disabled").is_some());
+    assert!(named::<NSSwitch>(&root, "Persist state between restarts").is_some());
+    assert!(named::<NSSwitch>(&root, "Animate window changes").is_none());
+
+    let sidebar = named::<NSTableView>(&root, "Settings categories").unwrap();
+    let animations = navigation_row(&sidebar, "Animations");
+    assert_eq!(animations, navigation_row(&sidebar, "Rules") + 1);
+    assert!(animations < navigation_row(&sidebar, "Keyboard"));
+
+    let original = settings.model().source.borrow().as_ref().clone();
+    let mut source = original.clone();
+    source.settings.animate = false;
+    source.settings.animation_easing = AnimationEasing::Spring;
+    settings.synchronize(source.clone());
+    settings.router.navigate(Category::Animations);
+    let related = named::<NSTableView>(&root, "Other animation settings").unwrap();
+    assert_eq!(related.numberOfRows(), 2);
+    let table_has = |text: &str| {
+        (0..related.numberOfRows()).any(|row| {
+            related
+                .viewAtColumn_row_makeIfNecessary(0, row, true)
+                .and_then(|view| {
+                    find_where(&view, &|field: &objc2_app_kit::NSTextField| {
+                        field.stringValue().to_string() == text
+                    })
+                })
+                .is_some()
+        })
+    };
+    assert!(table_has("On") && table_has("Overview off"));
+    let mut synced = source.clone();
+    synced.settings.layout.scrolling.animate = Some(false);
+    synced.settings.ui.mission_control.enabled = true;
+    synced.settings.ui.mission_control.fade_enabled = true;
+    synced.settings.ui.mission_control.fade_duration_ms = 250.0;
+    settings.synchronize(synced);
+    assert!(table_has("Off") && table_has("Fade · 250 ms"));
+    settings.synchronize(source.clone());
+    assert!(table_has("On") && table_has("Overview off"));
+    for (index, page, control) in [
+        (0, Category::Layouts, "Animate navigation"),
+        (1, Category::Overview, "Fade transitions"),
+    ] {
+        related.selectRowIndexes_byExtendingSelection(
+            &objc2_foundation::NSIndexSet::indexSetWithIndex(index),
+            false,
+        );
+        assert!(unsafe { related.sendAction_to(related.action(), related.target().as_deref()) });
+        assert_eq!(settings.router.selected.get(), page);
+        assert!(named::<NSSwitch>(&root, control).is_some());
+        settings.router.navigate(Category::Animations);
+        assert!(
+            pending.try_recv().is_err(),
+            "related links must not edit settings"
+        );
+    }
+    let animate = named::<NSSwitch>(&root, "Animate window changes").unwrap();
+    let curve = named::<NSControl>(&root, "Animation easing curve").unwrap();
+    let easing = named::<NSPopUpButton>(&root, "Animation easing").unwrap();
+    let duration = named::<NSSlider>(&root, "Animation duration").unwrap();
+    let fps = named::<objc2_app_kit::NSTextField>(&root, "Frame rate limit").unwrap();
+    let reduce = named::<NSSwitch>(&root, "Respect system Reduce Motion").unwrap();
+    let replay = named::<NSButton>(&root, "Replay animation preview").unwrap();
+    let preview = named::<NSButton>(&root, "Preview animation").unwrap();
+    assert!(!curve.isEnabled());
+    assert!(!easing.isEnabled() && !duration.isEnabled() && !fps.isEnabled());
+    assert!(reduce.isEnabled());
+
+    let mut commit = |source: &mut ConfigSource| {
+        let finish = apply_edit(pending.try_recv().unwrap(), source);
+        finish(Ok(()));
+        settings.synchronize(source.clone());
+    };
+    animate.setState(1);
+    assert!(unsafe { animate.sendAction_to(animate.action(), animate.target().as_deref()) });
+    commit(&mut source);
+    assert!(source.settings.animate);
+    assert!(easing.isEnabled() && duration.isEnabled() && fps.isEnabled());
+    assert!(curve.isEnabled());
+    press(
+        &curve,
+        124,
+        "\u{f703}",
+        objc2_app_kit::NSEventModifierFlags::empty(),
+    );
+    commit(&mut source);
+    assert_eq!(source.settings.animation_easing, AnimationEasing::EaseInOut);
+    assert_eq!(
+        easing.indexOfSelectedItem(),
+        AnimationEasing::EaseInOut.config_choice_index() as isize
+    );
+    choose(&easing, AnimationEasing::Spring.config_choice_index() as isize);
+    commit(&mut source);
+    assert_eq!(source.settings.animation_easing, AnimationEasing::Spring);
+    root.layoutSubtreeIfNeeded();
+    let x_before = curve.convertRect_toView(curve.bounds(), Some(&root)).origin.x;
+    choose(
+        &easing,
+        AnimationEasing::EaseOutCubic.config_choice_index() as isize,
+    );
+    commit(&mut source);
+    assert_eq!(source.settings.animation_easing, AnimationEasing::EaseOutCubic);
+    root.layoutSubtreeIfNeeded();
+    let x_after = curve.convertRect_toView(curve.bounds(), Some(&root)).origin.x;
+    assert!((x_after - x_before).abs() < 0.5);
+    let frames = || -> Vec<CGRect> {
+        let container = preview
+            .subviews()
+            .iter()
+            .find(|view| view.subviews().len() == 3)
+            .expect("preview window container");
+        container
+            .subviews()
+            .iter()
+            .map(|view| {
+                let layer = view.layer().unwrap();
+                // Illustration windows contain only the body, separator and three dots.
+                let parts = unsafe { layer.sublayers() }.unwrap();
+                assert_eq!(parts.len(), 5);
+                let bounds = view.bounds().size;
+                let body = parts.objectAtIndex(0).frame();
+                assert!(body.origin.x > 0.0 && body.origin.y > 0.0);
+                assert!(body.size.width > 0.0 && body.size.height > 0.0);
+                assert!(body.origin.x + body.size.width < bounds.width);
+                assert!(body.origin.y + body.size.height < bounds.height);
+                for i in 2..5 {
+                    let dot = parts.objectAtIndex(i).frame();
+                    assert_eq!(dot.size, CGSize::new(4.0, 4.0));
+                    assert!(dot.origin.x >= 0.0 && dot.origin.y >= 0.0);
+                    assert!(dot.origin.x + dot.size.width <= bounds.width);
+                    assert!(dot.origin.y + dot.size.height <= bounds.height);
+                }
+                view.frame()
+            })
+            .collect()
+    };
+    let mut before = frames();
+    for button in [&replay, &preview, &replay, &preview] {
+        unsafe { button.performClick(None) };
+        let after = frames();
+        for (old, new) in before.iter().zip(&after) {
+            assert_ne!(old, new, "each miniature window must move or resize");
+        }
+        before = after;
+    }
+    assert!(
+        pending.try_recv().is_err(),
+        "preview actions must not edit settings"
+    );
+    settings.router.navigate(Category::General);
+    settings.synchronize(original);
+}
+
 /// Exercises the native controls at the edit boundary: each destination must still
 /// submit its existing config key, and acknowledged changes drive dependent controls.
 fn interface_controls(
@@ -2343,6 +2562,15 @@ pub fn render(
                 crate::common::config::WorkspaceDisplayStyle::Label;
             snapshot.settings.ui.menu_bar.active_label =
                 crate::common::config::ActiveWorkspaceLabel::Name;
+        }
+    }
+    if page == Some(Category::Animations.index()) {
+        snapshot.settings.animate = scope != Some(10);
+        if scope == Some(11) {
+            snapshot.settings.animation_easing =
+                crate::common::config::AnimationEasing::EaseOutCubic;
+            snapshot.settings.animation_duration = 0.35;
+            snapshot.settings.animation_fps = 30.0;
         }
     }
     if page == Some(Category::StackTabs.index()) {

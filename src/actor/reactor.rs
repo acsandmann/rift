@@ -33,6 +33,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use animation::AnimationSender;
+#[doc(hidden)]
+pub use animation::{SpringStep, ease as ease_animation, interpolate_frame, spring_progress};
 use changes::{Changes, Presentation, SpaceChange};
 use events::{drag as interaction_workflow, space as topology_workflow, window as window_workflow};
 use focus::{FocusPlan, FocusState};

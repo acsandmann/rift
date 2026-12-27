@@ -29,6 +29,7 @@ use crate::actor::config::SourceEdit;
 use crate::common::config::{ConfigSchema, ConfigSource};
 use crate::sys::screen::ScreenInfo;
 
+mod animations;
 mod applications;
 mod commands;
 mod editors;
@@ -66,6 +67,7 @@ pub(super) enum Category {
     Layouts,
     Workspaces,
     Rules,
+    Animations,
     Keyboard,
     Mouse,
     MenuBar,
@@ -79,11 +81,12 @@ impl Category {
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 11] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 12] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
     (Category::Rules, "Rules", "line.3.horizontal.decrease"),
+    (Category::Animations, "Animations", "circle.dotted.and.circle"),
     (Category::Keyboard, "Keyboard", "keyboard"),
     (Category::Mouse, "Mouse & Trackpad", "computermouse"),
     (Category::MenuBar, "Menu Bar", "menubar.rectangle"),
@@ -115,8 +118,28 @@ fn defaults() -> &'static ConfigSource {
 type DraftChanged = Box<dyn Fn(bool)>;
 type Preview = Rc<dyn Fn(&ConfigSource)>;
 
+const APP_ICON: &[u8] = include_bytes!("../../../assets/Rift.icns");
+
+pub(super) fn ensure_app_icon(ui: &Ui) {
+    thread_local! { static INSTALLED: Cell<bool> = const { Cell::new(false) }; }
+    INSTALLED.with(|installed| {
+        if !installed.replace(true) {
+            cgs::ui::app::Application::shared(ui).set_fallback_icon(APP_ICON);
+        }
+    });
+}
+
+struct LinkTarget<'a> {
+    page: Category,
+    layout: Option<layouts::Target>,
+    section: &'a str,
+    title: &'a str,
+    identifier: Option<&'a str>,
+}
+
 /// Runtime context shared by the window model and its sheet drafts.
 struct Env {
+    router: RefCell<Weak<Router>>,
     requests: UnboundedSender<Request>,
     shortcut_capture: RefCell<Option<Rc<dyn Fn(bool) -> Result<(), String>>>>,
     window: RefCell<WindowRef>,
@@ -131,6 +154,12 @@ struct Env {
 }
 
 impl Env {
+    fn open(&self, target: LinkTarget<'_>) {
+        if let Some(router) = self.router.borrow().upgrade() {
+            router.open_target(target);
+        }
+    }
+
     fn send(&self, action: Action, finish: Finish) {
         let _ = self.requests.send(Request { action, finish, control: None });
     }
@@ -317,18 +346,25 @@ impl Router {
         self.layouts.get_or_init(|| layouts::Inspector::new(self.ui, &self.model))
     }
 
-    fn open_search(&self, entry: &search::Entry) {
-        self.navigate(entry.page);
-        if entry.page == Category::Layouts {
-            if let Some(target) = entry.target() {
-                self.layouts().select_target(target);
-            }
+    fn open_target(&self, target: LinkTarget<'_>) {
+        self.navigate(target.page);
+        if target.page == Category::Layouts
+            && let Some(layout) = target.layout
+        {
+            self.layouts().select_target(layout);
         }
-        self.host.reveal_setting(
-            search::section(&entry.location),
-            entry.title,
-            entry.identifier.as_deref(),
-        );
+        self.host
+            .reveal_setting(target.section, target.title, target.identifier);
+    }
+
+    fn open_search(&self, entry: &search::Entry) {
+        self.open_target(LinkTarget {
+            page: entry.page,
+            layout: entry.target(),
+            section: search::section(&entry.location),
+            title: entry.title,
+            identifier: entry.identifier.as_deref(),
+        });
     }
 
     fn show(&self, id: Category) {
@@ -386,6 +422,7 @@ impl SettingsActivation {
             *self.previous.borrow_mut() = Some((app.activationPolicy(), app.mainMenu()));
         }
         app.setMainMenu(Some(self.menu.ns_menu()));
+        ensure_app_icon(&self.ui);
         if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         }
@@ -416,6 +453,7 @@ impl Settings {
         mut on_close: impl FnMut() + 'static,
     ) -> Self {
         let env = Rc::new(Env {
+            router: RefCell::new(Weak::new()),
             requests,
             shortcut_capture: RefCell::new(None),
             window: RefCell::new(WindowRef::default()),
@@ -517,6 +555,7 @@ impl Settings {
             },
             Rc::new(Menu::new(&ui)),
         );
+        *env.router.borrow_mut() = Rc::downgrade(&router);
         *env.window.borrow_mut() = window.handle();
         timing::finish(navigation_timing, "navigation/menu");
         router.show(Category::General);

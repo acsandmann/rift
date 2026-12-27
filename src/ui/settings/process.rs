@@ -157,6 +157,7 @@ pub fn run(config_path: PathBuf) -> ! {
     // Settings uses a normal application menu and Dock presence while open.
     // Avoid registering as Accessory only to switch at presentation.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    super::ensure_app_icon(&Ui::new(mtm));
     super::timing::finish(policy, "initial activation policy");
     let launch = super::timing::start();
     app.finishLaunching();

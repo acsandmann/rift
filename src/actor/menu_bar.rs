@@ -218,6 +218,11 @@ impl Menu {
         self.settings = None;
         let timing = crate::ui::settings::timing::start();
         let child = std::env::current_exe().and_then(|exe| {
+            let exe = exe
+                .canonicalize()
+                .ok()
+                .filter(|path| path.parent().is_some_and(|dir| dir.ends_with("Contents/MacOS")))
+                .unwrap_or(exe);
             let mut command = std::process::Command::new(exe);
             if timing.is_some() {
                 command.env(
