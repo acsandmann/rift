@@ -180,6 +180,12 @@ enum WindowCommands {
         #[arg(long)]
         backwards: bool,
     },
+    /// Cycle through windows in the focused BSP stack by window index, then PID
+    CycleStack {
+        /// Visit windows in reverse order
+        #[arg(long)]
+        backwards: bool,
+    },
     /// Focus a window by direction or by a specific window ID
     Focus {
         /// Direction to focus (left, right, up, down)
@@ -773,6 +779,11 @@ fn map_window_command(cmd: WindowCommands) -> Result<RiftCommand, String> {
                 backwards,
             }))
         }
+        WindowCommands::CycleStack { backwards } => {
+            Ok(RiftCommand::Reactor(ReactorCommand::CycleStackWindows {
+                backwards,
+            }))
+        }
         WindowCommands::Focus {
             direction,
             window_id,
@@ -1078,6 +1089,31 @@ mod tests {
                 "execute_command": { "command": { "layout": "next_window" } }
             })
         );
+    }
+
+    #[test]
+    fn cycle_stack_cli_round_trips_as_a_distinct_reactor_command() {
+        for backwards in [false, true] {
+            let mut args = vec!["rift-cli", "execute", "window", "cycle-stack"];
+            if backwards {
+                args.push("--backwards");
+            }
+            let Commands::Execute { command } = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected execute");
+            };
+            let request = build_execute_request(command).unwrap();
+            let json = serde_json::to_value(request).unwrap();
+            assert_eq!(
+                json["execute_command"]["command"]["reactor"]["cycle_stack_windows"]["backwards"],
+                backwards
+            );
+            assert_eq!(
+                serde_json::from_value::<RiftRequest>(json).unwrap(),
+                RiftRequest::ExecuteCommand {
+                    command: RiftCommand::Reactor(ReactorCommand::CycleStackWindows { backwards }),
+                }
+            );
+        }
     }
 
     #[test]

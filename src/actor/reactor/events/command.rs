@@ -4,7 +4,7 @@ use super::super::*;
 use crate::actor::wm_controller::{WmCmd, WmCommand};
 use crate::common::config::LayoutMode;
 use crate::layout_engine::LayoutCommand;
-use crate::layout_engine::systems::LayoutSystem;
+use crate::layout_engine::systems::{LayoutSystem, WindowQuery};
 use crate::model::space_activation::ToggleSpaceContext;
 
 impl Reactor {
@@ -396,6 +396,69 @@ impl Reactor {
             changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
         }
         self.stage_layout_focus(changes, Vec::new(), target, Quiet::No);
+    }
+
+    pub(in crate::actor::reactor) fn cycle_stack_windows(
+        &mut self,
+        changes: &mut Changes,
+        backwards: bool,
+    ) {
+        if self.is_in_drag() || self.refreshes_blocked() || self.is_mission_control_active() {
+            return;
+        }
+        let Some(space) = self.workspace_command_space() else {
+            return;
+        };
+        let engine = &self.layout_manager.layout_engine;
+        let Some((workspace, layout)) = engine.workspaces().active_layout_for_space(space) else {
+            return;
+        };
+        let active = &engine.workspaces()[workspace];
+        if self.raw_command_space() != Some(space) || active.layout_mode() != LayoutMode::Bsp {
+            return;
+        }
+
+        // Repeated presses can arrive before WindowServer confirms the last focus request.
+        let Some(focused) = engine.focused_window() else { return };
+        let focus_matches = match self.focus.pending() {
+            Some(intent) => intent.window == focused && intent.space == Some(space),
+            None => self.main_window() == Some(focused),
+        };
+        let system = &active.layout_system;
+        if !focus_matches || system.selected_window(layout) != Some(focused) {
+            return;
+        }
+
+        // The BSP leaf can reorder on focus. Sort only the query's snapshot and
+        // allow parked members whose native visibility has not caught up.
+        let mut members = system.windows(layout, WindowQuery::Stack(focused));
+        let len = members.len();
+        if len < 2
+            || members.iter().any(|&window| {
+                window.pid <= 0
+                    || !self.apps.contains_key(&window.pid)
+                    || !self.can_select_window(space, window)
+                    || self.windows.workspace_for_window(window) != Some(workspace)
+                    || self.windows.native_space(window).is_some_and(|native| native != space)
+                    || engine.is_window_floating(window)
+                    || !system.window_participates(window)
+            })
+        {
+            return;
+        }
+        members.sort_by_key(|w| (w.idx, w.pid));
+        if members.windows(2).any(|pair| pair[0] == pair[1]) {
+            return;
+        }
+        let Some(index) = members.iter().position(|&w| w == focused) else {
+            return;
+        };
+        let next = if backwards {
+            (index + len - 1) % len
+        } else {
+            (index + 1) % len
+        };
+        self.focus_window_in_space(changes, space, members[next]);
     }
 
     pub(in crate::actor::reactor) fn focus_window(

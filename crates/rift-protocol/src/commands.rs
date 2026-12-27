@@ -220,6 +220,12 @@ pub enum ReactorCommand {
         #[serde(default)]
         backwards: bool,
     },
+    /// Cycle only within the focused BSP stack, ordered by window index then PID.
+    #[command(group = 1, label = "Cycle BSP stack windows", order = 57)]
+    CycleStackWindows {
+        #[serde(default)]
+        backwards: bool,
+    },
     #[command(
         group = 1,
         label = "Focus specific window",

@@ -533,6 +533,8 @@ comb1 = "Alt + Shift"
 # - next_window / prev_window (focus wraps when it reaches last window in current workspace)
 # - cycle_workspace_windows = { backwards = true|false }
 #   Includes stacked and floating windows. Sorts by app name, then window ID.
+# - cycle_stack_windows = { backwards = true|false }
+#   Wraps within the focused BSP stack by window index, then PID. Defaults to forward.
 # - ascend / descend
 # - move_focus = "left"|"right"|"up"|"down"
 # - move_node = "left"|"right"|"up"|"down"
