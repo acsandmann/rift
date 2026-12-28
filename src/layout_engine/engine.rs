@@ -3214,6 +3214,7 @@ impl LayoutEngine {
                     return EventResponse::default();
                 }
                 let target_space = self.workspaces[target_workspace_id].space;
+                let was_focused = self.focused_window == Some(focused_window);
                 if !self.relocate_window_to_workspace(
                     window_store,
                     current_workspace_id,
@@ -3264,23 +3265,19 @@ impl LayoutEngine {
 
                         ..EventResponse::default()
                     };
-                } else if Some(current_workspace_id) == active_workspace {
-                    self.focused_window = None;
-                    self.workspaces.set_last_focused_window(op_space, current_workspace_id, None);
-
-                    let remaining_windows =
-                        self.workspaces.windows_in_active_workspace(window_store, op_space);
-                    if let Some(&new_focus) = remaining_windows.first() {
-                        return EventResponse {
-                            changed: true,
-                            layout_space: Some(op_space),
-                            focus_window: Some(new_focus),
-                            raise_windows: vec![],
-
-                            ..EventResponse::default()
-                        };
-                    }
                 }
+
+                let focus_window = if was_focused && Some(current_workspace_id) == active_workspace
+                {
+                    self.preferred_focus_for_workspace(
+                        window_store,
+                        op_space,
+                        current_workspace_id,
+                        None,
+                    )
+                } else {
+                    None
+                };
 
                 self.workspaces.set_last_focused_window(
                     op_space,
@@ -3291,6 +3288,7 @@ impl LayoutEngine {
                 EventResponse {
                     changed: true,
                     layout_space: Some(op_space),
+                    focus_window,
                     ..EventResponse::default()
                 }
             }
@@ -4498,5 +4496,116 @@ mod tests {
             let dest = engine.workspaces_mut().list_workspaces(space)[0].0;
             assert!(!engine.workspace_has_fullscreen(space, dest, &[a]), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn move_window_to_workspace_restores_scrolling_selection() {
+        let settings = LayoutSettings {
+            mode: LayoutMode::Scrolling,
+            ..LayoutSettings::default()
+        };
+        let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
+        let mut store = WindowStore::default();
+        let space = SpaceId::new(1);
+        let size = CGSize::new(1600.0, 1000.0);
+        let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, size));
+        let _ = engine.handle_virtual_workspace_command(
+            &mut store,
+            space,
+            &LayoutCommand::CreateWorkspace,
+        );
+
+        let (w1, w2, w3, floating) = (
+            WindowId::new(1, 1),
+            WindowId::new(2, 2),
+            WindowId::new(3, 3),
+            WindowId::new(4, 4),
+        );
+        for wid in [w1, w2, w3, floating] {
+            store.insert_window(wid, live_window(CGSize::new(800.0, 900.0)));
+            observe(&mut engine, &mut store, space, wid);
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, wid));
+        }
+
+        // Make `floating` float, return focus to column 2 (`w3`), then refocus `floating`.
+        let frames = HashMap::from_iter([(space, CGRect::new(CGPoint::ZERO, size))]);
+        let _ = engine.handle_command(
+            &mut store,
+            Some(space),
+            &[space],
+            &frames,
+            LayoutCommand::ToggleWindowFloating,
+        );
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, w3));
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, floating));
+        engine.commit_workspace_focus(&mut store, space, Some(floating));
+
+        let target_ws = engine.workspaces_mut().list_workspaces(space)[1].0;
+
+        // Moving the focused floating window away must return focus to `w3`, not `w1` (lowest PID).
+        let moved_floating = engine.handle_virtual_workspace_command(
+            &mut store,
+            space,
+            &LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(1),
+                follow: false,
+                window_id: Some(floating.idx.get()),
+            },
+        );
+        assert_eq!(moved_floating.focus_window, Some(w3));
+        assert_eq!(engine.selected_window(space), Some(w3));
+        assert_eq!(
+            engine.workspaces().last_focused_window(space, target_ws),
+            Some(floating)
+        );
+
+        // Moving the focused tiled window (`w3`) away must follow scrolling's neighbor (`w2`), not `w1`.
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, w3));
+        let moved_tiled = engine.handle_virtual_workspace_command(
+            &mut store,
+            space,
+            &LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(1),
+                follow: false,
+                window_id: Some(w3.idx.get()),
+            },
+        );
+        assert_eq!(moved_tiled.focus_window, Some(w2));
+        assert_eq!(engine.selected_window(space), Some(w2));
+
+        // Moving an unfocused window (`w1`) away must leave `w2` focused.
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, w2));
+        let moved_unfocused = engine.handle_virtual_workspace_command(
+            &mut store,
+            space,
+            &LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(1),
+                follow: false,
+                window_id: Some(w1.idx.get()),
+            },
+        );
+        assert!(moved_unfocused.changed);
+        assert_eq!(store.workspace_for_window(w1), Some(target_ws));
+        assert_eq!(moved_unfocused.focus_window, None);
+        assert_eq!(engine.focused_window(), Some(w2));
+
+        // Explicit window moves when nothing is focused must not steal focus onto remaining windows.
+        let w4 = WindowId::new(5, 5);
+        store.insert_window(w4, live_window(CGSize::new(800.0, 900.0)));
+        observe(&mut engine, &mut store, space, w4);
+        engine.commit_workspace_focus(&mut store, space, None);
+        let moved_while_unfocused = engine.handle_virtual_workspace_command(
+            &mut store,
+            space,
+            &LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(1),
+                follow: false,
+                window_id: Some(w4.idx.get()),
+            },
+        );
+        assert!(moved_while_unfocused.changed);
+        assert_eq!(store.workspace_for_window(w4), Some(target_ws));
+        assert_eq!(moved_while_unfocused.focus_window, None);
+        assert_eq!(engine.focused_window(), None);
     }
 }
