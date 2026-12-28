@@ -353,6 +353,59 @@ fn cycle_stack_reaches_a_restored_member_in_its_original_slot() {
 }
 
 #[test]
+fn cycle_stack_after_workspace_return_leaves_same_app_on_other_display_alone() {
+    let (mut apps, mut reactor, left, [a, b, c, d]) = bsp_stack_fixture(Direction::Right);
+    let right = SpaceId::new(2);
+    reactor.handle_event(space_state_event(vec![shared_left(), shared_right()], vec![
+        Some(left),
+        Some(right),
+    ]));
+    // Finish the display change's inventory refresh before creating another window.
+    apps.simulate_until_quiet(&mut reactor);
+    let other = WindowId::new(a.pid, 50);
+    let frame = CGRect::new(CGPoint::new(1200., 100.), CGSize::new(600., 400.));
+    let server = WindowServerId::new(50);
+    reactor.mark_test_window_visible_in_space(server, right);
+    let info = make_window_info(frame, Some(server), "Other", None);
+    reactor.handle_event(Event::WindowCreated(other, info, None, None));
+    apps.simulate_until_quiet(&mut reactor);
+    let workspace = reactor.test_workspace(right, 0);
+    assert_eq!(reactor.windows.workspace_for_window(other), Some(workspace));
+    let other_frame = apps.windows[&other].frame;
+    assert!(shared_right().contains(other_frame.mid()));
+
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: a.into(),
+        window_server_id: None,
+    })));
+    apps.simulate_until_quiet(&mut reactor);
+    let tile = apps.windows[&a].frame;
+    let neighbor = apps.windows[&d].frame;
+    reactor.handle_event(Event::WindowMinimized(b));
+    apps.simulate_until_quiet(&mut reactor);
+    for index in [1, 0] {
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(index));
+        apps.simulate_until_quiet(&mut reactor);
+    }
+    assert_eq!(reactor.main_window(), Some(a));
+    assert!(apps.windows[&c].frame.intersection(&shared_left()).size.width <= 1.);
+    for target in [c, a, c, a] {
+        reactor.handle_event(cycle_stack(false));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.main_window(), Some(target));
+        assert_eq!(apps.windows[&target].frame, tile);
+        assert!(reactor.windows.window(b).unwrap().info.is_minimized);
+        assert_eq!(apps.windows[&d].frame, neighbor);
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(right),
+            Some(workspace)
+        );
+        assert_eq!(reactor.windows.workspace_for_window(other), Some(workspace));
+        assert_eq!(apps.windows[&other].frame, other_frame);
+    }
+}
+
+#[test]
 fn cycle_stack_ignores_missing_focus() {
     let (mut apps, mut reactor, _, [a, ..]) = bsp_stack_fixture(Direction::Right);
     reactor.handle_event(Event::ApplicationGloballyDeactivated(a.pid));
