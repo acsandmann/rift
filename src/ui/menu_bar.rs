@@ -1144,7 +1144,9 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     let sponsor_item = handler.add(&menu, mtm, "Sponsor Rift on GitHub", |h| {
         h.emit(MenuAction::OpenSponsor)
     });
-    sponsor_item.setSubtitle(Some(&NSString::from_str("help fund continued development")));
+    if objc2::available!(macos = 14.4, ..) {
+        sponsor_item.setSubtitle(Some(&NSString::from_str("help fund continued development")));
+    }
 
     menu.add_separator();
     let quit_item = handler.add(&menu, mtm, "Quit Rift", |h| h.emit(MenuAction::QuitRift));
