@@ -432,8 +432,7 @@ impl Reactor {
         // The BSP leaf can reorder on focus. Sort only the query's snapshot and
         // allow parked members whose native visibility has not caught up.
         let mut members = system.windows(layout, WindowQuery::Stack(focused));
-        let len = members.len();
-        if len < 2
+        if members.len() < 2
             || members.iter().any(|&window| {
                 window.pid <= 0
                     || !self.apps.contains_key(&window.pid)
@@ -448,6 +447,26 @@ impl Reactor {
         if members.windows(2).any(|pair| pair[0] == pair[1]) {
             return;
         }
+        // App hiding (Cmd-H) and minimization both suspend participation. Validate
+        // the complete leaf before skipping those entries, including their identities.
+        let valid = members.iter().all(|&window| {
+            if system.window_participates(window) {
+                return self.can_select_window(space, window);
+            }
+            window != focused
+                && self.windows.window(window).is_some_and(|w| w.info.is_minimized)
+                && self.windows.can_move_assigned_window(window)
+                && !self.windows.is_window_native_fullscreen_suspended(window)
+        });
+        if !valid {
+            return;
+        }
+
+        members.retain(|&window| system.window_participates(window));
+        let len = members.len();
+        if len < 2 {
+            return;
+        }
         let Some(index) = members.iter().position(|&w| w == focused) else {
             return;
         };
@@ -456,22 +475,7 @@ impl Reactor {
         } else {
             (index + 1) % len
         };
-        let target = members[next];
-        // A minimized sibling keeps its slot. It can neither receive focus
-        // nor block a step between two other members of the same stack.
-        let eligible = members.iter().all(|&window| {
-            if system.window_participates(window) {
-                return self.can_select_window(space, window);
-            }
-            window != focused
-                && window != target
-                && self.windows.window(window).is_some_and(|w| w.info.is_minimized)
-                && self.windows.can_move_assigned_window(window)
-                && !self.windows.is_window_native_fullscreen_suspended(window)
-        });
-        if eligible {
-            self.focus_window_in_space(changes, space, target);
-        }
+        self.focus_window_in_space(changes, space, members[next]);
     }
 
     pub(in crate::actor::reactor) fn focus_window(

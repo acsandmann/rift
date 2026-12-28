@@ -59,22 +59,17 @@ fn cycle_stack_wraps_and_reveals_only_the_joined_tile_after_workspace_return() {
         r#"
         [settings]
         [keys]
-        "Alt + BracketRight" = { cycle_stack_windows = {} }
-        "Alt + BracketLeft" = { cycle_stack_windows = { backwards = true } }
+        "Alt + Quote" = { cycle_stack_windows = {} }
     "#,
     )
     .unwrap();
-    let binding = |key: &str| {
-        let hotkey = key.parse::<crate::sys::hotkey::Hotkey>().unwrap();
-        let (_, WmCommand::ReactorCommand(command)) =
-            config.keys.iter().find(|(k, _)| *k == hotkey).unwrap()
-        else {
-            panic!("expected reactor command");
-        };
-        command
+    let hotkey = "Alt + Quote".parse::<crate::sys::hotkey::Hotkey>().unwrap();
+    let (_, WmCommand::ReactorCommand(next)) =
+        config.keys.iter().find(|(k, _)| *k == hotkey).unwrap()
+    else {
+        panic!("expected reactor command");
     };
-    let next = binding("Alt + BracketRight");
-    let prev = binding("Alt + BracketLeft");
+    let prev = Command::Reactor(ReactorCommand::CycleStackWindows { backwards: true });
     for direction in [Direction::Right, Direction::Down] {
         let (mut apps, mut reactor, space, [a, b, c, d]) = bsp_stack_fixture(direction);
         let tile = apps.windows[&a].frame;
@@ -93,7 +88,7 @@ fn cycle_stack_wraps_and_reveals_only_the_joined_tile_after_workspace_return() {
                     );
                 }
             }
-            for (command, order) in [(next, [b, c, a]), (prev, [c, b, a])] {
+            for (command, order) in [(next, [b, c, a]), (&prev, [c, b, a])] {
                 for target in order {
                     reactor.handle_event(Event::Command(command.clone()));
                     apps.simulate_until_quiet(&mut reactor);
@@ -261,18 +256,15 @@ fn cycle_stack_ignores_floating_focus_and_other_layouts() {
 }
 
 #[test]
-fn cycle_stack_preserves_the_slot_of_a_minimized_sibling() {
+fn cycle_stack_skips_a_minimized_sibling_in_both_directions() {
     let (mut apps, mut reactor, space, [a, b, c, d]) = bsp_stack_fixture(Direction::Right);
     let tile = apps.windows[&a].frame;
     let neighbor = apps.windows[&d].frame;
     reactor.handle_event(Event::WindowMinimized(b));
     apps.simulate_until_quiet(&mut reactor);
 
-    // A -> B is blocked. A -> C and C -> A still wrap around the full leaf.
-    reactor.handle_event(cycle_stack(false));
-    assert!(apps.requests().is_empty());
-    assert_eq!(reactor.main_window(), Some(a));
-    for (backwards, target) in [(true, c), (false, a)] {
+    // A and C form a two-member cycle while B is minimized.
+    for (backwards, target) in [(false, c), (false, a), (true, c), (true, a)] {
         reactor.handle_event(cycle_stack(backwards));
         apps.simulate_until_quiet(&mut reactor);
         assert_eq!(reactor.main_window(), Some(target));
@@ -302,6 +294,44 @@ fn cycle_stack_preserves_the_slot_of_a_minimized_sibling() {
     reactor.handle_event(cycle_stack(true));
     assert!(apps.requests().is_empty());
     assert_eq!(reactor.main_window(), Some(a));
+}
+
+#[test]
+fn cycle_stack_skips_consecutive_hidden_members_and_stops_at_one() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = bsp_stack_fixture(Direction::Right);
+    assert!(
+        reactor.layout_manager.layout_engine.apply_window_drop(WindowDropRequest {
+            space,
+            source: d,
+            target: a,
+            action: WindowDropAction::Stack,
+        })
+    );
+    reactor.arrange_test(false, Some(space));
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: a.into(),
+        window_server_id: None,
+    })));
+    apps.simulate_until_quiet(&mut reactor);
+    // Sorted order is A, D, B, C. The app actor sends WindowMinimized for
+    // every member of a hidden app, even when it was already parked.
+    for hidden in [d, b] {
+        reactor.handle_event(Event::WindowMinimized(hidden));
+    }
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(reactor.main_window(), Some(a));
+    for (backwards, target) in [(false, c), (true, a), (false, c), (false, a)] {
+        reactor.handle_event(cycle_stack(backwards));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.main_window(), Some(target));
+    }
+    reactor.handle_event(Event::WindowMinimized(c));
+    apps.simulate_until_quiet(&mut reactor);
+    for backwards in [false, true] {
+        reactor.handle_event(cycle_stack(backwards));
+        assert!(apps.requests().is_empty());
+        assert_eq!(reactor.main_window(), Some(a));
+    }
 }
 
 #[test]

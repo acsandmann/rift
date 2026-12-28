@@ -534,7 +534,9 @@ comb1 = "Alt + Shift"
 # - cycle_workspace_windows = { backwards = true|false }
 #   Includes stacked and floating windows. Sorts by app name, then window ID.
 # - cycle_stack_windows = { backwards = true|false }
-#   Wraps within the focused BSP stack by window index, then PID. Defaults to forward.
+#   Wraps by window index, then PID. Skips minimized windows and hidden apps.
+#   Optional forward shortcut for the focused BSP stack:
+#   "Alt + Quote" = { cycle_stack_windows = {} }
 # - ascend / descend
 # - move_focus = "left"|"right"|"up"|"down"
 # - move_node = "left"|"right"|"up"|"down"
