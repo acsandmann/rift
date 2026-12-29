@@ -7,7 +7,7 @@ use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
 use crate::model::WindowStore;
 use crate::model::hidden_window_placement::{HideCorner, ParkingLocation};
-use crate::sys::geometry::CGRectExt;
+use crate::sys::geometry::{CGRectExt, SameAs};
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
 use crate::sys::window_server::{self, WindowServerId};
 
@@ -17,6 +17,8 @@ struct ParkedWindow {
     location: ParkingLocation,
     target: CGRect,
     observed: Option<CGRect>,
+    /// The app left this target visible once and it was written again.
+    retried: bool,
 }
 
 impl ParkedWindow {
@@ -153,15 +155,43 @@ impl ParkingOccluders {
         display.windows = windows
             .into_iter()
             .map(|(id, location, target)| {
-                let observed = previous
-                    .get(&id)
+                let old = previous.get(&id);
+                let observed = old
                     .filter(|old| old.location.corner == location.corner)
                     .and_then(|old| old.observed);
-                (id, ParkedWindow { location, target, observed })
+                // A new target earns its own retry.
+                let retried = old.is_some_and(|old| old.retried && old.target.same_as(target));
+                (id, ParkedWindow {
+                    location,
+                    target,
+                    observed,
+                    retried,
+                })
             })
             .collect();
         display.update_covers(screen, physical);
         self.refresh_backgrounds(store);
+    }
+
+    /// Claims the one retry of a park the app left visible. Only the current
+    /// target qualifies, so a superseded write is never retried.
+    pub(super) fn claim_retry(
+        &mut self,
+        screen: &ScreenInfo,
+        space: SpaceId,
+        id: WindowId,
+        target: CGRect,
+    ) -> bool {
+        let Some(window) = self
+            .displays
+            .get_mut(&(screen.id, space))
+            .and_then(|display| display.windows.get_mut(&id))
+            .filter(|window| !window.retried && window.target.same_as(target))
+        else {
+            return false;
+        };
+        window.retried = true;
+        true
     }
 
     pub(super) fn observe(
@@ -295,6 +325,7 @@ mod tests {
                 location: corner,
                 target,
                 observed: Some(observed),
+                retried: false,
             });
         }
 

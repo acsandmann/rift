@@ -3535,6 +3535,67 @@ fn app_rescue_after_clamped_hide_is_hidden_again() {
     );
 }
 
+/// Parks a window and answers the write with a readback that leaves a strip
+/// of it on screen, as an app that refuses part of the park would.
+fn refuse_park() -> (Apps, Reactor, WindowId, CGRect, CGRect) {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    let wid = WindowId::new(1, 1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let wsid = reactor.test_window_server_id(wid);
+    let workspaces = reactor.test_workspace_ids(space);
+    assert!(reactor.set_test_active_workspace(space, workspaces[1]));
+    assert!(reactor.assign_test_window_to_workspace(space, wid, workspaces[0]));
+    let _ = apps.requests();
+    assert!(reactor.arrange_test(true, None));
+    let write = reactor.window_tx_store.get(&wsid).unwrap();
+    let hidden_target = write.target().unwrap();
+    let _ = apps.requests();
+    let refused = CGRect::new(
+        CGPoint::new(screen.max().x - 300., screen.max().y - 32.),
+        hidden_target.size,
+    );
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        refused,
+        Some(write.txid),
+        Requested(true),
+        Some(MouseState::Up),
+    ));
+    (apps, reactor, wid, hidden_target, refused)
+}
+
+#[test]
+fn park_left_visible_by_the_app_is_written_once_more() {
+    let (mut apps, _reactor, wid, hidden_target, _) = refuse_park();
+    let writes = frame_writes(&mut apps);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, wid);
+    assert!(writes[0].1.same_as(hidden_target), "{writes:?}");
+}
+
+#[test]
+fn park_refused_twice_stays_settled() {
+    let (mut apps, mut reactor, wid, _, refused) = refuse_park();
+    let _ = apps.requests();
+    let wsid = reactor.test_window_server_id(wid);
+    let retry = reactor.window_tx_store.get(&wsid).unwrap().txid;
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        refused,
+        Some(retry),
+        Requested(true),
+        Some(MouseState::Up),
+    ));
+    assert!(apps.requests().is_empty());
+    reactor.arrange_test(true, None);
+    assert!(
+        frame_writes(&mut apps).is_empty(),
+        "a second refusal must not cause a retry loop"
+    );
+}
+
 #[test]
 fn refreshing_hidden_window_does_not_steal_focus_across_displays() {
     for mouse_focus in [true, false] {

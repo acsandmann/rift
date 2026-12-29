@@ -107,6 +107,61 @@ impl Reactor {
         )
     }
 
+    /// Writes a park once more when the app's readback leaves the window
+    /// visible. Some apps accept only part of a park, and a settled readback
+    /// would otherwise keep every later layout from writing the same target. A second refusal stays settled, so an app cannot drive
+    /// a loop.
+    pub(in crate::actor::reactor) fn retry_refused_park(
+        &mut self,
+        changes: &mut Changes,
+        wid: WindowId,
+        frame: CGRect,
+        last_seen: Option<TransactionId>,
+    ) {
+        let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) else {
+            return;
+        };
+        let Some(write) = self.window_tx_store.get(&server) else {
+            return;
+        };
+        let Some(target) = write.target().filter(|_| last_seen == Some(write.txid)) else {
+            return;
+        };
+        let Some(space) = self.hidden_assigned_space_for_server_id(server) else {
+            return;
+        };
+        let Some(screen) = self.space_state.screen_by_space(space) else {
+            return;
+        };
+        let occluders = &self.layout_manager.parking_occluders;
+        // The bounds the layout engine parked against.
+        let parking = crate::model::HiddenWindowPlacement::parking_bounds(
+            occluders.physical_bounds(screen),
+            screen.frame,
+        );
+        let screens = self
+            .space_state
+            .screens
+            .iter()
+            .map(|screen| occluders.physical_bounds(screen))
+            .collect::<Vec<_>>();
+        // AppKit and WindowServer can disagree after AX moves a window beyond a display edge.
+        let frame = crate::sys::window_server::get_window_frame(server).unwrap_or(frame);
+        if crate::model::HiddenWindowPlacement::is_hidden(parking, frame, &screens)
+            || !self.layout_manager.parking_occluders.claim_retry(screen, space, wid, target)
+        {
+            return;
+        }
+        debug!(
+            ?wid,
+            ?frame,
+            ?target,
+            "Parked window left visible; writing it again"
+        );
+        self.window_tx_store.fail(server, write.txid);
+        changes.arrange(Some(space), Presentation::Animated);
+    }
+
     pub(in crate::actor::reactor) fn reconcile_drag_resize(
         &mut self,
         changes: &mut Changes,
