@@ -3224,21 +3224,31 @@ fn workspace_switch_waits_for_focus_verification_before_retrying() {
     assert!(!apps.requests().iter().any(|request| matches!(request, Request::Focus(..))));
 }
 
-fn cross_app_workspace_context() -> (Apps, Reactor, SpaceId, WindowId, WindowId) {
-    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
-    let space = SpaceId::new(1);
-    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
-    let source = WindowId::new(1, 1);
-    let target = WindowId::new(2, 1);
-    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, source.pid, make_windows(1));
-    apps.make_app_and_settle(&mut reactor, target.pid, make_windows(1));
-    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, target));
+fn add_window_on_workspace_1(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    space: SpaceId,
+    pid: i32,
+) -> WindowId {
+    let window = WindowId::new(pid, 1);
+    apps.make_app_and_settle(reactor, pid, make_windows(1));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window));
     reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
         workspace: WorkspaceSelector::Index(1),
         follow: false,
         window_id: None,
     });
-    apps.simulate_until_quiet(&mut reactor);
+    apps.simulate_until_quiet(reactor);
+    window
+}
+
+fn cross_app_workspace_context() -> (Apps, Reactor, SpaceId, WindowId, WindowId) {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let source = WindowId::new(1, 1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, source.pid, make_windows(1));
+    let target = add_window_on_workspace_1(&mut apps, &mut reactor, space, 2);
     reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
     reactor.handle_event(Event::WindowServerFocusChanged(source, space, None));
     apps.simulate_until_quiet(&mut reactor);
@@ -3262,6 +3272,43 @@ fn inconclusive_focus_verification(rx: &mut crate::actor::window_notify::Receive
     Event::FocusVerified(authority.generation, space, None, Instant::now())
 }
 
+fn land_inconclusive_focus(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    verify_rx: &mut crate::actor::window_notify::Receiver,
+    target: WindowId,
+    execution: focus::FocusExecution,
+) -> focus::FocusAuthority {
+    let authority = take_focus_request(apps, target);
+    assert!(authority.try_issue());
+    reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
+    reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
+    reactor.handle_event(Event::FocusExecuted(target, authority.generation, execution));
+    reactor.handle_event(inconclusive_focus_verification(verify_rx));
+    authority
+}
+
+fn activate_app(reactor: &mut Reactor, from: i32, to: i32) {
+    reactor.handle_event(Event::ApplicationGloballyDeactivated(from));
+    reactor.handle_event(Event::ApplicationGloballyActivated(to));
+    reactor.handle_event(Event::ApplicationActivated(to, Quiet::No));
+}
+
+fn issue_superseded_focus(apps: &mut Apps, reactor: &mut Reactor, window: WindowId) {
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(reactor);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    assert!(take_focus_request(apps, window).try_issue());
+    reactor.handle_event(Event::ApplicationGloballyActivated(window.pid));
+}
+
+#[track_caller]
+fn assert_workspace_focus(reactor: &Reactor, space: SpaceId, workspace: u64, selected: WindowId) {
+    let engine = &reactor.layout_manager.layout_engine;
+    assert_eq!(engine.workspaces().active_workspace_idx(space), Some(workspace));
+    assert_eq!(engine.selected_window(space), Some(selected));
+}
+
 #[test]
 fn activation_follows_previous_workspace_after_inconclusive_focus_verification() {
     for retry_finished in [false, true] {
@@ -3269,16 +3316,13 @@ fn activation_follows_previous_workspace_after_inconclusive_focus_verification()
         let (verify_tx, mut verify_rx) = actor::channel();
         reactor.window_notify_tx = Some(verify_tx);
         reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-        let authority = take_focus_request(&mut apps, target);
-        assert!(authority.try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
-        reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
-        reactor.handle_event(Event::FocusExecuted(
+        land_inconclusive_focus(
+            &mut apps,
+            &mut reactor,
+            &mut verify_rx,
             target,
-            authority.generation,
             focus::FocusExecution::NativeOnly,
-        ));
-        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
+        );
 
         let correction = take_focus_request(&mut apps, target);
         if retry_finished {
@@ -3292,15 +3336,19 @@ fn activation_follows_previous_workspace_after_inconclusive_focus_verification()
         }
         assert!(correction.is_current());
         assert_eq!(reactor.main_window(), Some(target));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(target)
-        );
+        assert_workspace_focus(&reactor, space, 1, target);
 
         let sampled_at = Instant::now();
         // An external activation need not be preceded by a click or Cmd+Tab.
+        // Global activation revokes any queued retry before AX resolves, while
+        // workspace switching still waits for ApplicationActivated.
         reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
         reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
+        assert!(
+            !correction.try_issue(),
+            "global activation must revoke a queued retry before the AX reply"
+        );
+        assert_workspace_focus(&reactor, space, 1, target);
         reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
         if retry_finished {
             // A verification in flight for the old workspace may arrive late.
@@ -3312,13 +3360,7 @@ fn activation_follows_previous_workspace_after_inconclusive_focus_verification()
             ));
         }
         assert_eq!(reactor.main_window(), Some(source));
-        let engine = &reactor.layout_manager.layout_engine;
-        assert_eq!(engine.workspaces().active_workspace_idx(space), Some(0));
-        assert_eq!(engine.selected_window(space), Some(source));
-        assert!(
-            !correction.try_issue(),
-            "a queued retry must not steal focus back"
-        );
+        assert_workspace_focus(&reactor, space, 0, source);
     }
 }
 
@@ -3336,11 +3378,7 @@ fn activation_during_workspace_focus_respects_handoff_and_auto_switch_guards() {
         if guard == "superseded" {
             // Issue a native focus on the source, then switch away before its
             // app thread resolves the activation.
-            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-            apps.simulate_until_quiet(&mut reactor);
-            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
-            assert!(take_focus_request(&mut apps, source).try_issue());
-            reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
+            issue_superseded_focus(&mut apps, &mut reactor, source);
         }
         reactor.config.settings.auto_switch_workspace_on_activation = guard != "disabled";
         let (verify_tx, _verify_rx) = actor::channel();
@@ -3371,21 +3409,15 @@ fn activation_during_workspace_focus_respects_handoff_and_auto_switch_guards() {
         if guard == "wake" {
             reactor.suppress_auto_workspace_switch_until_input = true;
         }
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
+        activate_app(&mut reactor, target.pid, source.pid);
         let keeps_intent = matches!(guard, "unresolved" | "superseded" | "overview" | "wake");
         let switches = guard == "none";
         assert_eq!(authority.is_current(), keeps_intent, "{guard}");
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(u64::from(!switches)),
-            "{guard}"
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(if switches { source } else { target }),
-            "{guard}"
+        assert_workspace_focus(
+            &reactor,
+            space,
+            u64::from(!switches),
+            if switches { source } else { target },
         );
     }
 }
@@ -3395,56 +3427,31 @@ fn activation_supersedes_landed_focus_across_same_workspace_non_switch_and_missi
     // Same active workspace, different app: cancel queued retry and update selection.
     {
         let (mut apps, mut reactor, space, _source, target) = cross_app_workspace_context();
-        let peer = WindowId::new(3, 1);
-        apps.make_app_and_settle(&mut reactor, peer.pid, make_windows(1));
-        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, peer));
-        reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
-            workspace: WorkspaceSelector::Index(1),
-            follow: false,
-            window_id: None,
-        });
-        apps.simulate_until_quiet(&mut reactor);
-
+        let peer = add_window_on_workspace_1(&mut apps, &mut reactor, space, 3);
         let (verify_tx, mut verify_rx) = actor::channel();
         reactor.window_notify_tx = Some(verify_tx);
         reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
         let destination = reactor.layout_manager.layout_engine.selected_window(space).unwrap();
         let other = if destination == target { peer } else { target };
-        let authority = take_focus_request(&mut apps, destination);
-        assert!(authority.try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(destination.pid));
-        reactor.handle_event(Event::ApplicationActivated(destination.pid, Quiet::No));
-        reactor.handle_event(Event::FocusExecuted(
+        land_inconclusive_focus(
+            &mut apps,
+            &mut reactor,
+            &mut verify_rx,
             destination,
-            authority.generation,
             focus::FocusExecution::NativeOnly,
-        ));
-        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
+        );
         let correction = take_focus_request(&mut apps, destination);
 
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(destination.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(other.pid));
-        reactor.handle_event(Event::ApplicationActivated(other.pid, Quiet::No));
+        activate_app(&mut reactor, destination.pid, other.pid);
         assert!(!correction.try_issue());
         assert_eq!(reactor.main_window(), Some(other));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(other)
-        );
+        assert_workspace_focus(&reactor, space, 1, other);
     }
 
     // Non-workspace focus (native_first == false) still yields once landed.
     {
         let (mut apps, mut reactor, space, source, _target) = cross_app_workspace_context();
-        let peer = WindowId::new(3, 1);
-        apps.make_app_and_settle(&mut reactor, peer.pid, make_windows(1));
-        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, peer));
-        reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
-            workspace: WorkspaceSelector::Index(1),
-            follow: false,
-            window_id: None,
-        });
-        apps.simulate_until_quiet(&mut reactor);
+        add_window_on_workspace_1(&mut apps, &mut reactor, space, 3);
         reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
         apps.simulate_until_quiet(&mut reactor);
 
@@ -3454,29 +3461,17 @@ fn activation_supersedes_landed_focus_across_same_workspace_non_switch_and_missi
         reactor.handle_test_layout_command(LayoutCommand::NextWindow);
         let focused = reactor.layout_manager.layout_engine.selected_window(space).unwrap();
         assert_ne!(focused, before);
-        let authority = take_focus_request(&mut apps, focused);
-        assert!(authority.try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(focused.pid));
-        reactor.handle_event(Event::ApplicationActivated(focused.pid, Quiet::No));
-        reactor.handle_event(Event::FocusExecuted(
+        let authority = land_inconclusive_focus(
+            &mut apps,
+            &mut reactor,
+            &mut verify_rx,
             focused,
-            authority.generation,
             focus::FocusExecution::Issued,
-        ));
-        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
+        );
 
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(focused.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
+        activate_app(&mut reactor, focused.pid, source.pid);
         assert!(!authority.is_current());
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(0)
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(source)
-        );
+        assert_workspace_focus(&reactor, space, 0, source);
     }
 
     // Destination already frontmost (same-app workspace switch) yields once executed.
@@ -3484,9 +3479,8 @@ fn activation_supersedes_landed_focus_across_same_workspace_non_switch_and_missi
         let (mut apps, mut reactor) = test_context_with_workspace_count(2);
         let space = SpaceId::new(1);
         let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
-        let app1_w1 = WindowId::new(1, 1);
-        let app1_w2 = WindowId::new(1, 2);
-        let other = WindowId::new(2, 1);
+        let (app1_w1, app1_w2, other) =
+            (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1));
         apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
         apps.make_app_and_settle(&mut reactor, other.pid, make_windows(1));
         reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
@@ -3512,18 +3506,9 @@ fn activation_supersedes_landed_focus_across_same_workspace_non_switch_and_missi
         reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
         let correction = take_focus_request(&mut apps, app1_w2);
 
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(app1_w2.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(other.pid));
-        reactor.handle_event(Event::ApplicationActivated(other.pid, Quiet::No));
+        activate_app(&mut reactor, app1_w2.pid, other.pid);
         assert!(!correction.try_issue());
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(0)
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(other)
-        );
+        assert_workspace_focus(&reactor, space, 0, other);
     }
 
     // Missing AXMainWindow on the destination app still lets a later activation supersede it.
@@ -3545,18 +3530,9 @@ fn activation_supersedes_landed_focus_across_same_workspace_non_switch_and_missi
         reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
         let correction = take_focus_request(&mut apps, target);
 
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
+        activate_app(&mut reactor, target.pid, source.pid);
         assert!(!correction.try_issue());
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(0)
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(source)
-        );
+        assert_workspace_focus(&reactor, space, 0, source);
     }
 }
 
@@ -3569,17 +3545,13 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
         let (verify_tx, mut verify_rx) = actor::channel();
         reactor.window_notify_tx = Some(verify_tx);
         reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-        let authority = take_focus_request(&mut apps, target);
-        assert!(authority.try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
-        reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
-        reactor.handle_event(Event::FocusExecuted(
+        land_inconclusive_focus(
+            &mut apps,
+            &mut reactor,
+            &mut verify_rx,
             target,
-            authority.generation,
             focus::FocusExecution::NativeOnly,
-        ));
-        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
-
+        );
         let correction = take_focus_request(&mut apps, target);
         assert!(correction.try_issue());
         if !in_flight_retry {
@@ -3592,13 +3564,8 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
         }
 
         // External activation returns to workspace 0 (cancelling target's intent).
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(0)
-        );
+        activate_app(&mut reactor, target.pid, source.pid);
+        assert_workspace_focus(&reactor, space, 0, source);
         let return_authority = take_focus_request(&mut apps, source);
         assert!(return_authority.try_issue());
         reactor.handle_event(Event::FocusExecuted(
@@ -3609,34 +3576,19 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
         reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
 
         // Now target activates again while source's auto-switch intent is pending.
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(source.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
-        reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(u64::from(!in_flight_retry)),
-            "in_flight_retry={in_flight_retry}"
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(if in_flight_retry { source } else { target }),
-            "in_flight_retry={in_flight_retry}"
+        activate_app(&mut reactor, source.pid, target.pid);
+        assert_workspace_focus(
+            &reactor,
+            space,
+            u64::from(!in_flight_retry),
+            if in_flight_retry { source } else { target },
         );
     }
 
     // Stacking (AXRaise only) must not block a subsequent activation of the stacked app.
     {
         let (mut apps, mut reactor, space, _source, target) = cross_app_workspace_context();
-        let peer = WindowId::new(3, 1);
-        apps.make_app_and_settle(&mut reactor, peer.pid, make_windows(1));
-        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, peer));
-        reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
-            workspace: WorkspaceSelector::Index(1),
-            follow: false,
-            window_id: None,
-        });
-        apps.simulate_until_quiet(&mut reactor);
-
+        let peer = add_window_on_workspace_1(&mut apps, &mut reactor, space, 3);
         let (verify_tx, mut verify_rx) = actor::channel();
         reactor.window_notify_tx = Some(verify_tx);
         reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
@@ -3655,25 +3607,16 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
         assert!(stack_authority.try_issue());
         reactor.handle_event(Event::StackFinished(stack_authority.generation));
 
-        let authority = take_focus_request(&mut apps, target);
-        assert!(authority.try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
-        reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
-        reactor.handle_event(Event::FocusExecuted(
+        let authority = land_inconclusive_focus(
+            &mut apps,
+            &mut reactor,
+            &mut verify_rx,
             target,
-            authority.generation,
             focus::FocusExecution::Issued,
-        ));
-        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
-
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(peer.pid));
-        reactor.handle_event(Event::ApplicationActivated(peer.pid, Quiet::No));
-        assert!(!authority.is_current());
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(peer)
         );
+        activate_app(&mut reactor, target.pid, peer.pid);
+        assert!(!authority.is_current());
+        assert_workspace_focus(&reactor, space, 1, peer);
     }
 
     // Even after the replacement intent converges (focus.latest == None), a
@@ -3681,12 +3624,7 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
     // until FocusInput clears superseded history.
     {
         let (mut apps, mut reactor, space, source, target) = cross_app_workspace_context();
-        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-        apps.simulate_until_quiet(&mut reactor);
-        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
-        assert!(take_focus_request(&mut apps, source).try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-
+        issue_superseded_focus(&mut apps, &mut reactor, source);
         let (verify_tx, mut verify_rx) = actor::channel();
         reactor.window_notify_tx = Some(verify_tx);
         reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
@@ -3710,77 +3648,17 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
         ));
         assert!(reactor.focus.pending().is_none());
 
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(1)
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(target)
-        );
+        activate_app(&mut reactor, target.pid, source.pid);
+        assert_workspace_focus(&reactor, space, 1, target);
 
         reactor.handle_event(Event::FocusInput);
         reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(0)
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(source)
-        );
+        assert_workspace_focus(&reactor, space, 0, source);
     }
 }
 
 #[test]
-fn global_activation_cancels_landed_focus_before_ax_reply_and_for_untracked_apps() {
-    // Tracked app: queued correction is revoked on global activation before the
-    // app thread resolves AX, while workspace switching still waits for AX.
-    {
-        let (mut apps, mut reactor, space, source, target) = cross_app_workspace_context();
-        let (verify_tx, mut verify_rx) = actor::channel();
-        reactor.window_notify_tx = Some(verify_tx);
-        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-        let authority = take_focus_request(&mut apps, target);
-        assert!(authority.try_issue());
-        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
-        reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
-        reactor.handle_event(Event::FocusExecuted(
-            target,
-            authority.generation,
-            focus::FocusExecution::NativeOnly,
-        ));
-        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
-        let correction = take_focus_request(&mut apps, target);
-
-        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
-        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-        assert!(
-            !correction.try_issue(),
-            "global activation must revoke a queued retry before the AX reply"
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(1),
-            "workspace switch must still wait for resolved ApplicationActivated"
-        );
-
-        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(0)
-        );
-        assert_eq!(
-            reactor.layout_manager.layout_engine.selected_window(space),
-            Some(source)
-        );
-    }
-
-    // Untracked launcher cancels only landed focus; after cancellation, an
-    // earlier in-flight revoked write stays blocked while a clean pick switches.
+fn untracked_app_activation_cancels_landed_focus_without_dropping_superseded_guard() {
     let launcher_pid = 99;
     for landed in [false, true] {
         let (mut apps, mut reactor, space, source, target) = cross_app_workspace_context();
@@ -3788,11 +3666,7 @@ fn global_activation_cancels_landed_focus_before_ax_reply_and_for_untracked_apps
         apps.make_app_and_settle(&mut reactor, stale.pid, make_windows(1));
         if landed {
             reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, stale));
-            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
-            apps.simulate_until_quiet(&mut reactor);
-            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
-            assert!(take_focus_request(&mut apps, stale).try_issue());
-            reactor.handle_event(Event::ApplicationGloballyActivated(stale.pid));
+            issue_superseded_focus(&mut apps, &mut reactor, stale);
         }
 
         let (verify_tx, mut verify_rx) = actor::channel();
@@ -3817,37 +3691,19 @@ fn global_activation_cancels_landed_focus_before_ax_reply_and_for_untracked_apps
         reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
         reactor.handle_event(Event::ApplicationGloballyActivated(launcher_pid));
         assert_eq!(active_authority.is_current(), !landed, "landed={landed}");
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-            Some(1),
-            "landed={landed}"
-        );
+        assert_workspace_focus(&reactor, space, 1, target);
 
         if landed {
             assert!(!active_authority.try_issue());
             assert!(reactor.focus.pending().is_none());
 
             // Delayed activation from the earlier revoked write stays blocked.
-            reactor.handle_event(Event::ApplicationGloballyDeactivated(launcher_pid));
-            reactor.handle_event(Event::ApplicationGloballyActivated(stale.pid));
-            reactor.handle_event(Event::ApplicationActivated(stale.pid, Quiet::No));
-            assert_eq!(
-                reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-                Some(1)
-            );
+            activate_app(&mut reactor, launcher_pid, stale.pid);
+            assert_workspace_focus(&reactor, space, 1, target);
 
             // Picking an unrelated app from the launcher still follows it.
-            reactor.handle_event(Event::ApplicationGloballyDeactivated(stale.pid));
-            reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
-            reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
-            assert_eq!(
-                reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
-                Some(0)
-            );
-            assert_eq!(
-                reactor.layout_manager.layout_engine.selected_window(space),
-                Some(source)
-            );
+            activate_app(&mut reactor, stale.pid, source.pid);
+            assert_workspace_focus(&reactor, space, 0, source);
         }
     }
 }
