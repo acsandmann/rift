@@ -1016,6 +1016,33 @@ fn reconcile_frame(
     Ok(frame)
 }
 
+/// The outcome of a frame write fenced by a topology authority.
+#[derive(Debug, PartialEq)]
+enum AuthorizedWrite {
+    /// Every setter ran under the authority, so the readback acknowledges the write.
+    Completed(CGRect),
+    /// The authority was revoked during the write. Fenced setters are skipped
+    /// without error, so the readback may hold only part of the write and must
+    /// not settle it: the next arrange under the new topology rewrites it.
+    Revoked(CGRect),
+}
+
+fn reconcile_authorized_frame<T: FrameTarget>(
+    elem: &AuthorizedFrameTarget<'_, T>,
+    hint: CGRect,
+    target: CGRect,
+    mode: FrameMode,
+    before_write: impl FnMut(),
+) -> Result<AuthorizedWrite, AxError> {
+    let frame = reconcile_frame(elem, hint, target, mode, before_write)?;
+    // Revocation never reverts, so any fenced setter leaves the authority stale here.
+    Ok(if elem.authority.is_current() {
+        AuthorizedWrite::Completed(frame)
+    } else {
+        AuthorizedWrite::Revoked(frame)
+    })
+}
+
 /// Writes a high-frequency interactive frame without AX readback.
 ///
 /// Tiling transitions (`Ordinary`) move before resizing on grows and resize
@@ -1821,7 +1848,7 @@ impl State {
 
                     // The acknowledgment always carries observed geometry.
                     let result = trace("set_frame", &elem, || {
-                        reconcile_frame(
+                        reconcile_authorized_frame(
                             &AuthorizedFrameTarget {
                                 target: &elem,
                                 authority: &authority,
@@ -1834,7 +1861,12 @@ impl State {
                         )
                     });
                     let frame = match self.handle_frame_result(wid, txid, result) {
-                        Ok(Some(frame)) => frame,
+                        Ok(Some(AuthorizedWrite::Completed(frame))) => frame,
+                        Ok(Some(AuthorizedWrite::Revoked(frame))) => {
+                            self.window_mut(wid)?.last_known_frame = frame;
+                            self.send_event(Event::WindowFrameWriteFailed(wid, txid));
+                            continue;
+                        }
                         Ok(None) => continue,
                         Err(error) => {
                             warn!(?wid, ?error, "Failed to reconcile frame");
@@ -2755,12 +2787,12 @@ impl State {
         false
     }
 
-    fn handle_frame_result(
+    fn handle_frame_result<T>(
         &mut self,
         wid: WindowId,
         txid: TransactionId,
-        result: Result<CGRect, AxError>,
-    ) -> Result<Option<CGRect>, AxError> {
+        result: Result<T, AxError>,
+    ) -> Result<Option<T>, AxError> {
         if result.is_err() {
             self.send_event(Event::WindowFrameWriteFailed(wid, txid));
         }
@@ -3410,6 +3442,129 @@ mod frame_tests {
             let mut delivered = false;
             queue.drain_with(|_, _, _, _, _, _, _| delivered = true);
             assert_eq!(delivered, expected, "old presenters cannot mint fresh authority");
+        }
+    }
+
+    /// Revokes the topology once the app has applied a position, as a session
+    /// lock does when it lands between two setters of one write.
+    struct RevokeAfterPosition<'a> {
+        window: &'a FakeWindow,
+        guard: &'a crate::actor::spaces::TopologyGuard,
+    }
+
+    impl FrameTarget for RevokeAfterPosition<'_> {
+        fn frame(&self) -> Result<CGRect, AxError> { self.window.frame() }
+
+        fn set_position(&self, origin: CGPoint) -> Result<(), AxError> {
+            let result = self.window.set_position(origin);
+            self.guard.invalidate_for_tests(1);
+            result
+        }
+
+        fn set_size(&self, size: CGSize) -> Result<(), AxError> { self.window.set_size(size) }
+    }
+
+    fn current_authority(guard: &crate::actor::spaces::TopologyGuard) -> FrameAuthority {
+        FrameAuthority(Some((guard.clone(), guard.invalidated_revision())), None, None)
+    }
+
+    #[test]
+    fn revocation_between_setters_reports_the_partial_write_as_revoked() {
+        let strip = rect(1400., 0., 40., 900.);
+        let screen = rect(0., 0., 1440., 900.);
+        let window = FakeWindow {
+            frame: Cell::new(strip),
+            ..Default::default()
+        };
+        let guard = crate::actor::spaces::TopologyGuard::default();
+        let authority = current_authority(&guard);
+        let revoking = RevokeAfterPosition { window: &window, guard: &guard };
+        let fenced = AuthorizedFrameTarget {
+            target: &revoking,
+            authority: &authority,
+            wsid: None,
+        };
+        let moved_only = rect(0., 0., 40., 900.);
+        assert_eq!(
+            reconcile_authorized_frame(&fenced, strip, screen, FrameMode::Full, || {}).unwrap(),
+            AuthorizedWrite::Revoked(moved_only),
+            "a grow that only moved must not be acknowledged as settled"
+        );
+        assert_eq!(*window.calls.borrow(), ["position", "frame"]);
+
+        let authority = current_authority(&guard);
+        let retry = AuthorizedFrameTarget {
+            target: &window,
+            authority: &authority,
+            wsid: None,
+        };
+        assert_eq!(
+            reconcile_authorized_frame(&retry, moved_only, screen, FrameMode::Full, || {}).unwrap(),
+            AuthorizedWrite::Completed(screen)
+        );
+        assert_eq!(window.frame.get(), screen);
+    }
+
+    #[test]
+    fn revocation_before_the_first_setter_reports_the_unwritten_frame_as_revoked() {
+        let strip = rect(1400., 0., 40., 900.);
+        let screen = rect(0., 0., 1440., 900.);
+        let window = FakeWindow {
+            frame: Cell::new(strip),
+            ..Default::default()
+        };
+        let guard = crate::actor::spaces::TopologyGuard::default();
+        let authority = current_authority(&guard);
+        let fenced = AuthorizedFrameTarget {
+            target: &window,
+            authority: &authority,
+            wsid: None,
+        };
+        assert_eq!(
+            reconcile_authorized_frame(&fenced, strip, screen, FrameMode::Full, || {
+                guard.invalidate_for_tests(1)
+            })
+            .unwrap(),
+            AuthorizedWrite::Revoked(strip)
+        );
+        assert_eq!(*window.calls.borrow(), ["frame"]);
+
+        let authority = current_authority(&guard);
+        let retry = AuthorizedFrameTarget {
+            target: &window,
+            authority: &authority,
+            wsid: None,
+        };
+        assert_eq!(
+            reconcile_authorized_frame(&retry, strip, screen, FrameMode::Full, || {}).unwrap(),
+            AuthorizedWrite::Completed(screen)
+        );
+        assert_eq!(window.frame.get(), screen);
+    }
+
+    #[test]
+    fn current_authority_acknowledges_the_observed_frame() {
+        let strip = rect(1400., 0., 40., 900.);
+        let screen = rect(0., 0., 1440., 900.);
+        let guard = crate::actor::spaces::TopologyGuard::default();
+        let authority = current_authority(&guard);
+        for size_step in [0., 7.] {
+            let window = FakeWindow {
+                frame: Cell::new(strip),
+                size_step,
+                ..Default::default()
+            };
+            let target = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+                wsid: None,
+            };
+            assert_eq!(
+                reconcile_authorized_frame(&target, strip, screen, FrameMode::Full, || {}).unwrap(),
+                AuthorizedWrite::Completed(window.frame.get())
+            );
+            assert_eq!(window.frame.get().origin, screen.origin);
+            assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
         }
     }
 

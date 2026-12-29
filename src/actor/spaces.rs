@@ -56,6 +56,9 @@ impl TopologyGuard {
     pub fn invalidated_revision(&self) -> u64 { self.0.load(Ordering::Acquire) }
 
     fn invalidate(&self, revision: u64) { self.0.store(revision, Ordering::Release); }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_for_tests(&self, revision: u64) { self.invalidate(revision) }
 }
 
 #[derive(Debug, Clone)]
