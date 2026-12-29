@@ -118,6 +118,12 @@ struct Stacking {
     current: Vec<WindowId>,
 }
 
+struct SupersededFocus {
+    window: WindowId,
+    until: Instant,
+    pending_activation: bool,
+}
+
 #[derive(Default)]
 pub(super) struct FocusState {
     latest: Option<FocusIntent>,
@@ -127,22 +133,36 @@ pub(super) struct FocusState {
     warp: Option<FocusAuthority>,
     // Only issued operations can have late native effects. Keep a bounded
     // history while another intent is pending. Native events have no request ID.
-    superseded: VecDeque<(WindowId, Instant)>,
+    superseded: VecDeque<SupersededFocus>,
 }
 
 impl FocusState {
-    fn remember(&mut self, window: WindowId, deadline: Instant) {
+    fn remember(&mut self, window: WindowId, until: Instant, pending_activation: bool) {
         if self.superseded.len() == 8 {
             self.superseded.pop_front();
         }
-        self.superseded.push_back((window, deadline));
+        self.superseded.push_back(SupersededFocus {
+            window,
+            until,
+            pending_activation,
+        });
+    }
+
+    fn has_superseded_activation(&self, pid: i32, now: Instant) -> bool {
+        self.superseded
+            .iter()
+            .any(|entry| entry.pending_activation && entry.window.pid == pid && now < entry.until)
     }
 
     fn cancel(&mut self) {
         if let Some(intent) = self.latest.take()
             && intent.authority.revoke()
         {
-            self.remember(intent.window, intent.authority.deadline);
+            self.remember(
+                intent.window,
+                intent.authority.deadline,
+                intent.execution.is_none() || intent.activation_pending,
+            );
         }
         if let Some(warp) = self.warp.take() {
             warp.revoke();
@@ -151,7 +171,7 @@ impl FocusState {
             && stack.authority.revoke()
         {
             for window in stack.current {
-                self.remember(window, stack.authority.deadline);
+                self.remember(window, stack.authority.deadline, false);
             }
         }
     }
@@ -276,7 +296,7 @@ impl Reactor {
         self.focus_space(window).is_some_and(|space| {
             self.main_window_tracker.is_globally_frontmost(window.pid)
                 && self.main_window_tracker.native_focus_at(window, Some(space))
-                && self.focus.superseded.iter().all(|(_, until)| *until <= now)
+                && self.focus.superseded.iter().all(|entry| entry.until <= now)
                 && !self.layout_manager.layout_engine.has_other_active_floating_window(
                     &self.windows,
                     space,
@@ -294,7 +314,7 @@ impl Reactor {
         if stack.authority.issued() {
             let deadline = stack.authority.deadline + FOCUS_LIFETIME;
             for window in std::mem::take(&mut stack.current) {
-                self.focus.remember(window, deadline);
+                self.focus.remember(window, deadline, false);
             }
         }
         let stack = self.focus.stacking.as_mut().unwrap();
@@ -321,7 +341,7 @@ impl Reactor {
         let window = intent.window;
         let mode = if !intent.force_raise
             && !intent.awaiting_activation
-            && self.focus.superseded.iter().all(|(_, until)| *until <= Instant::now())
+            && self.focus.superseded.iter().all(|entry| entry.until <= Instant::now())
             && self.main_window_tracker.native_focus_at(window, intent.space)
         {
             FocusMode::AlreadyFocused
@@ -473,11 +493,7 @@ impl Reactor {
             && !self.suppress_auto_workspace_switch_until_input
             && self.workspace_switch_manager.active_workspace_switch.is_none()
             && !self.workspace_switch_manager.manual_switch_in_progress()
-            && !self
-                .focus
-                .superseded
-                .iter()
-                .any(|(old, until)| old.pid == pid && Instant::now() < *until)
+            && !self.focus.has_superseded_activation(pid, Instant::now())
     }
 
     pub(super) fn accept_resolved_activation(
@@ -486,7 +502,7 @@ impl Reactor {
         window: Option<WindowId>,
     ) -> bool {
         let Some(intent) = &mut self.focus.latest else {
-            return true;
+            return !self.focus.has_superseded_activation(pid, Instant::now());
         };
         if intent.window.pid == pid && intent.awaiting_activation {
             intent.awaiting_activation = false;
@@ -633,7 +649,7 @@ impl Reactor {
                             .focus
                             .superseded
                             .iter()
-                            .any(|(old, until)| *old == window && Instant::now() < *until)
+                            .any(|entry| entry.window == window && Instant::now() < entry.until)
                 }))
         {
             trace!(target = ?intent.window, ?observed, "Correcting native focus underneath the current presentation");
