@@ -839,7 +839,7 @@ impl Input {
         if configure_gestures {
             self.gesture_control.configure(
                 state.gesture_settings,
-                state.event_processing_enabled,
+                state.event_processing_enabled && !state.layout_mode_by_space.is_empty(),
                 state
                     .screen_spaces
                     .iter()

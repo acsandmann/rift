@@ -899,6 +899,15 @@ fn gesture_routes_exclude_disabled_displays_and_clear_when_all_are_disabled() {
     let initial = input_rx.try_recv().unwrap().1;
     assert!(matches!(initial, input::Request::LayoutModesChanged(modes) if modes.len() == 2));
 
+    for (event, count) in
+        [(Event::MissionControlNativeEntered, 0), (Event::MissionControlNativeExited, 2)]
+    {
+        reactor.handle_event(event);
+        assert!(drain_rx(&mut input_rx).any(|request| {
+            matches!(request, input::Request::LayoutModesChanged(modes) if modes.len() == count)
+        }));
+    }
+
     for (space, expected) in [
         (left_space, vec![right_space]),
         (right_space, vec![]),

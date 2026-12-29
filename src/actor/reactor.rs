@@ -5965,7 +5965,7 @@ impl Reactor {
 
             // Native visibility does not imply Rift management is enabled. Do
             // not let input claim gestures that the reactor will reject.
-            if !self.is_space_active(space) {
+            if !self.gesture_space_active(space) {
                 continue;
             }
 
@@ -6013,6 +6013,7 @@ impl Reactor {
             self.layout_manager.parking_occluders.hide();
         }
         self.mission_control_state = new_state;
+        self.update_event_tap_layout_mode();
         self.update_focus_follows_mouse_state();
     }
 
