@@ -10,6 +10,7 @@ use objc2_app_kit::{
     NSAccessibility, NSApplication, NSButton, NSControl, NSImageView, NSPopUpButton, NSScrollView,
     NSScrollerStyle, NSSegmentedControl, NSSlider, NSSwitch, NSTableView, NSView,
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::sys::updates::{Progress, Release};
@@ -87,12 +88,42 @@ fn tile(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
 /// Choose `index` in a native popup as a click would.
 fn choose(popup: &NSPopUpButton, index: isize) {
     popup.selectItemAtIndex(index);
-    let control: &NSControl = popup;
+    click(popup);
+}
+
+/// Send a control’s action, as a click would. Never scrolls it into view.
+fn click(control: &NSControl) {
     assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+}
+
+/// Whether a visible label reads `text`.
+fn shows(view: &NSView, text: &str) -> bool {
+    find_where(view, &|field: &objc2_app_kit::NSTextField| {
+        field.stringValue().to_string() == text && !field.isHiddenOrHasHiddenAncestor()
+    })
+    .is_some()
+}
+
+fn select_row(table: &NSTableView, row: usize) {
+    let row = objc2_foundation::NSIndexSet::indexSetWithIndex(row);
+    table.selectRowIndexes_byExtendingSelection(&row, false);
+}
+
+fn open_settings(ui: Ui, source: ConfigSource) -> (Settings, UnboundedReceiver<Request>) {
+    let (requests, pending) = tokio::sync::mpsc::unbounded_channel();
+    let path = "/tmp/native-settings-test.toml".into();
+    let settings = Settings::new(ui, source, path, vec![], vec![], requests, || {});
+    (settings, pending)
 }
 
 fn root_window(settings: &Settings) -> Retained<NSView> {
     settings.window.ns_window().contentView().unwrap()
+}
+
+/// The content of the sheet open over the Settings window.
+fn sheet_view(settings: &Settings) -> Retained<NSView> {
+    let sheet = settings.model().sheet.borrow();
+    sheet.as_ref().unwrap().ns_window().contentView().unwrap()
 }
 
 fn editable(view: &NSView) -> Option<Retained<objc2_app_kit::NSTextField>> {
@@ -147,19 +178,10 @@ pub fn run_overview(ui: Ui) {
     let none = objc2_app_kit::NSEventModifierFlags::empty();
     use crate::common::config::OverviewCommand;
 
-    let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
     let mut source = source();
     source.settings.ui.mission_control.enabled = true;
     source.settings.ui.mission_control.fade_enabled = true;
-    let settings = Settings::new(
-        ui,
-        source.clone(),
-        "/tmp/native-settings-test.toml".into(),
-        vec![],
-        vec![],
-        requests,
-        || {},
-    );
+    let (settings, mut pending) = open_settings(ui, source.clone());
     let capturing = Rc::new(Cell::new(false));
     let lease = capturing.clone();
     settings.set_shortcut_capture(move |recording| {
@@ -169,11 +191,7 @@ pub fn run_overview(ui: Ui) {
     settings.router.navigate(Category::Overview);
     let root = root_window(&settings);
     let button = |label| named::<NSButton>(&root, label).expect(label);
-    let click = |control: &NSControl| {
-        assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
-    };
-    let apply = |source: &mut ConfigSource,
-                 pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
+    let apply = |source: &mut ConfigSource, pending: &mut UnboundedReceiver<Request>| {
         let finish = apply_edit(pending.try_recv().unwrap(), source);
         settings.synchronize(source.clone());
         finish(Ok(()));
@@ -234,20 +252,11 @@ pub fn run_overview(ui: Ui) {
 }
 
 pub fn run(ui: Ui) {
-    let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
     let (model, host) = autoreleasepool(|_| {
         let mut source = source();
         source.settings.layout.base.window_insertion_point =
             Some(crate::common::config::WindowInsertionPoint::NextToSelection);
-        let settings = Settings::new(
-            ui,
-            source,
-            "/tmp/native-settings-test.toml".into(),
-            vec![],
-            vec![],
-            requests,
-            || {},
-        );
+        let (settings, mut pending) = open_settings(ui, source);
         // An acknowledged source is stale while either of these edits is outstanding.
         // A quick return to the original value must still reach the session queue.
         let builder = FormBuilder::new(ui, settings.model());
@@ -302,10 +311,7 @@ pub fn run(ui: Ui) {
         );
         change_text(&search, "");
         let sidebar = named::<NSTableView>(&root, "Settings categories").unwrap();
-        sidebar.selectRowIndexes_byExtendingSelection(
-            &objc2_foundation::NSIndexSet::indexSetWithIndex(navigation_row(&sidebar, "Layouts")),
-            false,
-        );
+        select_row(&sidebar, navigation_row(&sidebar, "Layouts"));
         let toolbar = settings.window.toolbar().ns_toolbar();
         let items = toolbar.items();
         let arrows_index = items
@@ -359,10 +365,7 @@ pub fn run(ui: Ui) {
             Category::General,
             "history ends at the initial page"
         );
-        sidebar.selectRowIndexes_byExtendingSelection(
-            &objc2_foundation::NSIndexSet::indexSetWithIndex(navigation_row(&sidebar, "Keyboard")),
-            false,
-        );
+        select_row(&sidebar, navigation_row(&sidebar, "Keyboard"));
         assert_eq!(settings.router.current(), Category::Keyboard);
         assert!(
             !forward.isEnabled(),
@@ -370,10 +373,7 @@ pub fn run(ui: Ui) {
         );
         press(&back);
         assert_eq!(settings.router.current(), Category::General);
-        sidebar.selectRowIndexes_byExtendingSelection(
-            &objc2_foundation::NSIndexSet::indexSetWithIndex(navigation_row(&sidebar, "General")),
-            false,
-        );
+        select_row(&sidebar, navigation_row(&sidebar, "General"));
         drop(sidebar);
 
         settings.router.navigate(Category::Keyboard);
@@ -645,7 +645,7 @@ pub fn run(ui: Ui) {
             let original_state = toggle.state();
             let pending_state = if original_state == 0 { 1 } else { 0 };
             toggle.setState(pending_state);
-            assert!(unsafe { toggle.sendAction_to(toggle.action(), toggle.target().as_deref()) });
+            click(&toggle);
             let request = pending.try_recv().expect("native assignment is queued");
             let mut unrelated = before.clone();
             unrelated.settings.animate = !unrelated.settings.animate;
@@ -785,11 +785,8 @@ pub fn run(ui: Ui) {
             let page = editors::workspaces(ui, &settings.router.model);
             page.synchronize(&settings.router.model);
             let table = find::<NSTableView>(page.view.ns_view()).unwrap();
-            table.selectRowIndexes_byExtendingSelection(
-                &objc2_foundation::NSIndexSet::indexSetWithIndex(0),
-                false,
-            );
-            assert!(unsafe { table.sendAction_to(table.action(), table.target().as_deref()) });
+            select_row(&table, 0);
+            click(&table);
             assert!(
                 settings.router.model.sheet.borrow().is_some(),
                 "first click opens a workspace sheet"
@@ -839,7 +836,7 @@ pub fn run(ui: Ui) {
             let slider = find::<NSSlider>(page.view.ns_view()).unwrap();
             assert!(slider.allowsTickMarkValuesOnly(), "counts use a stepped slider");
             slider.setDoubleValue(3.4);
-            assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
+            click(&slider);
             assert_eq!(
                 draft.source.borrow().settings.layout.master_stack.master_count,
                 3
@@ -890,7 +887,7 @@ pub fn run(ui: Ui) {
             page.synchronize(&draft);
             let slider = find::<NSSlider>(page.view.ns_view()).unwrap();
             slider.setDoubleValue(100.0);
-            assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
+            click(&slider);
             assert!(
                 (draft.source.borrow().settings.layout.scrolling.min_column_width_ratio - 0.373456)
                     .abs()
@@ -902,7 +899,7 @@ pub fn run(ui: Ui) {
             draft.replace_source(source);
             page.synchronize(&draft);
             slider.setDoubleValue(75.0);
-            assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
+            click(&slider);
             assert_eq!(
                 draft.source.borrow().settings.layout.scrolling.min_column_width_ratio,
                 0.75,
@@ -952,7 +949,7 @@ pub fn run(ui: Ui) {
                 "show global spacing even on a display with an override"
             );
             slider.setDoubleValue(24.0);
-            assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
+            click(&slider);
             let request = pending.try_recv().unwrap();
             let mut source = settings.router.model.source.borrow().as_ref().clone();
             let _ = apply_edit(request, &mut source);
@@ -983,7 +980,7 @@ pub fn run(ui: Ui) {
             let mode =
                 named::<NSSegmentedControl>(page.view.ns_view(), "Spacing controls").unwrap();
             mode.setSelectedSegment(1);
-            assert!(unsafe { mode.sendAction_to(mode.action(), mode.target().as_deref()) });
+            click(&mode);
             assert_eq!(
                 count::<NSSlider>(page.view.ns_view()),
                 0,
@@ -1067,21 +1064,20 @@ pub fn run(ui: Ui) {
             );
             assert_eq!(top.placeholderString().unwrap().to_string(), "5");
             assert!(named::<NSButton>(view, "Use Shared for screen edges").is_none());
-            let type_into = |pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-                             field: &NSTextField,
-                             text: &str| {
-                assert!(window.makeFirstResponder(Some(field)));
-                field
-                    .currentEditor()
-                    .unwrap()
-                    .setString(&objc2_foundation::NSString::from_str(text));
-                assert!(window.makeFirstResponder(None));
-                let request = pending.try_recv().expect("a committed value is one source edit");
-                let mut source = settings.router.model.source.borrow().as_ref().clone();
-                let _ = apply_edit(request, &mut source);
-                settings.router.model.replace_source(source);
-                page.synchronize(&settings.router.model);
-            };
+            let type_into =
+                |pending: &mut UnboundedReceiver<Request>, field: &NSTextField, text: &str| {
+                    assert!(window.makeFirstResponder(Some(field)));
+                    field
+                        .currentEditor()
+                        .unwrap()
+                        .setString(&objc2_foundation::NSString::from_str(text));
+                    assert!(window.makeFirstResponder(None));
+                    let request = pending.try_recv().expect("a committed value is one source edit");
+                    let mut source = settings.router.model.source.borrow().as_ref().clone();
+                    let _ = apply_edit(request, &mut source);
+                    settings.router.model.replace_source(source);
+                    page.synchronize(&settings.router.model);
+                };
             let current = || settings.router.model.source.borrow().as_ref().clone();
             type_into(&mut pending, &top, "9");
             let custom = current().settings.layout.gaps.per_display["disp-a"].clone();
@@ -1145,7 +1141,8 @@ pub fn run(ui: Ui) {
                 "3",
             );
             assert!(current().settings.layout.gaps.per_display.contains_key("manual-display"));
-            settings.router.host.clear();
+            // Return to a real page; clearing the host would strand the cached ones.
+            settings.router.navigate(Category::Layouts);
         });
         let model = Rc::downgrade(&settings.router.model);
         let host = objc2::rc::Weak::new(settings.router.host.ns_view());
@@ -1198,11 +1195,7 @@ pub fn run(ui: Ui) {
             (1, Some(crate::common::config::WindowInsertionPoint::EndOfTree)),
             (0, None),
         ] {
-            popup.selectItemAtIndex(index);
-            let control: &NSControl = &popup;
-            assert!(unsafe {
-                control.sendAction_to(control.action(), control.target().as_deref())
-            });
+            choose(&popup, index);
             let request = pending.try_recv().unwrap();
             let mut source = settings.router.model.source.borrow().as_ref().clone();
             let _ = apply_edit(request, &mut source);
@@ -1252,11 +1245,7 @@ pub fn run(ui: Ui) {
 }
 
 /// Exercises the real edit boundary for the keyboard manager, with no running daemon.
-fn keyboard_controls(
-    ui: Ui,
-    settings: &Settings,
-    pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-) {
+fn keyboard_controls(ui: Ui, settings: &Settings, pending: &mut UnboundedReceiver<Request>) {
     use rift_protocol::{Direction, DisplaySelector, LayoutCommand as L, ReactorCommand as R};
 
     use crate::actor::reactor::Command;
@@ -1299,9 +1288,9 @@ fn keyboard_controls(
                 break;
             }
         }
-        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) })
+        self::click(button)
     };
-    let apply = |pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
+    let apply = |pending: &mut UnboundedReceiver<Request>| {
         let request = pending.try_recv().expect("a shortcut edit");
         let mut source = settings.model().source.borrow().as_ref().clone();
         let finish = apply_edit(request, &mut source);
@@ -1369,9 +1358,7 @@ fn keyboard_controls(
         .unwrap();
     let visibility = named::<NSSegmentedControl>(root, "Shortcut visibility").unwrap();
     visibility.setSelectedSegment(1);
-    assert!(unsafe {
-        visibility.sendAction_to(visibility.action(), visibility.target().as_deref())
-    });
+    self::click(&visibility);
     assert!(shown("Balance").is_some());
     let search = named::<objc2_app_kit::NSSearchField>(root, "Filter shortcuts").unwrap();
     let table = find::<NSTableView>(root).unwrap();
@@ -1514,9 +1501,7 @@ fn keyboard_controls(
     assert!(!edited.keys.contains_key("Alt + Backspace"));
     // Mutually exclusive modes can reuse the same combination.
     visibility.setSelectedSegment(0);
-    assert!(unsafe {
-        visibility.sendAction_to(visibility.action(), visibility.target().as_deref())
-    });
+    self::click(&visibility);
     let keymaps = named::<NSPopUpButton>(&header, "Shortcut Set Actions")
         .unwrap()
         .menu()
@@ -1563,7 +1548,9 @@ fn keyboard_controls(
     assert_eq!(field.stringValue().to_string(), "123");
     // The Settings window also has a Display selector; use this command's popover.
     let content = field.window().unwrap().contentView().unwrap();
-    choose(&named::<NSPopUpButton>(&content, "Display").unwrap(), 1);
+    let display = named::<NSPopUpButton>(&content, "Display").unwrap();
+    let right = objc2_foundation::NSString::from_str("Right of current display");
+    choose(&display, display.indexOfItemWithTitle(&right));
     let edited = apply(pending);
     assert_eq!(
         edited.keys["Alt + D"],
@@ -1606,46 +1593,18 @@ fn keyboard_controls(
     );
     // Catalog search never changes a selection to a different action at the same index.
     click(&named::<NSButton>(&header, "Add Shortcut…").unwrap());
-    let catalog = settings
-        .model()
-        .sheet
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .ns_window()
-        .contentView()
-        .unwrap();
+    let catalog = sheet_view(settings);
     let action_search = named::<objc2_app_kit::NSSearchField>(&catalog, "Search actions").unwrap();
     let table = named::<NSTableView>(&catalog, "Available shortcut actions").unwrap();
     change_text(&action_search, "workspace");
-    table.selectRowIndexes_byExtendingSelection(
-        &objc2_foundation::NSIndexSet::indexSetWithIndex(navigation_row(
-            &table,
-            "Switch to workspace",
-        )),
-        false,
-    );
+    select_row(&table, navigation_row(&table, "Switch to workspace"));
     change_text(&action_search, "no such action");
     assert_eq!(table.selectedRow(), -1);
     assert!(!named::<NSButton>(&catalog, "Continue").unwrap().isEnabled());
     change_text(&action_search, "workspace");
-    table.selectRowIndexes_byExtendingSelection(
-        &objc2_foundation::NSIndexSet::indexSetWithIndex(navigation_row(
-            &table,
-            "Switch to workspace",
-        )),
-        false,
-    );
+    select_row(&table, navigation_row(&table, "Switch to workspace"));
     click(&named::<NSButton>(&catalog, "Continue").unwrap());
-    let editor = settings
-        .model()
-        .sheet
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .ns_window()
-        .contentView()
-        .unwrap();
+    let editor = sheet_view(settings);
     assert_eq!(
         named::<NSPopUpButton>(&editor, "Action")
             .unwrap()
@@ -1672,29 +1631,13 @@ fn keyboard_controls(
     );
     // Structured commands edit identifiers directly; raw configuration is not the default UI.
     click(&named::<NSButton>(&header, "Add Shortcut…").unwrap());
-    let catalog = settings
-        .model()
-        .sheet
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .ns_window()
-        .contentView()
-        .unwrap();
+    let catalog = sheet_view(settings);
     change_text(
         &named::<objc2_app_kit::NSSearchField>(&catalog, "Search actions").unwrap(),
         "Focus specific window",
     );
     click(&named::<NSButton>(&catalog, "Continue").unwrap());
-    let editor = settings
-        .model()
-        .sheet
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .ns_window()
-        .contentView()
-        .unwrap();
+    let editor = sheet_view(settings);
     let pid = named::<objc2_app_kit::NSTextField>(&editor, "Process ID")
         .expect("Focus specific window must expose a Process ID field");
     change_text(&pid, "invalid");
@@ -1756,15 +1699,7 @@ fn keyboard_controls(
     hover_shortcut_action(&hover, true);
     assert!(!extra.isHidden());
     click(&extra);
-    let editor = settings
-        .model()
-        .sheet
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .ns_window()
-        .contentView()
-        .unwrap();
+    let editor = sheet_view(settings);
     assert_eq!(
         named::<NSPopUpButton>(&editor, "Action")
             .unwrap()
@@ -1794,9 +1729,7 @@ fn keyboard_controls(
     settings.router.model.replace_source(empty);
     page.synchronize(settings.model());
     visibility.setSelectedSegment(0);
-    assert!(unsafe {
-        visibility.sendAction_to(visibility.action(), visibility.target().as_deref())
-    });
+    self::click(&visibility);
     assert!(named::<NSButton>(root, "Browse Actions").is_some());
     assert!(named::<NSButton>(root, "Use Default Shortcuts…").is_some());
     assert!(settings.model().source.borrow().keys.is_empty());
@@ -1831,31 +1764,101 @@ fn keyboard_controls(
 }
 
 pub fn run_keyboard(ui: Ui) {
-    let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
-    let settings = Settings::new(
-        ui,
-        source(),
-        "/tmp/native-keyboard-test.toml".into(),
-        vec![],
-        vec![],
-        requests,
-        || {},
-    );
+    let (settings, mut pending) = open_settings(ui, source());
     keyboard_controls(ui, &settings, &mut pending);
+}
+
+pub fn run_gestures(ui: Ui) {
+    use gestures::Target::*;
+    use objc2_app_kit::NSUserInterfaceItemIdentification;
+    use schema::setting_identifier as id;
+
+    use crate::common::config::{GestureSettings, LayoutMode, MissionControlGestureSettings};
+    let model = autoreleasepool(|_| {
+        let mut source = source();
+        let (settings, mut pending) = open_settings(ui, source.clone());
+        let (root, router) = (root_window(&settings), &settings.router);
+        router.navigate(Category::Gestures);
+        let inspector = router.gestures().clone();
+        let button = |title: &str| named::<NSButton>(&root, title).unwrap();
+        let shows = |text: &str| shows(&root, text);
+        let setting = |id: String| {
+            find_where(&root, &|view: &NSView| {
+                view.identifier().is_some_and(|other| other.to_string() == id)
+                    && !view.isHiddenOrHasHiddenAncestor()
+            })
+            .unwrap()
+        };
+        let popup = |id: String| setting(id).downcast::<NSPopUpButton>().unwrap();
+
+        // Tabs and replays only change what is shown.
+        let tabs = named::<NSSegmentedControl>(&root, "Gesture to configure").unwrap();
+        for (index, target) in [(1, Scrolling), (2, Overview), (0, Workspaces)] {
+            tabs.setSelectedSegment(index);
+            click(&tabs);
+            assert_eq!(inspector.selected(), target);
+            assert!(shows("Off · Click Replay to preview"));
+            click(&button("Replay gesture preview"));
+        }
+        let fingers = popup(id::<GestureSettings>("fingers"));
+        assert!(!fingers.isEnabled() && pending.try_recv().is_err());
+
+        source.settings.gestures.enabled = true;
+        source.settings.gestures.fingers = 7;
+        source.settings.layout.scrolling.gestures.enabled = true;
+        settings.synchronize(source.clone());
+        assert!(fingers.isEnabled() && shows("7 fingers · Swipe left for the next workspace"));
+        assert_eq!(fingers.titleOfSelectedItem().unwrap().to_string(), "7 fingers");
+        let haptics = popup(id::<GestureSettings>("haptic_pattern"));
+        assert!(haptics.toolTip().is_some() && button("Test haptic pattern").isEnabled());
+        choose(&haptics, 0);
+        (pending.try_recv().unwrap().finish)(Err("Not saved".into()));
+        assert!(shows("Not saved"));
+        let shared =
+            "Scrolls columns in Scrolling workspaces, and switches workspaces everywhere else.";
+        assert!(!shows(shared));
+        choose(&fingers, 1);
+        apply_edit(pending.try_recv().unwrap(), &mut source)(Ok(()));
+        settings.synchronize(source);
+        assert!(shows(shared) && fingers.numberOfItems() == 4);
+
+        for (page, target) in [
+            (Category::Workspaces, Workspaces),
+            (Category::Layouts, Scrolling),
+            (Category::Overview, Overview),
+        ] {
+            router.navigate(page);
+            if page == Category::Layouts {
+                let layout = layouts::Target::Layout(LayoutMode::Scrolling);
+                router.layouts().select_target(layout);
+            }
+            let links = named::<NSTableView>(&root, "Trackpad gestures").unwrap();
+            select_row(&links, 0);
+            click(&links);
+            assert_eq!(router.current(), Category::Gestures);
+            assert_eq!(inspector.selected(), target);
+        }
+        assert!(shows(
+            "Overview is turned off. Enable Overview and restart Rift to use vertical swipes."
+        ));
+        click(&button("Open Overview…"));
+        assert_eq!(router.current(), Category::Overview);
+        inspector.select_target(Workspaces);
+        router.open_search(search::results("commit threshold")[0]);
+        setting(id::<MissionControlGestureSettings>("commit_threshold"));
+        assert_eq!(inspector.selected(), Overview);
+        assert!(pending.try_recv().is_err());
+        Rc::downgrade(settings.model())
+    });
+    assert!(
+        model.upgrade().is_none(),
+        "closing must release the Settings model"
+    );
 }
 
 pub fn run_animations(ui: Ui) {
     let (model, host) = autoreleasepool(|_| {
-        let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
-        let settings = Settings::new(
-            ui,
-            source(),
-            "/tmp/native-animations-test.toml".into(),
-            vec![],
-            vec![],
-            requests,
-            || {},
-        );
+        let (settings, mut pending) = open_settings(ui, source());
         animations_page(&settings, &mut pending);
         let weak = (
             Rc::downgrade(settings.model()),
@@ -1876,10 +1879,7 @@ pub fn run_animations(ui: Ui) {
     assert!(host.load().is_none(), "closing must release the page host");
 }
 
-fn animations_page(
-    settings: &Settings,
-    pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-) {
+fn animations_page(settings: &Settings, pending: &mut UnboundedReceiver<Request>) {
     use cgs::ui::app::Application;
 
     use crate::common::config::AnimationEasing;
@@ -1900,14 +1900,8 @@ fn animations_page(
     {
         let pages = settings.router.pages.borrow();
         let general = pages[Category::General.index()].as_ref().unwrap().view.ns_view();
-        let has_label = |title: &str| {
-            find_where(general, &|field: &objc2_app_kit::NSTextField| {
-                field.stringValue().to_string() == title
-            })
-            .is_some()
-        };
-        assert!(has_label("Startup"));
-        assert!(!has_label("Window behavior"));
+        assert!(shows(general, "Startup"));
+        assert!(!shows(general, "Window behavior"));
     }
     assert!(named::<NSSwitch>(&root, "Start with tiling disabled").is_some());
     assert!(named::<NSSwitch>(&root, "Persist state between restarts").is_some());
@@ -1926,18 +1920,8 @@ fn animations_page(
     settings.router.navigate(Category::Animations);
     let related = named::<NSTableView>(&root, "Other animation settings").unwrap();
     assert_eq!(related.numberOfRows(), 2);
-    let table_has = |text: &str| {
-        (0..related.numberOfRows()).any(|row| {
-            related
-                .viewAtColumn_row_makeIfNecessary(0, row, true)
-                .and_then(|view| {
-                    find_where(&view, &|field: &objc2_app_kit::NSTextField| {
-                        field.stringValue().to_string() == text
-                    })
-                })
-                .is_some()
-        })
-    };
+    let table_has =
+        |text: &str| in_rows(&related, |cell| shows(cell, text).then_some(())).is_some();
     assert!(table_has("On") && table_has("Overview off"));
     let mut synced = source.clone();
     synced.settings.layout.scrolling.animate = Some(false);
@@ -1952,11 +1936,8 @@ fn animations_page(
         (0, Category::Layouts, "Animate navigation"),
         (1, Category::Overview, "Fade transitions"),
     ] {
-        related.selectRowIndexes_byExtendingSelection(
-            &objc2_foundation::NSIndexSet::indexSetWithIndex(index),
-            false,
-        );
-        assert!(unsafe { related.sendAction_to(related.action(), related.target().as_deref()) });
+        select_row(&related, index);
+        click(&related);
         assert_eq!(settings.router.selected.get(), page);
         assert!(named::<NSSwitch>(&root, control).is_some());
         settings.router.navigate(Category::Animations);
@@ -1983,7 +1964,7 @@ fn animations_page(
         settings.synchronize(source.clone());
     };
     animate.setState(1);
-    assert!(unsafe { animate.sendAction_to(animate.action(), animate.target().as_deref()) });
+    click(&animate);
     commit(&mut source);
     assert!(source.settings.animate);
     assert!(easing.isEnabled() && duration.isEnabled() && fps.isEnabled());
@@ -2064,18 +2045,14 @@ fn animations_page(
 
 /// Exercises the native controls at the edit boundary: each destination must still
 /// submit its existing config key, and acknowledged changes drive dependent controls.
-fn interface_controls(
-    settings: &Settings,
-    pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-) {
+fn interface_controls(settings: &Settings, pending: &mut UnboundedReceiver<Request>) {
     use crate::common::config::{
         ConfigDocument, HorizontalPlacement, MenuBarDisplayMode, TextIndicatorStyle,
     };
     let original = settings.model().source.borrow().as_ref().clone();
     let mut source = original.clone();
     let root = root_window(settings);
-    let commit = |source: &mut ConfigSource,
-                  pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
+    let commit = |source: &mut ConfigSource, pending: &mut UnboundedReceiver<Request>| {
         let request = pending.try_recv().expect("a native control submits its edit");
         let finish = apply_edit(request, source);
         finish(Ok(()));
@@ -2088,7 +2065,7 @@ fn interface_controls(
     let toggle = |title: &str, value: bool| {
         let control = named::<NSSwitch>(&root, title).unwrap();
         control.setState(if value { 1 } else { 0 });
-        assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+        click(&control);
     };
     settings.router.navigate(Category::MenuBar);
     toggle("Show menu bar indicator", true);
@@ -2185,7 +2162,7 @@ fn interface_controls(
     commit(&mut source, pending);
     let placement = named::<NSSegmentedControl>(&root, "Horizontal placement").unwrap();
     placement.setSelectedSegment(1);
-    assert!(unsafe { placement.sendAction_to(placement.action(), placement.target().as_deref()) });
+    click(&placement);
     commit(&mut source, pending);
     assert_eq!(
         source.settings.ui.stack_line.horiz_placement,
@@ -2193,7 +2170,7 @@ fn interface_controls(
     );
     let vertical = named::<NSSegmentedControl>(&root, "Vertical placement").unwrap();
     vertical.setSelectedSegment(1);
-    assert!(unsafe { vertical.sendAction_to(vertical.action(), vertical.target().as_deref()) });
+    click(&vertical);
     commit(&mut source, pending);
     assert_eq!(
         source.settings.ui.stack_line.vert_placement,
@@ -2202,7 +2179,7 @@ fn interface_controls(
     for (title, value) in [("Thickness", 44.0), ("Spacing", 12.0)] {
         let slider = named::<NSSlider>(&root, title).unwrap();
         slider.setDoubleValue(value);
-        assert!(unsafe { slider.sendAction_to(slider.action(), slider.target().as_deref()) });
+        click(&slider);
         commit(&mut source, pending);
     }
     assert_eq!(source.settings.ui.stack_line.thickness, 44.0);
@@ -2226,7 +2203,7 @@ fn interface_controls(
     let bar = named::<NSView>(&root, "Horizontal stack example").unwrap();
     let thickness = named::<NSSlider>(&root, "Thickness").unwrap();
     thickness.setDoubleValue(48.0);
-    assert!(unsafe { thickness.sendAction_to(thickness.action(), thickness.target().as_deref()) });
+    click(&thickness);
     root.layoutSubtreeIfNeeded();
     assert_eq!(bar.frame().size.height, 48.0);
     let rejected = pending.try_recv().unwrap();
@@ -2285,7 +2262,7 @@ pub fn run_update_settings(ui: Ui) {
     }
     let toggle = |on: bool| {
         restart.setState(isize::from(on));
-        assert!(unsafe { restart.sendAction_to(restart.action(), restart.target().as_deref()) });
+        click(&restart);
     };
     let mut apply = |source: &mut ConfigSource| {
         let Action::Edit(edit) = pending.try_recv().expect("an edit").action else {
@@ -2326,16 +2303,7 @@ pub fn run_update_settings(ui: Ui) {
 pub fn run_about(ui: Ui) {
     use objc2_app_kit::NSTextField;
     let (model, env, page, button, status, pending_update) = autoreleasepool(|_| {
-        let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
-        let settings = Settings::new(
-            ui,
-            source(),
-            "/tmp/native-about-test.toml".into(),
-            vec![],
-            vec![],
-            requests,
-            || {},
-        );
+        let (settings, mut pending) = open_settings(ui, source());
         let window = settings.window.ns_window();
         let content = window.contentView().unwrap();
         window.setContentSize(CGSize::new(1120.0, 720.0));
@@ -2363,7 +2331,7 @@ pub fn run_about(ui: Ui) {
         let button = named::<NSButton>(page.ns_view(), "Check for Updates…").unwrap();
         let status = named::<NSTextField>(page.ns_view(), "Update status").unwrap();
         let click = || {
-            assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
+            self::click(&button);
             let request = pending.borrow_mut().try_recv().expect("one update request per click");
             let Action::Update(operation, report) = request.action else {
                 panic!("update action")
@@ -2434,7 +2402,7 @@ pub fn run_about(ui: Ui) {
             "reports never start another operation"
         );
         // A second request stays pending while its entire Settings hierarchy closes.
-        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
+        self::click(&button);
         let request = pending.try_recv().unwrap();
         let weak = (
             Rc::downgrade(settings.model()),
@@ -2481,10 +2449,7 @@ fn source() -> ConfigSource {
 
 // Open the real Add Rule sheet before runtime discovery completes: late inventory must
 // redraw its native list without changing the draft or requiring another search keystroke.
-fn late_runtime_populates_picker(
-    settings: &Settings,
-    pending: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-) {
+fn late_runtime_populates_picker(settings: &Settings, pending: &mut UnboundedReceiver<Request>) {
     settings.router.navigate(Category::Rules);
     let add = settings
         .window
@@ -2497,11 +2462,11 @@ fn late_runtime_populates_picker(
             find_where(&view, &|button: &NSButton| button.title().to_string() == "Add")
         })
         .expect("Add App Rule toolbar button");
-    assert!(unsafe { add.sendAction_to(add.action(), add.target().as_deref()) });
+    click(&add);
     let window = settings.model().sheet.borrow().as_ref().unwrap().ns_window().retain();
     let change =
         named::<objc2_app_kit::NSButton>(&window.contentView().unwrap(), "Change…").unwrap();
-    assert!(unsafe { change.sendAction_to(change.action(), change.target().as_deref()) });
+    click(&change);
     let picker = NSApplication::sharedApplication(settings.router.ui.mtm())
         .windows()
         .iter()
@@ -2538,10 +2503,7 @@ fn late_runtime_populates_picker(
     assert_eq!(list.numberOfRows(), 0);
     change_text(&search, "dev.test");
     assert_eq!(list.numberOfRows(), 1);
-    list.selectRowIndexes_byExtendingSelection(
-        &objc2_foundation::NSIndexSet::indexSetWithIndex(0),
-        false,
-    );
+    select_row(&list, 0);
     let draft = settings.model().sheet_model.borrow().as_ref().unwrap().clone();
     assert_eq!(
         draft
@@ -2571,15 +2533,7 @@ fn late_runtime_populates_picker(
         "inventory refresh preserves the chosen matcher"
     );
     // Verify resizable (primary), optional floating, percentage size, and FFM controls in the open rule sheet.
-    let content = settings
-        .model()
-        .sheet
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .ns_window()
-        .contentView()
-        .unwrap();
+    let content = sheet_view(&settings);
     let rule = || draft.source.borrow().virtual_workspaces.app_rules.last().unwrap().clone();
     let resizable = named::<NSPopUpButton>(&content, "Resizable").unwrap();
     assert!(
@@ -2695,6 +2649,14 @@ pub fn render(
             snapshot.settings.animation_duration = 0.35;
             snapshot.settings.animation_fps = 30.0;
         }
+    }
+    if page == Some(Category::Gestures.index()) {
+        // 50: Scrolling, 51: Overview while it is off, 52: Overview with its sensitivity.
+        snapshot.settings.gestures.enabled = true;
+        snapshot.settings.layout.scrolling.gestures.enabled = scope == Some(50);
+        let overview = &mut snapshot.settings.ui.mission_control;
+        overview.enabled = scope != Some(51);
+        overview.gestures.enabled = true;
     }
     if page == Some(Category::StackTabs.index()) {
         if scope == Some(10) {
@@ -2820,6 +2782,8 @@ pub fn render(
             1..=6 => settings.router.layouts().select_target(layouts::Target::Layout(
                 crate::common::config::LayoutMode::from_config_choice(scope - 1).unwrap(),
             )),
+            50 => settings.router.gestures().select_target(gestures::Target::Scrolling),
+            51 | 52 => settings.router.gestures().select_target(gestures::Target::Overview),
             _ => {}
         }
     }
@@ -2879,7 +2843,7 @@ pub fn render(
     let content = window.contentView().unwrap();
     if page == Some(Category::Overview.index()) && matches!(scope, Some(14..=16)) {
         let recorder = named::<NSButton>(&content, "Change Zoom In shortcut").unwrap();
-        assert!(unsafe { recorder.sendAction_to(recorder.action(), recorder.target().as_deref()) });
+        click(&recorder);
         objc2_foundation::NSRunLoop::currentRunLoop()
             .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.18));
         let hover = match scope {
@@ -2890,6 +2854,10 @@ pub fn render(
         if let Some(hover) = hover {
             hover_shortcut_action(&named::<NSButton>(&content, hover).unwrap(), true);
         }
+    }
+    if scope == Some(52) {
+        let sensitivity = named::<NSButton>(&content, "Sensitivity").unwrap();
+        unsafe { sensitivity.performClick(None) };
     }
     fn invalidate_layout(view: &NSView) {
         view.setNeedsUpdateConstraints(true);
@@ -2918,7 +2886,7 @@ pub fn render(
         && let Some(scope @ 40..=46) = scope
     {
         let button = named::<NSButton>(&content, "Check for Updates…").unwrap();
-        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
+        click(&button);
         let Ok(Request {
             action: Action::Update(_, report),
             ..
@@ -2969,8 +2937,7 @@ pub fn render(
             .view()
             .unwrap();
         let click = |title: &str| {
-            let button = named::<NSButton>(&content, title).unwrap();
-            assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
+            self::click(&named::<NSButton>(&content, title).unwrap());
         };
         match scope {
             Some(30) => click("Shortcut for Move window Left"),
@@ -2981,25 +2948,10 @@ pub fn render(
                     .unwrap()
                     .performActionForItemAtIndex(1);
                 if scope == Some(33) {
-                    let catalog = settings
-                        .model()
-                        .sheet
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .ns_window()
-                        .contentView()
-                        .unwrap();
+                    let catalog = sheet_view(&settings);
                     let table = find::<NSTableView>(&catalog).unwrap();
-                    table.selectRowIndexes_byExtendingSelection(
-                        &objc2_foundation::NSIndexSet::indexSetWithIndex(navigation_row(
-                            &table,
-                            "Toggle floating",
-                        )),
-                        false,
-                    );
-                    let next = named::<NSButton>(&catalog, "Continue").unwrap();
-                    assert!(unsafe { next.sendAction_to(next.action(), next.target().as_deref()) });
+                    select_row(&table, navigation_row(&table, "Toggle floating"));
+                    self::click(&named::<NSButton>(&catalog, "Continue").unwrap());
                 }
             }
             Some(34 | 37 | 38) => {
@@ -3065,15 +3017,7 @@ pub fn render(
             .expect("native options popover");
         unsafe { popup.superview() }.unwrap_or(popup)
     } else if page == Some(Category::Keyboard.index()) && matches!(scope, Some(31 | 33)) {
-        let view = settings
-            .model()
-            .sheet
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .ns_window()
-            .contentView()
-            .unwrap();
+        let view = sheet_view(&settings);
         view.layoutSubtreeIfNeeded();
         unsafe { view.superview() }.unwrap_or(view)
     } else {

@@ -29,6 +29,17 @@ impl Entry {
         }
     }
 
+    /// The gesture whose settings hold this entry.
+    pub fn gesture(&self) -> Option<super::gestures::Target> {
+        use super::gestures::Target;
+        match (self.page, section(&self.location)) {
+            (Gestures, "Workspaces") => Some(Target::Workspaces),
+            (Gestures, "Scrolling") => Some(Target::Scrolling),
+            (Gestures, "Overview") => Some(Target::Overview),
+            _ => None,
+        }
+    }
+
     fn score(&self, query: &str, terms: &[&str]) -> usize {
         let exact = if self.name == query {
             1000
@@ -114,6 +125,8 @@ fn describe(entry: &Draft) -> String {
         "Screen edges" => "Set the space between windows and screen edges.",
         "Virtual Workspaces" => "Organize your windows into separate workspaces.",
         "Workspace swipes" => "Switch workspaces using trackpad gestures.",
+        "Scrolling layout gestures" => "Scroll through columns using trackpad gestures.",
+        "Overview swipe" => "Open Overview using a vertical trackpad swipe.",
         "New window position" => "Choose where newly opened windows appear.",
         "Default layout" => "Choose the layout used by default.",
         "App rules" => "Choose how Rift handles an application's windows.",
@@ -203,39 +216,47 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         "command option control shift modifiers",
     ),
     (
-        Mouse,
+        Gestures,
         None,
-        "Mouse & Trackpad",
+        "Settings",
+        "Gestures",
+        "mouse & trackpad multitouch fingers swipe",
+    ),
+    (
+        Gestures,
+        None,
+        "Gestures › Workspaces",
         "Workspace swipes",
         "trackpad gestures fingers swipe sensitivity haptic",
     ),
     (
-        Mouse,
+        Gestures,
         None,
-        "Mouse & Trackpad",
+        "Gestures › Scrolling",
         "Scrolling layout gestures",
         "trackpad gestures fingers swipe scrolling niri",
     ),
     (
-        Mouse,
+        Gestures,
         None,
-        "Mouse & Trackpad",
-        "Drag & Drop",
-        "mouse modifier move resize swap stack drop",
+        "Gestures › Overview",
+        "Overview swipe",
+        "trackpad gestures fingers vertical swipe mission control",
     ),
     (
         Mouse,
         None,
-        "Mouse & Trackpad",
-        "Pointer movement",
-        "mouse cursor movement",
+        "Mouse",
+        "Drag & Drop",
+        "mouse modifier move resize swap stack drop",
     ),
+    (Mouse, None, "Mouse", "Pointer movement", "mouse cursor movement"),
     (
         Overview,
         None,
         "Overview",
         "Overview",
-        "window previews fade transitions",
+        "mission control window previews fade transitions",
     ),
     (
         StackTabs,
@@ -348,30 +369,25 @@ fn catalog() -> &'static [Entry] {
         append::<Settings>(&mut out, "updates", General, None, "General › Updates");
         append::<Settings>(&mut out, "animations", Animations, None, "Animations");
         append::<Settings>(&mut out, "advanced", Advanced, None, "Advanced");
-        append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse & Trackpad › Focus");
+        append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse › Focus");
         append::<VirtualWorkspaceSettings>(&mut out, "", Workspaces, None, "Workspaces");
-        append::<GestureSettings>(
-            &mut out,
-            "main",
-            Mouse,
-            None,
-            "Mouse & Trackpad › Workspace swipes",
-        );
-        append::<GestureSettings>(
-            &mut out,
-            "advanced",
-            Mouse,
-            None,
-            "Mouse & Trackpad › Advanced swipe settings",
-        );
-        append::<ScrollingGestureSettings>(
+        append::<GestureSettings>(&mut out, "main", Gestures, None, "Gestures › Workspaces");
+        append::<GestureSettings>(&mut out, "advanced", Gestures, None, "Gestures › Workspaces");
+        append::<ScrollingGestureSettings>(&mut out, "", Gestures, None, "Gestures › Scrolling");
+        append::<MissionControlGestureSettings>(
             &mut out,
             "",
-            Mouse,
+            Gestures,
             None,
-            "Mouse & Trackpad › Scrolling layout gestures",
+            "Gestures › Overview",
         );
-        append::<DragDropSettings>(&mut out, "", Mouse, None, "Mouse & Trackpad › Drag & Drop");
+        for field in out.iter_mut().filter(|field| field.page == Gestures) {
+            field.aliases.push_str(" trackpad swipe");
+            if field.key.starts_with("haptic") || field.key == "consume_dock_swipe" {
+                field.location = "Gestures › Trackpad & Feedback".into();
+            }
+        }
+        append::<DragDropSettings>(&mut out, "", Mouse, None, "Mouse › Drag & Drop");
         append::<MenuBarSettings>(&mut out, "", MenuBar, None, "Menu Bar");
         out.push(Draft {
             title: "Workspace symbols",
@@ -542,6 +558,19 @@ mod tests {
             let first = found.first().expect("find a setting, not just its section");
             assert_eq!((first.title, first.page, first.layout), (title, page, layout));
         }
+        use super::super::gestures::Target;
+        for (query, gesture) in [
+            ("gestures", None),
+            ("haptic pattern", None),
+            ("workspace swipe", Some(Target::Workspaces)),
+            ("scrolling gesture", Some(Target::Scrolling)),
+            ("overview swipe", Some(Target::Overview)),
+            ("commit threshold", Some(Target::Overview)),
+        ] {
+            let first = results(query)[0];
+            assert_eq!((first.page, first.gesture()), (Gestures, gesture), "{query}");
+        }
+        assert_eq!(results("mouse")[0].page, Mouse);
         assert!(results("gaps").iter().any(|result| result.title == "Screen edges"));
         assert!(
             results("fit workspace").iter().any(|result| {

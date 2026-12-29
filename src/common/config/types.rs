@@ -900,10 +900,10 @@ pub struct GestureSettings {
     #[serde(default)]
     #[setting(label = "Enabled", group = "main")]
     pub enabled: bool,
-    /// If true, consume horizontal swipe events owned by Rift so macOS and the
+    /// If true, consume horizontal and vertical swipe events owned by Rift so macOS and the
     /// foreground app do not also handle them.
     #[serde(default = "yes")]
-    #[setting(label = "Consume macOS workspace swipe", group = "main")]
+    #[setting(label = "Consume macOS gestures", group = "main")]
     pub consume_dock_swipe: bool,
     /// Reverse the meaning of left and right swipes.
     #[serde(default)]
@@ -1396,6 +1396,9 @@ impl StackLineReserve {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MissionControlSettings {
+    #[serde(default)]
+    #[setting(ignore)]
+    pub gestures: MissionControlGestureSettings,
     /// Overview-only shortcuts. An omitted map uses the built-in bindings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(ignore)]
@@ -1446,6 +1449,42 @@ pub enum OverviewCommand {
     ActualSize,
     FitWorkspace,
     FitAllWorkspaces,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, ConfigSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissionControlGestureSettings {
+    /// Swipe up to open Overview and down to dismiss it.
+    #[setting(label = "Enabled", order = 0)]
+    pub enabled: bool,
+    /// Number of fingers required for a vertical swipe.
+    #[setting(label = "Fingers", order = 1)]
+    pub fingers: usize,
+    /// Swipe down to open Overview and up to dismiss it.
+    #[setting(label = "Invert vertical direction", order = 2)]
+    pub invert_vertical: bool,
+    /// Fraction of trackpad height needed to travel all the way into Overview.
+    #[setting(label = "Swipe travel (%)", scale = 100.0, order = 3)]
+    pub distance_pct: f64,
+    /// Fraction of the transition needed to finish a slow swipe on release.
+    #[setting(label = "Commit threshold (%)", scale = 100.0, order = 4)]
+    pub commit_threshold: f64,
+    /// Maximum sideways drift as a fraction of trackpad width or a percentage above 1.
+    #[setting(label = "Horizontal tolerance", order = 5)]
+    pub horizontal_tolerance: f64,
+}
+
+impl Default for MissionControlGestureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fingers: default_swipe_fingers(),
+            invert_vertical: false,
+            distance_pct: 0.22,
+            commit_threshold: 0.25,
+            horizontal_tolerance: default_swipe_vertical_tolerance(),
+        }
+    }
 }
 
 impl MissionControlSettings {
@@ -1933,6 +1972,20 @@ impl Settings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
+        let swipe = &self.ui.mission_control.gestures;
+        let distance = swipe.distance_pct > 0. && swipe.distance_pct <= 1.;
+        let threshold = (0.0..=1.0).contains(&swipe.commit_threshold);
+        let drift = (0.0..=f64::MAX).contains(&swipe.horizontal_tolerance);
+        for (valid, issue) in [
+            (swipe.fingers > 0, "fingers must be at least 1"),
+            (distance, "distance_pct must be in (0, 1]"),
+            (threshold, "commit_threshold must be in [0, 1]"),
+            (drift, "horizontal_tolerance must be finite and non-negative"),
+        ] {
+            if !valid {
+                issues.push(format!("settings.ui.mission_control.gestures.{issue}"));
+            }
+        }
         if !valid_presentation_duration(self.animation_duration) {
             issues.push(format!(
                 "animation_duration must be finite, non-negative and representable, got {}",

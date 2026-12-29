@@ -67,6 +67,7 @@ pub enum Request {
     LayoutModesChanged(Vec<(SpaceId, crate::common::config::LayoutMode)>),
     SetLowPowerMode(bool),
     SetMissionControlActive(bool, Vec<CGRect>),
+    SetMissionControlExiting(bool),
     ReleaseMissionControl,
 }
 
@@ -268,7 +269,9 @@ impl Input {
             return [0, key_mask];
         }
         let state = self.state.borrow();
-        let overview = self.mission_control_active.get();
+        // Pre-subscribe so reopening the HID tap cannot cancel the opening gesture.
+        let overview =
+            self.mission_control_active.get() || state.gesture_settings.mission_control.is_some();
         let enabled = state.event_processing_enabled;
         let warp = enabled && self.horizontal_mouse_warp.get().is_some();
         let right_drag = enabled
@@ -473,7 +476,11 @@ impl Input {
             .map(|target| state.compute_disable_hotkey_active(target))
             .unwrap_or(false);
         state.gesture_settings = super::gesture::Settings::new(&config);
+        if mission_control_tx.is_none() {
+            state.gesture_settings.mission_control = None;
+        }
         let gesture_control = super::gesture::Control::new(&config);
+        gesture_control.set_mission_control_tx(mission_control_tx.clone());
         let mouse_move_min_interval_ticks = mouse_move_sampling_profile(state.low_power_mode);
         let input = Input {
             events_tx,
@@ -557,8 +564,8 @@ impl Input {
                 Some(()) = timer.next(), if armed.is_some() => {
                     armed = None;
                     if deadline != tap_deadline {
-                        let owner = this.gesture_control.ownership_guard();
-                        this.gesture_filter.borrow_mut().release_expired(*owner);
+                        let owner = *this.gesture_control.ownership_guard();
+                        this.gesture_filter.borrow_mut().release_expired(owner);
                         continue;
                     }
                     tap_deadline = None;
@@ -604,9 +611,6 @@ impl Input {
             Request::SetEventProcessing(enabled) => {
                 *enabled != self.state.borrow().event_processing_enabled
             }
-            Request::SetMissionControlActive(active, _) => {
-                *active != self.mission_control_active.get()
-            }
             Request::ConfigUpdated(_) | Request::ReleaseMissionControl => true,
             _ => false,
         };
@@ -634,10 +638,16 @@ impl Input {
             Request::ReleaseMissionControl => {
                 self.overview_hotkey.set(None);
                 self.mission_control_tx.borrow_mut().take();
+                self.gesture_control.set_mission_control_tx(None);
+                self.gesture_control.set_overview_active(false);
+                state.gesture_settings.mission_control = None;
                 self.mission_control_active.set(false);
                 self.mission_control_bounds.borrow_mut().clear();
                 self.overview_buttons.set(0);
                 should_rebuild_mask = true;
+            }
+            Request::SetMissionControlExiting(exiting) => {
+                self.gesture_control.set_overview_exiting(exiting);
             }
             Request::SetMissionControlActive(active, bounds) => {
                 if *self.mission_control_bounds.borrow() != bounds {
@@ -647,6 +657,7 @@ impl Input {
                 if !active {
                     self.overview_buttons.set(0);
                 }
+                self.gesture_control.set_overview_active(active);
                 self.mission_control_active.set(active);
                 if active {
                     // Key releases can precede this asynchronous open acknowledgement.
@@ -758,6 +769,9 @@ impl Input {
                     self.events_tx.send(Event::DragCancel);
                 }
                 state.gesture_settings = super::gesture::Settings::new(&new_config);
+                if self.mission_control_tx.borrow().is_none() {
+                    state.gesture_settings.mission_control = None;
+                }
                 let mouse_hides_on_focus = new_config.settings.mouse_hides_on_focus;
                 let focus_follows_mouse_config_enabled = new_config.settings.focus_follows_mouse;
                 let mouse_features_enabled = new_config.settings.drag_drop.enabled;
@@ -825,7 +839,7 @@ impl Input {
         if configure_gestures {
             self.gesture_control.configure(
                 state.gesture_settings,
-                state.event_processing_enabled && !self.mission_control_active.get(),
+                state.event_processing_enabled,
                 state
                     .screen_spaces
                     .iter()
@@ -923,6 +937,9 @@ impl Input {
                         | CGEventType::RightMouseUp
                 );
             if !inside && !captured {
+                if event_type == CGEventType::ScrollWheel {
+                    return self.native_gesture_forward(event_type, event, proxy);
+                }
                 if down != 0 {
                     self.send_overview(super::mission_control::Event::Dismiss);
                 }
@@ -934,8 +951,10 @@ impl Input {
             ty if ty.0 == gesture::CGS_EVENT_GESTURE || ty.0 == gesture::CGS_EVENT_DOCK_CONTROL => {
                 if self.mission_control_active.get() {
                     if !self.overview_contains(CGEvent::location(Some(event))) {
-                        return true;
+                        return self.native_gesture_forward(ty, event, proxy);
                     }
+                    let owner = *self.gesture_control.ownership_guard();
+                    self.gesture_filter.borrow_mut().suppress(ty, event, owner);
                     if ty.0 == gesture::CGS_EVENT_GESTURE
                         && let Some(native) = NSEvent::eventWithCGEvent(event)
                     {
@@ -989,6 +1008,10 @@ impl Input {
                 forward
             }
             CGEventType::ScrollWheel if self.mission_control_active.get() => {
+                let owner = *self.gesture_control.ownership_guard();
+                if self.gesture_filter.borrow_mut().suppress(event_type, event, owner) {
+                    return false;
+                }
                 let continuous = CGEvent::integer_value_field(
                     Some(event),
                     CGEventField::ScrollWheelEventIsContinuous,
@@ -1882,7 +1905,10 @@ mod tests {
         let (input, _, _) = input();
         let (tx, mut rx) = actor::channel();
         *input.mission_control_tx.borrow_mut() = Some(tx);
+        input.state.borrow_mut().gesture_settings.mission_control = Some(Default::default());
+        let before = input.desired_masks();
         input.mission_control_active.set(true);
+        assert_eq!(before, input.desired_masks());
         let src = test_event_source();
         let event = CGEvent::new_scroll_wheel_event2(
             Some(&src),
@@ -1917,6 +1943,21 @@ mod tests {
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         input.mission_control_active.set(false);
         assert!(input.on_event(CGEventType::ScrollWheel, &event, None));
+        input.mission_control_active.set(true);
+        *input.gesture_control.ownership_guard() = gesture::Ownership::claimed_vertical();
+        let send = |x, phase, momentum| {
+            let set = |field, value| CGEvent::set_integer_value_field(Some(&event), field, value);
+            CGEvent::set_location(Some(&event), CGPoint::new(x, 40.));
+            set(CGEventField::ScrollWheelEventScrollPhase, phase);
+            set(CGEventField::ScrollWheelEventMomentumPhase, momentum);
+            input.on_event(CGEventType::ScrollWheel, &event, None)
+        };
+        // The claim holds through lift, momentum, and the pointer crossing the host edge.
+        assert_eq!([send(1200., 1, 0), send(30., 2, 0)], [false; 2]);
+        input.gesture_control.ownership_guard().clear_stroke();
+        assert_eq!([send(30., 4, 0), send(30., 0, 1), send(1200., 0, 2)], [false; 3]);
+        input.mission_control_active.set(false);
+        assert_eq!([send(30., 0, 3), send(30., 1, 0)], [false, true]);
         assert!(rx.try_recv().is_err());
     }
 

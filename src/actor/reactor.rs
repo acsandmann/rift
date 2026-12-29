@@ -2283,9 +2283,7 @@ impl Reactor {
                     return Ok(());
                 };
                 let mut frame = window.frame_monotonic;
-                let changed = window.info.is_standard
-                    && !window.info.is_minimized
-                    && self.windows.is_admitted(intent.window)
+                let changed = self.windows.is_admitted(intent.window)
                     && self
                         .layout_manager
                         .layout_engine
@@ -3017,8 +3015,7 @@ impl Reactor {
                 .into_iter()
                 .filter_map(|id| {
                     let state = self.windows.window(id)?;
-                    (state.is_admitted() && !state.info.is_minimized && state.info.is_standard)
-                        .then_some((id, state.frame_monotonic))
+                    self.windows.is_admitted(id).then_some((id, state.frame_monotonic))
                 })
                 .collect();
             wm.send(WmEvent::OverviewActivationTarget(OverviewTarget {

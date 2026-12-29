@@ -279,10 +279,12 @@ pub(super) fn workspaces(ui: Ui, model: &Rc<Model>) -> Page {
             }));
         }
     }));
+    let gestures = super::gestures::link_section(&mut f, Some(super::gestures::Target::Workspaces));
     f.finish(
         SettingsPage::new(&ui, "")
             .section(section)
             .section(Section::new(&ui, "Workspaces").content(table).footer(message))
+            .section(gestures)
             .bottom_bar(HStack::new(&ui).push(actions).spacer(&ui)),
     )
 }

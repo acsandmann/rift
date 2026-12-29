@@ -12,6 +12,10 @@ use crate::ui::mission_control::{
 
 #[derive(Debug)]
 pub enum Event {
+    /// A swipe's session, whether it opens Overview, and its live motion.
+    GestureBegin(u64, bool, super::gesture::Control),
+    /// The final sample and whether the swipe was cancelled.
+    GestureEnd(super::gesture::OverviewMotion, bool),
     Snapshot {
         generation: u64,
         moved: Option<super::app::WindowId>,
@@ -265,7 +269,12 @@ impl MissionControlActor {
             .await
         {
             let _guard = span.enter();
+            // Keep input captured while allowing an upward swipe to reverse an exit.
+            let exiting = self.activation_stamp().is_some();
             objc2::rc::autoreleasepool(|_| self.handle(event));
+            if self.activation_stamp().is_some() != exiting {
+                self.input_tx.send(super::input::Request::SetMissionControlExiting(!exiting));
+            }
             if !self.settings.enabled {
                 break;
             }
@@ -286,6 +295,42 @@ impl MissionControlActor {
         self.input_tx
             .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
         self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(Vec::new()));
+    }
+
+    fn activation_stamp(&self) -> Option<std::time::Instant> {
+        self.session.as_ref().and_then(OverviewSession::activation_stamp)
+    }
+
+    fn open(&mut self, gesture: Option<(u64, super::gesture::Control)>) {
+        let previews = self.settings.window_previews;
+        if previews && !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess();
+            // Cancel a pending release-to-activate opener when no session was opened.
+            self.input_tx
+                .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
+            return;
+        }
+        if previews {
+            let _ = cgs::screencapture::preview::PreviewCompositor::prepare();
+        }
+        self.backgrounds.sync(self.mtm, &self.tx);
+        self.session = OverviewSession::new(
+            &self.reactor,
+            self.mtm,
+            &self.settings,
+            self.shared,
+            &mut self.backgrounds,
+        );
+        let mut bounds = Vec::new();
+        if let Some(session) = &mut self.session {
+            session.start_previews(previews, self.tx.clone(), self.cache.as_mut(), gesture);
+            bounds = session.input_bounds();
+        }
+        self.input_tx.send(super::input::Request::SetMissionControlActive(
+            self.session.is_some(),
+            bounds.clone(),
+        ));
+        self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(bounds));
     }
 
     fn handle(&mut self, event: Event) {
@@ -363,6 +408,21 @@ impl MissionControlActor {
                 tracing::debug!(?window, changed, "Overview drop completed");
                 self.request_refresh(Some(window));
             }
+            Event::GestureBegin(session, opening, control) => {
+                if let Some(view) = &mut self.session {
+                    view.begin_gesture(session, opening, control);
+                } else if opening && self.settings.enabled {
+                    self.open(Some((session, control)));
+                }
+            }
+            Event::GestureEnd(sample, cancelled) => {
+                let threshold = self.settings.gestures.commit_threshold;
+                if let Some(view) = &mut self.session
+                    && view.end_gesture(sample, cancelled, threshold)
+                {
+                    self.close();
+                }
+            }
             Event::ShowAll => {
                 tracing::debug!(
                     open = self.session.is_some(),
@@ -378,41 +438,7 @@ impl MissionControlActor {
                         self.close();
                     }
                 } else if self.settings.enabled {
-                    if self.settings.window_previews && !CGPreflightScreenCaptureAccess() {
-                        CGRequestScreenCaptureAccess();
-                        // Cancel a pending release-to-activate opener when no session was opened.
-                        self.input_tx.send(super::input::Request::SetMissionControlActive(
-                            false,
-                            Vec::new(),
-                        ));
-                        return;
-                    }
-                    if self.settings.window_previews {
-                        let _ = cgs::screencapture::preview::PreviewCompositor::prepare();
-                    }
-                    self.backgrounds.sync(self.mtm, &self.tx);
-                    self.session = OverviewSession::new(
-                        &self.reactor,
-                        self.mtm,
-                        &self.settings,
-                        self.shared,
-                        &mut self.backgrounds,
-                    );
-                    let bounds = if let Some(session) = &mut self.session {
-                        session.start_previews(
-                            self.settings.window_previews,
-                            self.tx.clone(),
-                            self.cache.as_mut(),
-                        );
-                        session.input_bounds()
-                    } else {
-                        Vec::new()
-                    };
-                    self.input_tx.send(super::input::Request::SetMissionControlActive(
-                        self.session.is_some(),
-                        bounds.clone(),
-                    ));
-                    self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(bounds));
+                    self.open(None);
                 }
             }
             Event::Dismiss => self.handle(Event::Input(Input::Dismiss)),
@@ -447,8 +473,7 @@ impl MissionControlActor {
                 } else if let Some(OverviewAction::Activate { display, workspace, selection }) =
                     action
                 {
-                    let transition =
-                        self.session.as_ref().and_then(OverviewSession::activation_stamp);
+                    let transition = self.activation_stamp();
                     self.reactor.send(reactor::Event::OverviewSelectWorkspace {
                         display,
                         workspace,

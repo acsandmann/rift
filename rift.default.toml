@@ -249,6 +249,15 @@ show_empty_workspaces = true
 # Hide the camera and navigation controls in the corner of Overview.
 # hide_toolbar = true
 
+[settings.ui.mission_control.gestures]
+# Requires Overview to be enabled. Swipe up to open and down to dismiss.
+enabled = false
+fingers = 3
+invert_vertical = false
+distance_pct = 0.22  # Fraction of trackpad height for the full transition.
+commit_threshold = 0.25  # Fraction of the transition needed to complete a slow swipe on release.
+horizontal_tolerance = 0.4  # Maximum sideways drift as a fraction of trackpad width.
+
 [settings.ui.menu_bar]
 # enable menu bar workspace indicators
 enabled = false
@@ -298,7 +307,7 @@ spacing = 0.0
 [settings.gestures]
 # Enable horizontal swipes to switch virtual workspaces
 enabled = false
-# If true, Rift consumes horizontal swipes handled by its trackpad gesture handlers
+# If true, Rift consumes horizontal and vertical swipes handled by its trackpad gesture handlers
 # so macOS and the foreground app do not also handle them
 consume_dock_swipe = true
 # Invert horizontal direction (swap next/prev)

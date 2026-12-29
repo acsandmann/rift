@@ -970,3 +970,31 @@ fn replacing_shortcuts_is_atomic_and_scoped_to_the_reviewed_mode() {
     assert_eq!(reopened.keys, source.keys);
     assert_eq!(reopened.binding_modes, source.binding_modes);
 }
+
+#[test]
+fn overview_swipe_defaults_and_validation() {
+    let parse = |toml| toml::from_str::<MissionControlSettings>(toml).unwrap().gestures;
+    let defaults = MissionControlGestureSettings::default();
+    assert_eq!(parse(""), defaults);
+    let enabled = MissionControlGestureSettings { enabled: true, ..defaults };
+    assert_eq!(parse("[gestures]\nenabled = true"), enabled);
+    let mut settings = Config::default().settings;
+    for (fingers, distance_pct, commit_threshold, horizontal_tolerance, invalid) in [
+        (0, f64::NAN, f64::INFINITY, -1., true),
+        (1, 1., 0., 0., false),
+        (1, 1., 1., 0., false),
+    ] {
+        settings.ui.mission_control.gestures = MissionControlGestureSettings {
+            fingers,
+            distance_pct,
+            commit_threshold,
+            horizontal_tolerance,
+            ..defaults
+        };
+        let issues = settings.validate().join("\n");
+        for field in "fingers distance_pct commit_threshold horizontal_tolerance".split(' ') {
+            let prefix = format!("settings.ui.mission_control.gestures.{field} ");
+            assert_eq!(issues.contains(&prefix), invalid, "{field}: {issues}");
+        }
+    }
+}

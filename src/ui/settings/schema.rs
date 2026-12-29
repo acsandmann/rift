@@ -213,7 +213,10 @@ impl FormBuilder {
             || (kind == std::any::TypeId::of::<crate::common::config::GestureSettings>()
                 && matches!(field.key, "invert_horizontal_swipe" | "skip_empty" | "fingers"))
             || (kind == std::any::TypeId::of::<crate::common::config::ScrollingGestureSettings>()
-                && matches!(field.key, "invert_horizontal" | "fingers"));
+                && matches!(field.key, "invert_horizontal" | "fingers"))
+            || (kind
+                == std::any::TypeId::of::<crate::common::config::MissionControlGestureSettings>()
+                && matches!(field.key, "invert_vertical" | "fingers"));
         let row = if redundant {
             row
         } else if self.tooltips {
@@ -250,13 +253,14 @@ fn slider_options(key: &str, source: &ConfigSource) -> Option<(f64, f64, Option<
             100.0,
             None,
         ),
-        "fingers" => (2.0, 5.0, Some(4)),
         "master_count" => (1.0, 8.0, Some(8)),
         "distance_pct" => (1.0, 100.0, None),
         "drop_zone_fraction" => (10.0, 45.0, None),
         "workspace_switch_threshold" => (5.0, 150.0, None),
-        "swipe_vertical_tolerance" | "vertical_tolerance" => (0.0, 1.0, None),
-        "stack_offset" => (0.0, 100.0, None),
+        "swipe_vertical_tolerance" | "vertical_tolerance" | "horizontal_tolerance" => {
+            (0.0, 1.0, None)
+        }
+        "stack_offset" | "commit_threshold" => (0.0, 100.0, None),
         _ => return None,
     })
 }
@@ -269,7 +273,8 @@ fn slider_step(key: &str) -> Option<f64> {
         "stack_offset" | "distance_pct" | "drop_zone_fraction" | "workspace_switch_threshold" => {
             5.0
         }
-        "swipe_vertical_tolerance" | "vertical_tolerance" => 0.05,
+        "commit_threshold" => 5.0,
+        "swipe_vertical_tolerance" | "vertical_tolerance" | "horizontal_tolerance" => 0.05,
         _ => return None,
     })
 }

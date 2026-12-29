@@ -6933,6 +6933,19 @@ fn menu_bar_reports_tiled_fullscreen_per_workspace() {
     }
 }
 
+fn overview_target(events: &mut actor::Receiver<WmEvent>) -> Option<OverviewTarget> {
+    drain_rx(events).find_map(|event| match event {
+        WmEvent::OverviewActivationTarget(target) => Some(target),
+        _ => None,
+    })
+}
+
+fn overview_drop(reactor: &mut Reactor, intent: OverviewDrop) -> bool {
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    reactor.handle_event(Event::OverviewDrop { intent, reply });
+    rx.recv().unwrap()
+}
+
 #[test]
 fn overview_drop_rejects_missing_window_workspace_and_display_before_mutation() {
     let (mut apps, mut reactor) = test_context();
@@ -6944,12 +6957,11 @@ fn overview_drop_rejects_missing_window_workspace_and_display_before_mutation() 
     apps.make_app_and_settle(&mut reactor, 1, make_windows(2));
     let window = WindowId::new(1, 1);
     let workspaces = reactor.query_workspaces(Some(space));
-    let source = reactor
-        .layout_manager
-        .layout_engine
-        .workspaces()
-        .workspace_for_window(&reactor.windows, space, window)
-        .unwrap();
+    let assigned = |reactor: &Reactor| {
+        let workspaces = reactor.layout_manager.layout_engine.workspaces();
+        workspaces.workspace_for_window(&reactor.windows, space, window)
+    };
+    let source = assigned(&reactor).unwrap();
     let destination = workspaces.iter().find(|ws| ws.workspace_id != source).unwrap();
     let intent = OverviewDrop {
         window,
@@ -6970,47 +6982,19 @@ fn overview_drop_rejects_missing_window_workspace_and_display_before_mutation() 
                 ))
             }
         }
-        let (reply, rx) = std::sync::mpsc::sync_channel(1);
         let before = reactor.layout_calculations.len();
-        reactor.handle_event(Event::OverviewDrop { intent: invalid, reply });
-        assert!(!rx.recv().unwrap());
+        assert!(!overview_drop(&mut reactor, invalid));
         assert_eq!(reactor.layout_calculations.len(), before);
-        assert_eq!(
-            reactor.layout_manager.layout_engine.workspaces().workspace_for_window(
-                &reactor.windows,
-                space,
-                window
-            ),
-            Some(source)
-        );
+        assert_eq!(assigned(&reactor), Some(source));
     }
     let screens = std::mem::take(&mut reactor.space_state.screens);
-    let removed = intent.clone();
-    let (reply, rx) = std::sync::mpsc::sync_channel(1);
     let before = reactor.layout_calculations.len();
-    reactor.handle_event(Event::OverviewDrop { intent: removed, reply });
-    assert!(!rx.recv().unwrap());
+    assert!(!overview_drop(&mut reactor, intent.clone()));
     assert_eq!(reactor.layout_calculations.len(), before);
-    assert_eq!(
-        reactor.layout_manager.layout_engine.workspaces().workspace_for_window(
-            &reactor.windows,
-            space,
-            window
-        ),
-        Some(source)
-    );
-    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    assert_eq!(assigned(&reactor), Some(source));
     reactor.space_state.screens = screens;
-    reactor.handle_event(Event::OverviewDrop { intent, reply });
-    assert!(rx.recv().unwrap());
-    assert_ne!(
-        reactor.layout_manager.layout_engine.workspaces().workspace_for_window(
-            &reactor.windows,
-            space,
-            window
-        ),
-        Some(source)
-    );
+    assert!(overview_drop(&mut reactor, intent));
+    assert_ne!(assigned(&reactor), Some(source));
 }
 
 #[test]
@@ -7035,10 +7019,8 @@ fn overview_cross_display_drop_arranges_only_source_and_destination_spaces() {
         target: None,
         frame: None,
     };
-    let (reply, rx) = std::sync::mpsc::sync_channel(1);
     let before = reactor.layout_calculations.len();
-    reactor.handle_event(Event::OverviewDrop { intent, reply });
-    assert!(rx.recv().unwrap());
+    assert!(overview_drop(&mut reactor, intent));
     assert_eq!(&reactor.layout_calculations[before..], &[source, destination]);
     assert!(
         reactor
@@ -9570,11 +9552,7 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             )),
             "the overview must own the only visible transition"
         );
-        let prepared = drain_rx(&mut wm_rx)
-            .find_map(|e| match e {
-                WmEvent::OverviewActivationTarget(target) => Some(target),
-                _ => None,
-            })
+        let prepared = overview_target(&mut wm_rx)
             .expect("workspace preparation must reply before revealing native windows");
         assert_eq!(
             (prepared.workspace, prepared.window, prepared.stamp),
@@ -9732,12 +9710,8 @@ fn overview_activation_arranges_and_focuses_under_cover() {
             window: None,
             transition: Some(stamp),
         });
-        let empty_target = drain_rx(&mut wm_rx)
-            .find_map(|e| match e {
-                WmEvent::OverviewActivationTarget(target) => Some(target),
-                _ => None,
-            })
-            .expect("empty workspaces must acknowledge preparation too");
+        let empty_target =
+            overview_target(&mut wm_rx).expect("empty workspaces must acknowledge preparation too");
         assert_eq!(empty_target.workspace, empty);
         assert!(empty_target.window.is_none() && empty_target.frames.is_empty());
     }
@@ -10447,6 +10421,52 @@ fn master_stack_master_area_survives_its_window_going_away() {
             "{away:?}: the returning window gets its master slot back"
         );
     }
+}
+
+#[test]
+fn overview_catalog_activation_and_drop_respect_window_admission() {
+    let rules = r#"app_rules = [
+        { app_id = "com.testapp1", manage = true, floating = true },
+        { app_id = "com.testapp2", manage = false },
+    ]"#;
+    let mut reactor = test_reactor_with_workspace_settings(&toml::from_str(rules).unwrap());
+    let mut apps = Apps::new();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    let floating = WindowId::new(1, 1);
+    let mut windows = make_windows(2);
+    windows[0].is_standard = false;
+    windows[1].is_minimized = true;
+    make_active_app(&mut apps, &mut reactor, 1, windows, Some(floating));
+    make_active_app(&mut apps, &mut reactor, 2, vec![make_window(3)], None);
+
+    let workspaces = reactor.query_workspaces(Some(space));
+    let cards: Vec<_> = workspaces.iter().flat_map(|ws| &ws.windows).collect();
+    assert_eq!(cards.iter().map(|card| card.id).collect::<Vec<_>>(), [floating]);
+    assert!(cards[0].is_floating && !cards[0].info.is_standard);
+
+    let (wm, mut events) = actor::channel();
+    reactor.channels.wm_sender = Some(wm);
+    reactor.handle_event(Event::OverviewSelectWorkspace {
+        display: workspaces[0].display_uuid.clone().unwrap(),
+        workspace: workspaces[0].workspace_id,
+        window: Some(floating),
+        transition: Some(Instant::now()),
+    });
+    let frame = reactor.windows.window(floating).unwrap().frame_monotonic;
+    let target = overview_target(&mut events).unwrap();
+    assert_eq!(target.window, Some(floating));
+    assert_eq!(target.frames, [(floating, frame)]);
+
+    let intent = OverviewDrop {
+        window: floating,
+        workspace: workspaces[1].workspace_id,
+        target: None,
+        frame: Some(CGRect::new(CGPoint::new(80., 60.), CGSize::new(640., 480.))),
+    };
+    assert!(overview_drop(&mut reactor, intent));
+    assert_eq!(workspace_position(&mut reactor, floating), Some((space, 1)));
 }
 
 #[test]

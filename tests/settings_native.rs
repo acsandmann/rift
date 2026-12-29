@@ -46,6 +46,9 @@ fn main() {
     } else if args.iter().any(|arg| arg == "--animations") {
         settings::native_tests::run_animations(ui);
         println!("Animations page controls, preview transitions and teardown passed");
+    } else if args.iter().any(|arg| arg == "--gestures") {
+        settings::native_tests::run_gestures(ui);
+        println!("Gestures page cards, editors, links, search and teardown passed");
     } else if args.iter().any(|arg| arg == "--about") {
         settings::native_tests::run_about(ui);
         settings::native_tests::run_update_settings(ui);

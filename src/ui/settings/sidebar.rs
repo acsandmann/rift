@@ -19,7 +19,7 @@ pub(super) fn new(ui: &Ui, select: impl FnMut(Category) + 'static) -> SettingsSi
                 Category::Layouts => SettingsBadge::Blue,
                 Category::Workspaces => SettingsBadge::Violet,
                 Category::Rules => SettingsBadge::Brown,
-                Category::Keyboard | Category::Mouse => SettingsBadge::Slate,
+                Category::Keyboard | Category::Mouse | Category::Gestures => SettingsBadge::Slate,
                 Category::Animations
                 | Category::MenuBar
                 | Category::Overview

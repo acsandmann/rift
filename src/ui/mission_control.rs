@@ -25,6 +25,7 @@ use objc2_quartz_core::{
 };
 
 use crate::actor::app::WindowId;
+use crate::actor::gesture::{Control, OverviewMotion};
 use crate::actor::mission_control::{Event, Input, Sender};
 use crate::actor::reactor::{OverviewDrop, OverviewTarget, ReactorHandle};
 use crate::common::config::MissionControlSettings;
@@ -106,6 +107,19 @@ impl Camera {
         self.position = CGPoint::new(world.x - pivot.x / self.zoom, world.y - pivot.y / self.zoom);
     }
 
+    /// Interpolates the projected scene, so both edges move linearly on screen.
+    fn mix(self, to: Self, t: f64) -> Self {
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let zoom = mix(self.zoom, to.zoom);
+        let project = |a: f64, b: f64| mix(a * self.zoom, b * to.zoom) / zoom;
+        let x = project(self.position.x, to.position.x);
+        let y = project(self.position.y, to.position.y);
+        Self {
+            zoom,
+            position: CGPoint::new(x, y),
+        }
+    }
+
     fn fit(frame: CGRect, viewport: CGSize) -> Self {
         let zoom = ((viewport.width - 112.) / frame.size.width.max(1.))
             .min((viewport.height - 160.) / frame.size.height.max(1.))
@@ -177,25 +191,26 @@ impl Motion {
             MotionCurve::Smooth => t * t * (3. - 2. * t),
             MotionCurve::Retarget(slope) => t * (slope + t * (3. - 2. * slope + t * (slope - 2.))),
         };
-        let mix = |a: f64, b: f64| a + (b - a) * t;
-        let zoom = mix(self.from.zoom, self.to.zoom);
-        (
-            Camera {
-                zoom,
-                position: CGPoint::new(
-                    mix(
-                        self.from.position.x * self.from.zoom,
-                        self.to.position.x * self.to.zoom,
-                    ) / zoom,
-                    mix(
-                        self.from.position.y * self.from.zoom,
-                        self.to.position.y * self.to.zoom,
-                    ) / zoom,
-                ),
-            },
-            t >= 1.,
-        )
+        (self.from.mix(self.to, t), t >= 1.)
     }
+}
+
+/// Softly resists travel past the fully opened Overview.
+fn rubber_band(progress: f64) -> f64 {
+    let progress = progress.max(0.);
+    progress.min(1.) + 0.14 * ((progress - 1.).max(0.) / 0.35).tanh()
+}
+fn smoothstep(t: f64) -> f32 {
+    let t = t.clamp(0., 1.);
+    (t * t * (3. - 2. * t)) as f32
+}
+/// Duration and initial slope that settle the remaining `delta` after a release.
+fn release_motion(duration: f64, delta: f64, velocity: f64, overshoot: bool) -> (f64, f64) {
+    let min = if overshoot { 0.14 } else { 0.10 };
+    let max = if overshoot { 0.22 } else { duration.max(0.18) };
+    let duration = (duration * (0.45 + 0.55 * delta.abs().min(1.))).clamp(min, max);
+    let slope = (velocity * duration / delta).clamp(1.5, 3.);
+    (duration, if delta.abs() > 1e-4 { slope } else { 0. })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,25 +279,25 @@ fn layer(frame: CGRect, scale: f64) -> Retained<CALayer> {
     l
 }
 fn decoration_fade(layer: &CALayer, shadow: bool, to: f32, duration: f64) {
-    let displayed = unsafe { layer.presentationLayer() };
+    let displayed = (duration > 0.).then(|| unsafe { layer.presentationLayer() }).flatten();
     let from = if shadow {
         displayed.as_deref().unwrap_or(layer).shadowOpacity()
     } else {
         displayed.as_deref().unwrap_or(layer).opacity()
     };
     let key = NSString::from_str(if shadow { "shadowOpacity" } else { "opacity" });
-    let animation = CABasicAnimation::animationWithKeyPath(Some(&key));
-    unsafe {
-        animation.setFromValue(Some(&NSNumber::new_f32(from)));
-        animation.setToValue(Some(&NSNumber::new_f32(to)));
-    }
-    animation.setDuration(duration);
     if shadow {
         layer.setShadowOpacity(to);
     } else {
         layer.setOpacity(to);
     }
     if duration > 0. && from != to {
+        let animation = CABasicAnimation::animationWithKeyPath(Some(&key));
+        unsafe {
+            animation.setFromValue(Some(&NSNumber::new_f32(from)));
+            animation.setToValue(Some(&NSNumber::new_f32(to)));
+        }
+        animation.setDuration(duration);
         layer.addAnimation_forKey(&animation, Some(&key));
     } else {
         layer.removeAnimationForKey(&key);
@@ -522,18 +537,14 @@ impl SceneWindow {
     }
 }
 
-fn is_overview_window(w: &RuntimeWindowData) -> bool {
-    !w.info.is_minimized && w.info.is_standard && w.info.sys_id.is_some()
-}
-
 // Translate scrolling workspaces around remembered focus; camera motion never relayouts them.
 fn workspace_offset(ws: &RuntimeWorkspaceData, info: &ScreenInfo) -> f64 {
     if ws.layout_mode != "scrolling" {
         return (info.frame.size.width - ws.display_frame.size.width) / 2.;
     }
     ws.focused_window
-        .and_then(|id| ws.windows.iter().find(|w| w.id == id && is_overview_window(w)))
-        .or_else(|| ws.windows.iter().find(|w| is_overview_window(w)))
+        .and_then(|id| ws.windows.iter().find(|w| w.id == id))
+        .or_else(|| ws.windows.first())
         .map(|w| {
             let frame = w.layout_frame.unwrap_or(w.info.frame);
             info.frame.size.width / 2. - (frame.mid().x - ws.display_frame.origin.x)
@@ -642,6 +653,8 @@ struct DisplayOverview {
     windows: Vec<SceneWindow>,
     camera: Camera,
     home: Camera,
+    /// Where a swipe that dismisses Overview lands.
+    desktop: Camera,
     motion: Option<Motion>,
     background: PreviewLayer,
     root: Retained<CALayer>,
@@ -792,6 +805,7 @@ impl DisplayOverview {
             windows: Vec::new(),
             camera,
             home: camera,
+            desktop: camera,
             motion: None,
             background,
             root,
@@ -820,7 +834,8 @@ impl DisplayOverview {
         };
         d.reconcile();
         d.home = d.default_camera();
-        d.camera = d.desktop_camera();
+        d.desktop = d.desktop_camera();
+        d.camera = d.desktop;
         d._window.order_above(None).ok()?;
         Some(d)
     }
@@ -895,9 +910,6 @@ impl DisplayOverview {
                 self.window_origin(ws)
             };
             for data in &ws.windows {
-                if !is_overview_window(data) {
-                    continue;
-                }
                 if let Some(i) = old.iter().position(|w| w.data.id == data.id) {
                     let mut w = old.remove(i);
                     let native = data.layout_frame.unwrap_or(data.info.frame);
@@ -1149,11 +1161,11 @@ impl DisplayOverview {
                 w.shadow.setHidden(hidden);
             }
             if opacity_changed {
-                w.shadow.setOpacity(if w.preview.has_frame() || decorations > 0. {
-                    1.
+                if w.preview.has_frame() {
+                    w.shadow.setOpacity(1.);
                 } else {
-                    0.
-                });
+                    decoration_fade(&w.shadow, false, decorations, self.decoration_duration);
+                }
                 decoration_fade(&w.shadow, true, 0.28 * decorations, self.decoration_duration);
             }
             if geometry {
@@ -1162,7 +1174,7 @@ impl DisplayOverview {
         }
         self.update_focus_ring(decorations);
         let percent = (self.camera.zoom * 100.).round() as i32;
-        if percent != self.last_percentage {
+        if !self.controls.isHidden() && percent != self.last_percentage {
             set_text(&self.percentage, &format!("{percent}%"));
             self.last_percentage = percent;
         }
@@ -1330,7 +1342,8 @@ impl DisplayOverview {
     fn warm_preview_sizes(&self, camera: Camera) -> impl Iterator<Item = WarmPreviewSize> + '_ {
         let desktop = self.desktop_camera();
         let viewport = self.bounds.size;
-        self.windows.iter().map(move |w| {
+        self.windows.iter().filter_map(move |w| {
+            let window_id = w.data.info.sys_id?.as_u32();
             let start = desktop.frame(w.world);
             let end = camera.frame(w.world);
             // CA interpolates the projected edges. Intersect the four intervals
@@ -1367,12 +1380,12 @@ impl DisplayOverview {
                 // Keep parked cards that stay offscreen at point resolution.
                 self.scale.min(1.) * camera.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
             };
-            WarmPreviewSize {
-                window_id: w.data.info.sys_id.unwrap().as_u32(),
+            Some(WarmPreviewSize {
+                window_id,
                 process_id: w.data.id.pid,
                 width: (w.world.size.width * scale).ceil().max(1.) as usize,
                 height: (w.world.size.height * scale).ceil().max(1.) as usize,
-            }
+            })
         })
     }
 
@@ -1381,10 +1394,11 @@ impl DisplayOverview {
             return;
         }
         let viewport = CGRect::new(CGPoint::ZERO, self.bounds.size);
-        let inventory_changed = self.sources.len() != self.windows.len()
-            || self.windows.iter().zip(&self.sources).any(|(w, s)| {
-                w.data.info.sys_id.unwrap().as_u32() != s.window_id || w.data.id.pid != s.process_id
-            });
+        let captured = self.windows.iter().filter_map(|w| Some((w, w.data.info.sys_id?.as_u32())));
+        let inventory_changed = captured
+            .clone()
+            .map(|(w, id)| (id, w.data.id.pid))
+            .ne(self.sources.iter().map(|s| (s.window_id, s.process_id)));
         // Interactive camera updates can arrive at 120+ Hz. Reuse the current
         // capture sizes until input settles instead of reconfiguring SCStreams
         // for every fractional zoom. The existing input clock covers this tail.
@@ -1402,9 +1416,9 @@ impl DisplayOverview {
                 1
             }
         };
-        let total_weight = self.windows.iter().map(&weight).sum::<usize>().max(1);
+        let total_weight = captured.clone().map(|(w, _)| weight(w)).sum::<usize>().max(1);
         self.sources.clear();
-        for w in &self.windows {
+        for (w, window_id) in captured {
             let projected = camera.frame(w.world);
             let visible = intersects(projected, viewport) || self.dragged == Some(w.data.id);
             let important = selected == Some(w.data.id);
@@ -1423,7 +1437,7 @@ impl DisplayOverview {
             let width = (width as f64 * shrink).floor().max(1.) as usize;
             let height = (height as f64 * shrink).floor().max(1.) as usize;
             self.sources.push(cgs::screencapture::preview::PreviewSource {
-                window_id: w.data.info.sys_id.unwrap().as_u32(),
+                window_id,
                 process_id: w.data.id.pid,
                 mode: if visible {
                     cgs::screencapture::preview::CaptureMode::Live
@@ -1725,12 +1739,6 @@ fn start_display(
         }
         d.capture_dirty.store(true, Ordering::Release);
     }
-
-    if d.captures.is_none() {
-        d.camera = d.home;
-        d.background.layer().setOpacity(1.);
-        d.apply_camera(1.);
-    }
 }
 
 struct Drag {
@@ -1755,17 +1763,102 @@ impl Drag {
         if let Some(canvas) = &mut self.canvas
             && let Some(owner) = &source.captures
             && let Some(w) = source.windows.iter().find(|w| w.data.id == self.window)
-            && let Some(frame) = owner.captured_frame(w.data.info.sys_id.unwrap().as_u32())
+            && let Some(frame) = w.data.info.sys_id.and_then(|id| owner.captured_frame(id.as_u32()))
         {
             canvas.set_surface_frame(&frame);
         }
     }
 }
 
-// Waiting keeps the real desktop visible until an actual preview has presented.
+/// A swipe driving the camera between the desktop (0) and Overview (1).
+struct ScrubState {
+    session: u64,
+    opening: bool,
+    base: f64,
+    progress: f64,
+    target: f64,
+    last_frame: Instant,
+    control: Control,
+}
+impl ScrubState {
+    fn new(session: u64, opening: bool, base: f64, now: Instant, control: Control) -> Self {
+        Self {
+            session,
+            opening,
+            base,
+            progress: base,
+            target: base,
+            last_frame: now,
+            control,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        const SCRUB_TAU: f64 = 0.016;
+        if let Some(motion) = self.control.latest_overview(self.session) {
+            self.target = rubber_band(self.base + motion.travel);
+        }
+        let dt = now.duration_since(self.last_frame).as_secs_f64().min(0.05);
+        self.last_frame = now;
+        self.progress += (self.target - self.progress) * (1. - (-dt / SCRUB_TAU).exp());
+        if dt == 0. || (self.target - self.progress).abs() < 5e-4 {
+            self.progress = self.target;
+        }
+    }
+
+    /// Whether releasing now settles in Overview. Decides from raw, unsmoothed travel.
+    fn commits(&self, travel: f64, velocity: f64, threshold: f64, cancelled: bool) -> bool {
+        if cancelled {
+            return !self.opening;
+        } else if velocity.abs() >= 1.6 {
+            return velocity > 0.;
+        }
+        let projected = self.base + travel + velocity * 0.14;
+        let threshold = threshold.clamp(0., 1.);
+        if self.opening {
+            projected >= threshold
+        } else {
+            projected > 1. - threshold
+        }
+    }
+
+    fn camera(&self, desktop: Camera, overview: Camera) -> Camera {
+        // Overshooting a zoom out must not project the zoom through zero.
+        let span = (desktop.zoom - overview.zoom).max(f64::MIN_POSITIVE);
+        desktop.mix(overview, self.progress.min(1. + overview.zoom * 0.5 / span))
+    }
+
+    fn decorations(&self) -> f32 { smoothstep((self.progress - 0.08) / 0.52) }
+
+    fn apply(&self, displays: &mut [DisplayOverview]) -> bool {
+        let decorations = self.decorations();
+        let wallpaper = smoothstep(self.progress / 0.12);
+        let mut changed = false;
+        for d in displays {
+            let camera = self.camera(d.desktop, d.home);
+            // An empty workspace keeps its camera still while the wallpaper fades.
+            if d.motion.take().is_some()
+                || d.applied != Some((camera, decorations))
+                || d.background.layer().opacity() != wallpaper
+            {
+                d.decoration_duration = 0.;
+                d.camera = camera;
+                decoration_fade(d.background.layer(), false, wallpaper, 0.);
+                d.apply_camera(decorations);
+                changed = true;
+            }
+            d.request_camera_frame();
+        }
+        changed
+    }
+}
+
+// Waiting keeps the real desktop visible until an actual preview has presented, along
+// with a swipe that is already pulling Overview open.
 // Exiting keeps textures until the reactor has installed a visible, matching real window.
 enum Phase {
-    Waiting(Instant),
+    Waiting(Instant, Option<ScrubState>),
+    Scrubbing(ScrubState),
     Entering,
     Overview,
     Exiting {
@@ -1774,6 +1867,10 @@ enum Phase {
         target_ready: bool,
         focus_ready: bool,
     },
+}
+
+impl Phase {
+    fn presented(&self) -> bool { matches!(self, Phase::Entering | Phase::Overview) }
 }
 
 struct ExitScene {
@@ -1881,7 +1978,7 @@ impl OverviewSession {
             pending_drop: None,
             pressed: None,
             drop: None,
-            phase: Phase::Waiting(Instant::now()),
+            phase: Phase::Waiting(Instant::now(), None),
             exit: None,
             reveal: None,
             wake: None,
@@ -1919,7 +2016,9 @@ impl OverviewSession {
         enabled: bool,
         wake: crate::actor::mission_control::Sender,
         mut cache: Option<&mut PreviewCache>,
+        gesture: Option<(u64, Control)>,
     ) {
+        let swipe = gesture.is_some();
         let _tx = LayerTransaction::disabled().flush_on_commit();
         self.activate_display(self.active);
         self.wake = Some(wake.clone());
@@ -1928,23 +2027,113 @@ impl OverviewSession {
         for d in &mut self.displays {
             d.capture_pixels = pixels;
             start_display(d, enabled, &wake, cache.as_deref_mut());
+            if !swipe && d.captures.is_none() {
+                d.camera = d.home;
+                d.background.layer().setOpacity(1.);
+                d.apply_camera(1.);
+            }
         }
         self.selection = self.displays[self.active].selection;
         self.change_selection(self.selection);
         // Cached IOSurfaces are already presentable. Submit the warm opening
         // before source inventory changes can initialize or resize captures.
         drop(_tx);
-        self.pump_previews();
+        if let Some((session, control)) = gesture {
+            self.begin_gesture(session, true, control);
+        } else {
+            self.pump_previews();
+        }
         for d in &mut self.displays {
             d.update_sources_at(d.selection.window, true, d.home);
         }
-        if self.displays.iter().all(|d| d.captures.is_none() || d.windows.is_empty()) {
+        if !swipe && self.displays.iter().all(|d| d.captures.is_none() || d.windows.is_empty()) {
             self.phase = Phase::Overview;
             for d in &mut self.displays {
                 d.background.layer().setOpacity(1.);
                 d.apply_camera(1.);
             }
         }
+    }
+
+    pub fn begin_gesture(&mut self, session: u64, opening: bool, control: Control) {
+        let _tx = LayerTransaction::disabled().flush_on_commit();
+        let now = Instant::now();
+        let settled = matches!(self.phase, Phase::Overview);
+        let exiting = matches!(self.phase, Phase::Exiting { .. });
+        for d in &mut self.displays {
+            if !exiting {
+                d.sample(now);
+            }
+            if settled {
+                d.home = d.camera;
+            }
+            d.desktop = match &d.motion {
+                Some(exit) if exiting && opening => exit.to,
+                _ => d.desktop_camera(),
+            };
+        }
+        if exiting {
+            self.interrupt();
+        }
+        let d = &self.displays[self.active];
+        let span = d.desktop.zoom - d.home.zoom;
+        let base = if matches!(self.phase, Phase::Waiting(..)) {
+            0.
+        } else if settled || span.abs() <= 1e-6 {
+            f64::from(settled || !opening)
+        } else {
+            ((d.desktop.zoom - d.camera.zoom) / span).clamp(0., 1.)
+        };
+        let mut scrub = ScrubState::new(session, opening, base, now, control);
+        scrub.advance(now);
+        if let Phase::Waiting(_, pending) = &mut self.phase {
+            *pending = Some(scrub);
+            self.pump_previews();
+        } else {
+            scrub.apply(&mut self.displays);
+            self.phase = Phase::Scrubbing(scrub);
+        }
+    }
+
+    /// Returns true if the actor can dismiss immediately without a handoff.
+    pub fn end_gesture(&mut self, motion: OverviewMotion, cancelled: bool, threshold: f64) -> bool {
+        let (Phase::Waiting(_, Some(scrub)) | Phase::Scrubbing(scrub)) = &self.phase else {
+            return false;
+        };
+        if scrub.session != motion.session {
+            return false;
+        }
+        let overview = scrub.commits(motion.travel, motion.velocity, threshold, cancelled);
+        let progress = scrub.progress;
+        if let Phase::Waiting(_, pending) = &mut self.phase {
+            *pending = None;
+            return !overview;
+        }
+        if !overview && (progress <= 0.005 || !self.needs_handoff()) {
+            return true;
+        }
+        let _tx = LayerTransaction::disabled().flush_on_commit();
+        let delta = f64::from(overview) - progress;
+        let overshoot = overview && progress > 1.;
+        let (duration, slope) = release_motion(self.duration, delta, motion.velocity, overshoot);
+        for d in &mut self.displays {
+            d.animate(if overview { d.home } else { d.desktop }, duration);
+            d.motion.as_mut().unwrap().curve = MotionCurve::Retarget(slope);
+            if overview {
+                decoration_fade(d.background.layer(), false, 1., duration.min(0.12));
+            } else if progress < 0.12 {
+                // The wallpaper is still translucent; do not snap it away on dismiss.
+                decoration_fade(d.background.layer(), false, 0., duration);
+            }
+            d.decoration_duration = self.fade_duration.min(if overview { duration } else { 0.12 });
+            d.apply_camera(f32::from(overview));
+        }
+        if overview {
+            self.phase = Phase::Entering;
+        } else {
+            self.begin_exit(None, true);
+        }
+        false
     }
 
     pub(crate) fn retain_previews(&mut self, cache: &mut Option<PreviewCache>) {
@@ -2002,7 +2191,7 @@ impl OverviewSession {
                     && s.info.backing_scale == d.scale
             })
         };
-        let same_displays = self.displays.iter().all(matches_display);
+        let mut same_displays = self.displays.iter().all(matches_display);
         let active_uuid = self.displays.get(self.active).map(|d| &d.info.display_uuid);
         // Workspace activation changes the live model behind us. Keep the visible
         // scene stable until the handoff; topology changes must still tear down hosts.
@@ -2087,12 +2276,12 @@ impl OverviewSession {
             ) {
                 if let Some(wake) = &self.wake {
                     start_display(&mut d, self.previews, wake, None);
-                    d.update_sources_at(d.selection.window, true, d.home);
                 }
                 d.camera = d.home;
                 d.background.layer().setOpacity(1.);
                 d.apply_camera(1.);
                 self.displays.push(d);
+                same_displays = false;
             }
         }
         let pixels = CAPTURE_PIXELS / self.displays.len().max(1);
@@ -2136,17 +2325,20 @@ impl OverviewSession {
                     .and_then(|ws| ws.focused_window);
             }
             d.update_stacking(d.selection.window);
+            let scrubbing = matches!(self.phase, Phase::Scrubbing(_));
+            // Keep an interrupted exit's destination across workspace-only refreshes.
+            if !scrubbing || !same_displays {
+                d.desktop = d.desktop_camera();
+            }
+            if scrubbing {
+                d.invalidate_scene();
+                continue;
+            }
             if empty && !d.windows.is_empty() {
                 d.home = d.default_camera();
                 d.animate(d.home, self.duration);
             }
-            d.apply_camera(
-                if matches!(self.phase, Phase::Waiting(_) | Phase::Exiting { .. }) {
-                    0.
-                } else {
-                    1.
-                },
-            );
+            d.apply_camera(f32::from(self.phase.presented()));
             d.update_sources_at(d.selection.window, true, d.camera);
         }
         if self.drag.as_ref().is_some_and(|drag| {
@@ -2184,6 +2376,9 @@ impl OverviewSession {
         self.selection = d.selection;
         self.change_selection(self.selection);
         self.activate_display(self.active);
+        if let Phase::Scrubbing(scrub) = &self.phase {
+            scrub.apply(&mut self.displays);
+        }
         if !self
             .displays
             .iter()
@@ -2195,7 +2390,7 @@ impl OverviewSession {
     }
 
     pub(crate) fn needs_handoff(&self) -> bool {
-        !matches!(self.phase, Phase::Waiting(_))
+        !matches!(self.phase, Phase::Waiting(..))
             && self.displays.get(self.active).is_some_and(|d| {
                 d.captures.is_some()
                     && d.windows.iter().any(|w| {
@@ -2264,37 +2459,42 @@ impl OverviewSession {
         } else {
             None
         };
-        if !matches!(self.phase, Phase::Exiting { .. }) {
+        if self.phase.presented() {
             d.home = d.motion.as_ref().map_or(d.camera, |m| m.to);
         }
         if !self.needs_handoff() {
             return action.or(Some(OverviewAction::Dismiss));
         }
         let dismiss = dismiss || action.is_none();
-        self.reveal = None;
-        self.pressed = None;
-        let window = if dismiss { None } else { self.selection.window };
-        for (index, d) in self.displays.iter_mut().enumerate() {
-            // Dismiss restores desktop focus; activation preserves the chosen preview.
-            d.update_stacking((!dismiss && index == self.active).then_some(window).flatten());
-        }
+        self.begin_exit(self.selection.window.filter(|_| !dismiss), dismiss);
         let now = Instant::now();
         for d in &mut self.displays {
             d.sample(now);
             d.motion = None;
         }
-        self.phase = Phase::Exiting {
-            window,
-            start: now,
-            target_ready: dismiss,
-            focus_ready: dismiss,
-        };
         // Existing layout geometry gives immediate feedback. The reactor still
         // owns the destination and native reveal; its reply retargets from the
         // actual presentation transform rather than restarting at overview.
         self.animate_exit_for(target, EXIT_MOTION);
         tracing::debug!(dismiss, "Overview close submitted");
         action
+    }
+
+    /// A dismissal needs no destination or focus from the reactor, so it starts `ready`.
+    fn begin_exit(&mut self, window: Option<WindowId>, ready: bool) {
+        self.reveal = None;
+        self.pressed = None;
+        for (index, d) in self.displays.iter_mut().enumerate() {
+            // Dismiss restores desktop focus; activation preserves the chosen preview.
+            d.update_stacking(window.filter(|_| index == self.active));
+            d.focus_ring.setHidden(true);
+        }
+        self.phase = Phase::Exiting {
+            window,
+            start: Instant::now(),
+            target_ready: ready,
+            focus_ready: ready,
+        };
     }
 
     pub(crate) fn activation_stamp(&self) -> Option<Instant> {
@@ -2467,7 +2667,7 @@ impl OverviewSession {
             d.sample(now);
             d.motion = None;
             d.applied = None;
-            d.background.layer().setOpacity(1.);
+            decoration_fade(d.background.layer(), false, 1., 0.);
             for w in &mut d.windows {
                 if let Some(presentation) = unsafe { w.shadow.presentationLayer() } {
                     w.world = presentation.frame();
@@ -2647,6 +2847,11 @@ impl OverviewSession {
             || self.pending_drop.is_some()
             || self.drag.is_some()
             || self.pressed.is_some())
+        {
+            return None;
+        }
+        if matches!(self.phase, Phase::Waiting(_, Some(_)) | Phase::Scrubbing(_))
+            && !matches!(input, Input::Move(_) | Input::Dismiss | Input::Activate)
         {
             return None;
         }
@@ -3249,7 +3454,10 @@ impl OverviewSession {
         }
         let _tx = LayerTransaction::disabled();
         let now = Instant::now();
-        if let Phase::Waiting(start) = self.phase {
+        let drag_frame =
+            self.displays.iter().any(|d| d.clock.as_ref().is_some_and(|c| c.has_update()));
+        let scrub_frame = drag_frame || matches!(self.phase, Phase::Waiting(..));
+        if let Phase::Waiting(start, ref mut pending) = self.phase {
             // Reading retained frames does not pump captures or initialize streams.
             // Test readiness against this wake's content, not the previous tick.
             for d in &mut self.displays {
@@ -3263,7 +3471,7 @@ impl OverviewSession {
                     }
                     for w in &mut d.windows {
                         if let Some(frame) =
-                            captures.captured_frame(w.data.info.sys_id.unwrap().as_u32())
+                            w.data.info.sys_id.and_then(|id| captures.captured_frame(id.as_u32()))
                             && frame.process_id() == w.data.id.pid
                             && w.set_frame(&frame)
                         {
@@ -3274,8 +3482,9 @@ impl OverviewSession {
             }
             let ready = self.displays.iter().all(|d| {
                 let view = CGRect::new(CGPoint::ZERO, d.bounds.size);
-                let mut shown =
-                    d.windows.iter().filter(|w| intersects(d.camera.frame(w.world), view));
+                let mut shown = d.windows.iter().filter(|w| {
+                    w.data.info.sys_id.is_some() && intersects(d.camera.frame(w.world), view)
+                });
                 // No window on screen: nothing to wait for.
                 d.captures.is_none()
                     || shown.clone().next().is_none()
@@ -3288,21 +3497,27 @@ impl OverviewSession {
                     ready,
                     "Overview opening submitted"
                 );
-                self.phase = Phase::Entering;
-                for d in &mut self.displays {
-                    d.decoration_duration = self.fade_duration;
-                    d.animate(d.home, self.duration);
-                    d.motion.as_mut().unwrap().curve = MotionCurve::Enter;
-                    d.background.layer().setOpacity(1.);
+                self.phase = pending.take().map_or(Phase::Entering, Phase::Scrubbing);
+                if matches!(self.phase, Phase::Entering) {
+                    for d in &mut self.displays {
+                        d.decoration_duration = self.fade_duration;
+                        d.animate(d.home, self.duration);
+                        d.motion.as_mut().unwrap().curve = MotionCurve::Enter;
+                        d.background.layer().setOpacity(1.);
+                    }
                 }
             }
         }
+        let mut submitted = false;
+        if scrub_frame && let Phase::Scrubbing(scrub) = &mut self.phase {
+            scrub.advance(now);
+            submitted = scrub.apply(&mut self.displays);
+        }
         let decorations = match self.phase {
-            Phase::Waiting(_) | Phase::Exiting { target_ready: true, .. } => 0.,
+            Phase::Scrubbing(ref scrub) => scrub.decorations(),
+            Phase::Waiting(..) | Phase::Exiting { target_ready: true, .. } => 0.,
             _ => 1.,
         };
-        let drag_frame =
-            self.displays.iter().any(|d| d.clock.as_ref().is_some_and(|c| c.has_update()));
         if drag_frame && let Some(point) = self.drag.as_ref().filter(|d| d.pending).map(|d| d.point)
         {
             self.move_drag(point);
@@ -3334,7 +3549,7 @@ impl OverviewSession {
                 self.move_drag(point);
             }
         }
-        let mut submitted = false;
+        let scrubbing = matches!(self.phase, Phase::Scrubbing(_));
         for d in &mut self.displays {
             let tick = d.clock.as_ref().and_then(|clock| clock.latest());
             let completed = d.motion.as_ref().is_some_and(|m| m.completed.load(Ordering::Acquire));
@@ -3344,7 +3559,7 @@ impl OverviewSession {
             if completed
                 || d.motion.as_ref().is_some_and(|m| !m.submitted)
                 || d.applied.is_none()
-                || tick.is_some() && d.motion.is_none()
+                || tick.is_some() && d.motion.is_none() && !scrubbing
             {
                 submitted |= d.motion.as_ref().is_some_and(|motion| !motion.submitted);
                 d.apply_camera(decorations);
@@ -3356,7 +3571,7 @@ impl OverviewSession {
                 clock.set_paused(
                     (d.motion.as_ref().is_some_and(|m| m.submitted)
                         || d.motion.is_none()
-                            && !matches!(self.phase, Phase::Waiting(_) | Phase::Exiting { .. })
+                            && self.phase.presented()
                             && d.camera_input.elapsed() > Duration::from_millis(100))
                         && self.pressed.is_none()
                         && !self.drag.as_ref().is_some_and(|drag| {
@@ -3369,8 +3584,6 @@ impl OverviewSession {
             }
         }
         // Commit motion before source policy changes or capture pumping can block.
-        // A new animation must reach the custom CAContext before capture work.
-        // Subsequent display ticks only commit decoration changes normally.
         drop(if submitted {
             _tx.flush_on_commit()
         } else {
@@ -3380,9 +3593,7 @@ impl OverviewSession {
         for d in &mut self.displays {
             // Existing IOSurfaces keep updating during motion. Stream resizing
             // and snapshot/live policy changes wait until the camera settles.
-            if !matches!(self.phase, Phase::Waiting(_) | Phase::Exiting { .. })
-                && d.motion.is_none()
-            {
+            if self.phase.presented() && d.motion.is_none() {
                 d.update_sources_at(d.selection.window, false, d.camera);
             }
             if !matches!(self.phase, Phase::Exiting { .. })
@@ -3393,7 +3604,8 @@ impl OverviewSession {
                     tracing::warn!(?e, "Spatial capture update failed");
                 }
                 for w in &mut d.windows {
-                    if let Some(frame) = m.captured_frame(w.data.info.sys_id.unwrap().as_u32())
+                    if let Some(frame) =
+                        w.data.info.sys_id.and_then(|id| m.captured_frame(id.as_u32()))
                         && w.set_frame(&frame)
                     {
                         w.shadow.setOpacity(1.);
@@ -3555,19 +3767,12 @@ impl OverviewSession {
                 if !visible {
                     continue;
                 }
-                let Some(w) = d.windows.iter().find(|w| w.data.id == id) else {
+                let found = d.windows.iter().find(|w| w.data.id == id);
+                let found = found.and_then(|w| Some((w, native.get(&w.data.info.sys_id?)?)));
+                let Some((w, native)) = found.filter(|(_, native)| native.pid == id.pid) else {
                     continue;
                 };
-                let Some(sys_id) = w.data.info.sys_id else {
-                    return false;
-                };
-                let Some(native) = native.get(&sys_id) else {
-                    continue;
-                };
-                if native.pid != id.pid {
-                    continue;
-                }
-                if !is_ordered(sys_id) {
+                if !is_ordered(native.id) {
                     return false;
                 }
                 if local {
@@ -3606,19 +3811,10 @@ impl OverviewSession {
                 }
             }
         }
-        let aligned = window.is_none_or(|id| {
+        window.is_none_or(|id| {
             let Some(w) = d.windows.iter().find(|w| w.data.id == id) else {
                 return true;
             };
-            let Some(sys_id) = w.data.info.sys_id else {
-                return false;
-            };
-            let Some(native) = native.get(&sys_id) else {
-                return false;
-            };
-            if native.pid != id.pid || !is_ordered(sys_id) {
-                return false;
-            }
             let Some(ws) = d.workspaces.iter().find(|ws| ws.workspace_id == w.workspace) else {
                 return false;
             };
@@ -3626,6 +3822,13 @@ impl OverviewSession {
             // for native key focus too; never expose the previously focused app
             // while an asynchronous AX raise is still in flight.
             if crate::sys::window_server::key_focused_window(ws.space) != Some(id) {
+                return false;
+            }
+            let Some(sys_id) = w.data.info.sys_id else { return true };
+            let Some(native) = native.get(&sys_id) else {
+                return false;
+            };
+            if native.pid != id.pid || !is_ordered(sys_id) {
                 return false;
             }
             if ws.display_uuid.as_deref() != Some(&d.info.display_uuid) {
@@ -3637,8 +3840,7 @@ impl OverviewSession {
                 && (preview.origin.y + d.bounds.origin.y - native.frame.origin.y).abs() <= tolerance
                 && (preview.size.width - native.frame.size.width).abs() <= tolerance
                 && (preview.size.height - native.frame.size.height).abs() <= tolerance
-        });
-        aligned
+        })
     }
 }
 
@@ -3895,10 +4097,68 @@ mod tests {
     }
 
     #[test]
+    fn scrub_follows_display_time_and_settles_within_bounds() {
+        let camera = |zoom, x, y| Camera {
+            zoom,
+            position: CGPoint::new(x, y),
+        };
+        let (desktop, overview) = (camera(1., -100., 20.), camera(0.5, 40., 80.));
+        assert_eq!([0., 1.].map(|t| desktop.mix(overview, t)), [desktop, overview]);
+        let midpoint = desktop.mix(overview, 0.5);
+        assert_eq!(midpoint.zoom, 0.75);
+        assert_eq!(midpoint.project(CGPoint::ZERO), CGPoint::new(40., -30.));
+        assert_eq!([-1., 0.7, 1.].map(rubber_band), [0., 0.7, 1.]);
+        assert!((1.0..1.14).contains(&rubber_band(1.3)));
+        assert!((rubber_band(100.) - 1.14).abs() < 1e-9);
+        assert_eq!([-1., 0.25, 0.5, 2.].map(smoothstep), [0., 0.15625, 0.5, 1.]);
+        assert!((0..100).map(|i| smoothstep(i as f64 / 100.)).is_sorted());
+
+        let now = Instant::now();
+        let control = Control::new(&crate::common::config::Config::default());
+        let mut scrub = ScrubState::new(1, true, 0., now, control);
+        scrub.progress = 1.14;
+        assert!(scrub.camera(desktop, camera(MIN_ZOOM, 40., 80.)).zoom > 0.);
+        scrub.target = 0.2;
+        scrub.advance(now);
+        assert_eq!(scrub.progress, 0.2);
+        scrub.target = 1.;
+        scrub.advance(now + Duration::from_millis(16));
+        assert!((scrub.progress - (1. - 0.8 * (-1_f64).exp())).abs() < 1e-9);
+        for frame in 2..=8 {
+            scrub.advance(now + Duration::from_millis(16 * frame));
+        }
+        assert_eq!(scrub.progress, 1.);
+
+        let settle = |delta, velocity| release_motion(0.1, delta, velocity, false);
+        for sign in [-1., 1.] {
+            let slopes = [0., -1., 0.25, 1.].map(|v| settle(sign * 0.01, sign * v).1);
+            assert_eq!(slopes, [1.5, 1.5, 2.5, 3.]);
+            assert_eq!(settle(sign * 1e-4, 1.), (0.1, 0.));
+        }
+        assert_eq!(settle(0., 1.), (0.1, 0.));
+        assert_eq!(release_motion(0.1, -0.01, 0., true).0, 0.14);
+        assert_eq!(release_motion(1., -0.14, 0., true).0, 0.22);
+        for (opening, boundary) in [(true, 0.25), (false, 0.75)] {
+            scrub.opening = opening;
+            for (travel, velocity, threshold, cancelled, expected) in [
+                (boundary, 0., 0.25, false, opening),
+                (0.5, 0., 0.25, true, !opening),
+                (0., 1.6, 0.25, true, !opening),
+                (0., 1.6, 0.25, false, true),
+                (1., -1.6, 0.25, false, false),
+                (boundary - 0.1, 1., 0.25, false, true),
+                (boundary + 0.1, -1., 0.25, false, false),
+                (0., 0., if opening { -1. } else { 2. }, false, opening),
+            ] {
+                assert_eq!(scrub.commits(travel, velocity, threshold, cancelled), expected);
+            }
+        }
+    }
+
+    #[test]
     fn scrolling_workspace_centers_on_focused_window_across_scroll_offsets() {
         use crate::sys::app::WindowInfo;
         use crate::sys::screen::{ScreenId, SpaceId};
-        use crate::sys::window_server::WindowServerId;
 
         let display_frame = rect(1440., 25., 1600., 875.);
         let info = ScreenInfo {
@@ -3910,7 +4170,8 @@ mod tests {
             name: None,
             space: Some(SpaceId::new(1)),
         };
-        let make_window = |idx: u32, x: f64, width: f64, is_minimized: bool| RuntimeWindowData {
+        // Admission alone controls membership, even before a native ID arrives.
+        let make_window = |idx: u32, x: f64, width: f64| RuntimeWindowData {
             layout_frame: Some(rect(x, 25., width, 875.)),
             id: WindowId::new(42, idx + 1),
             is_floating: false,
@@ -3923,15 +4184,15 @@ mod tests {
             app_name: Some("App".into()),
             info: WindowInfo {
                 has_native_tabs: false,
-                is_standard: true,
+                is_standard: false,
                 is_root: true,
-                is_minimized,
+                is_minimized: false,
                 is_resizable: true,
                 title: String::new(),
                 frame: rect(x, 25., width, 875.),
                 min_size: None,
                 max_size: None,
-                sys_id: Some(WindowServerId::new(100 + idx)),
+                sys_id: None,
                 bundle_id: None,
                 path: None,
                 ax_role: None,
@@ -3943,12 +4204,12 @@ mod tests {
         let workspace_id = crate::model::VirtualWorkspaceId::default();
         for (scroll_shift, focused_idx) in [(0., 0), (-720., 1), (-1600., 2), (450., 0)] {
             let windows = vec![
-                make_window(0, display_frame.origin.x + scroll_shift, 700., false),
-                make_window(1, display_frame.origin.x + 720. + scroll_shift, 700., false),
-                make_window(2, display_frame.origin.x + 1440. + scroll_shift, 900., false),
+                make_window(0, display_frame.origin.x + scroll_shift, 700.),
+                make_window(1, display_frame.origin.x + 720. + scroll_shift, 700.),
+                make_window(2, display_frame.origin.x + 1440. + scroll_shift, 900.),
             ];
             let focused_id = windows[focused_idx].id;
-            let ws = RuntimeWorkspaceData {
+            let mut ws = RuntimeWorkspaceData {
                 workspace_id,
                 focused_window: Some(focused_id),
                 display_frame,
@@ -3978,30 +4239,9 @@ mod tests {
             let w2_world = ws.windows[2].layout_frame.unwrap().origin.x + origin_x;
             assert!((w1_world - w0_world - 720.).abs() < 1e-9);
             assert!((w2_world - w1_world - 720.).abs() < 1e-9);
+            ws.focused_window = None;
+            let first_mid = ws.windows[0].info.frame.mid().x + workspace_offset(&ws, &info);
+            assert!((first_mid - display_frame.origin.x - 800.).abs() < 1e-9);
         }
-
-        // Minimized focused windows are skipped in favor of visible overview windows.
-        let windows = vec![
-            make_window(0, display_frame.origin.x - 5000., 700., true),
-            make_window(1, display_frame.origin.x + 300., 700., false),
-        ];
-        let ws = RuntimeWorkspaceData {
-            workspace_id,
-            focused_window: Some(windows[0].id),
-            display_frame,
-            space: SpaceId::new(1),
-            id: "ws1".into(),
-            index: 0,
-            name: "1".into(),
-            layout_mode: "scrolling".into(),
-            is_active: true,
-            display_uuid: Some("display-1".into()),
-            is_focused: true,
-            window_count: windows.len(),
-            windows,
-        };
-        let origin_x = workspace_offset(&ws, &info) - ws.display_frame.origin.x;
-        let visible_mid = ws.windows[1].layout_frame.unwrap().mid().x + origin_x;
-        assert!((visible_mid - info.frame.size.width / 2.).abs() < 1e-9);
     }
 }

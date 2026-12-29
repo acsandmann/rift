@@ -9,7 +9,6 @@ use cgs::ui::text::Label;
 use cgs::ui::updates::UpdateCard;
 use cgs::ui::view::NativeView;
 use objc2_app_kit::{NSAccessibility, NSColor, NSFont, NSFontWeightSemibold};
-use objc2_foundation::NSString;
 
 use super::pages::centered;
 use super::*;
@@ -54,47 +53,30 @@ fn update_card(ui: &Ui, env: &Rc<Env>) -> Rc<UpdateCard> {
 }
 
 /// How updates arrive, linking to the switches in General.
-fn automatic_updates(f: &mut FormBuilder, model: &Rc<Model>) -> Rc<SettingsList<String>> {
-    let env = Rc::downgrade(&model.env);
-    let list = Rc::new(
-        SettingsList::new(&f.ui, |_: &String| "Automatic updates".into(), String::clone)
-            .navigation()
-            .trailing_summary()
-            .full_length()
-            .on_open(move |_| {
-                if let Some(env) = env.upgrade() {
-                    env.open(LinkTarget {
-                        page: Category::General,
-                        layout: None,
-                        section: "Updates",
-                        title: "Automatically download updates",
-                        identifier: Some(&schema::setting_identifier::<
-                            crate::common::config::Settings,
-                        >("auto_download_updates")),
-                    });
-                }
-            }),
-    );
-    list.ns_table_view()
-        .setAccessibilityLabel(Some(&NSString::from_str("Automatic updates")));
-    f.sync_when(
-        &list,
-        |s| {
-            let s = &s.settings;
-            match (
-                s.auto_download_updates,
-                s.auto_install_updates,
-                s.auto_restart_after_updates,
-            ) {
-                (false, ..) => "Off",
-                (true, false, _) => "Download",
-                (true, true, false) => "Download and install",
-                (true, true, true) => "Install and restart",
-            }
-        },
-        |list, summary| list.set_rows_if_changed(vec![(*summary).to_owned()]),
-    );
-    list
+fn automatic_updates(f: &mut FormBuilder) -> Rc<SettingsLinkList> {
+    const TITLE: &str = "Automatic updates";
+    let summary = |s: &ConfigSource| {
+        let s = &s.settings;
+        match (
+            s.auto_download_updates,
+            s.auto_install_updates,
+            s.auto_restart_after_updates,
+        ) {
+            (false, ..) => "Off",
+            (true, false, _) => "Download",
+            (true, true, false) => "Download and install",
+            (true, true, true) => "Install and restart",
+        }
+    };
+    let link = move |s: &ConfigSource| [(TITLE, "arrow.down.circle", summary(s).into())];
+    f.links(TITLE, link, |_| LinkTarget {
+        section: "Updates",
+        title: "Automatically download updates",
+        identifier: Some(schema::setting_identifier::<crate::common::config::Settings>(
+            "auto_download_updates",
+        )),
+        ..Default::default()
+    })
 }
 
 fn resources(ui: &Ui) -> Section {
@@ -150,7 +132,7 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
     let mut f = FormBuilder::new(ui, model);
     let update = Section::new(&ui, "Software Update")
         .content(update_card(&ui, &model.env))
-        .content(automatic_updates(&mut f, model));
+        .content(automatic_updates(&mut f));
     f.finish(
         SettingsPage::new(&ui, "")
             .section(identity(&ui))

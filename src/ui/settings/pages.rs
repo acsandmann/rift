@@ -61,6 +61,7 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
         Category::About => super::about::page(ui, model),
         Category::Advanced => advanced(ui, model),
         Category::Layouts => unreachable!("Layouts owns its inline inspector"),
+        Category::Gestures => unreachable!("Gestures owns its inline inspector"),
     }
 }
 
@@ -557,6 +558,8 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
                     .tooltip("Recommended. Motion shows where columns move as the strip scrolls."),
                 );
             page = page.push(navigation);
+            let gestures = super::gestures::link(&mut f, Some(super::gestures::Target::Scrolling));
+            page = page.push(subsection("Trackpad gestures").content(gestures));
             subsection("Window placement").row(insertion_point!(scrolling))
         }
         LayoutMode::Floating => return f.finish(page),
@@ -706,38 +709,7 @@ fn input(ui: Ui, model: &Rc<Model>) -> Page {
     let mut page = SettingsPage::new(&ui, "");
     let section = f.schema_section("Focus", "pointer", |s| &s.settings, |s| &mut s.settings);
     page = page.section(section);
-    let section = f.schema_section(
-        "Workspace swipes",
-        "main",
-        |s| &s.settings.gestures,
-        |s| &mut s.settings.gestures,
-    );
-    let tuning = f.schema_section(
-        "",
-        "advanced",
-        |s| &s.settings.gestures,
-        |s| &mut s.settings.gestures,
-    );
-    page = page.section(section.content(Disclosure::new(&ui, "Advanced swipe settings", tuning)));
-    let mut section = Section::new(&ui, "Scrolling layout gestures")
-        .description("These gestures navigate the Scrolling layout strip.");
-    let mut tuning = Section::new(&ui, "");
-    for field in ScrollingGestureSettings::fields() {
-        let row = f.schema_field(
-            field,
-            |s| &s.settings.layout.scrolling.gestures,
-            |s| &mut s.settings.layout.scrolling.gestures,
-        );
-        if let Some(row) = row {
-            if matches!(field.key, "vertical_tolerance" | "workspace_switch_threshold") {
-                tuning = tuning.row(row);
-            } else {
-                section = section.row(row);
-            }
-        }
-    }
-    page =
-        page.section(section.content(Disclosure::new(&ui, "Advanced scrolling settings", tuning)));
+    page = page.section(super::gestures::link_section(&mut f, None));
 
     let mut section = Section::new(&ui, "Drag & Drop");
 

@@ -2,22 +2,18 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use cgs::ui::collection::SettingsList;
 use cgs::ui::controls::{
-    Button, CurveOption, CurvePicker, LayoutPreview, Popup, PreviewAnimation, PreviewWindow,
+    CurveOption, CurvePicker, LayoutPreview, Popup, PreviewAnimation, PreviewWindow,
 };
-use cgs::ui::layout::{GroupBox, HStack, Spacer};
+use cgs::ui::layout::HStack;
 use cgs::ui::motion::{
     AccessibilityObserver, FrameTimer, display_refresh_rate, reduce_motion, view_visible,
 };
-use cgs::ui::settings::{Section, SettingsPage, ValidationMessage};
-use cgs::ui::style::Font;
+use cgs::ui::settings::{PreviewStage, Section, SettingsPage, ValidationMessage};
 use cgs::ui::text::Caption;
-use cgs::ui::view::{NativeControl, NativeView};
-use cgs::ui::{CGPoint, CGRect, CGSize, Insets, Ui};
-use objc2_app_kit::{
-    NSAccessibility, NSBox, NSColor, NSControlSize, NSFocusRingType, NSLayoutAttribute,
-};
+use cgs::ui::view::NativeView;
+use cgs::ui::{CGPoint, CGRect, CGSize, Ui};
+use objc2_app_kit::{NSAccessibility, NSLayoutAttribute};
 
 use super::{
     Category, ConfigSource, FormBuilder, LinkTarget, Model, Page, defaults, layouts, schema,
@@ -170,11 +166,7 @@ impl AnimationPreview {
 
     fn schedule_next(self: &Rc<Self>, delay: Duration) {
         let weak = Rc::downgrade(self);
-        self.timer.schedule(delay, move || {
-            if let Some(preview) = weak.upgrade() {
-                preview.tick();
-            }
-        });
+        self.timer.schedule(delay, move || weak.upgrade().iter().for_each(Self::tick));
     }
 
     fn trigger(self: &Rc<Self>) {
@@ -262,83 +254,47 @@ impl AnimationPreview {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct RelatedRow {
-    title: &'static str,
-    symbol: &'static str,
-    summary: String,
-}
-
-fn related_settings(f: &mut FormBuilder, model: &Rc<Model>) -> Section {
+fn related_settings(f: &mut FormBuilder) -> Section {
     const TITLE: &str = "Other animation settings";
-    let ui = f.ui;
-    let env = Rc::downgrade(&model.env);
-    let list = Rc::new(
-        SettingsList::new(
-            &ui,
-            |row: &RelatedRow| row.title.to_owned(),
-            |row| row.summary.clone(),
-        )
-        .navigation()
-        .trailing_summary()
-        .full_length()
-        .symbols(|row| row.symbol.to_owned())
-        .on_open(move |index| {
-            let Some(env) = env.upgrade() else { return };
-            match index {
-                0 => env.open(LinkTarget {
-                    page: Category::Layouts,
-                    layout: Some(layouts::Target::Layout(LayoutMode::Scrolling)),
-                    section: "Navigation",
-                    title: "Animate navigation",
-                    identifier: None,
-                }),
-                1 => {
-                    let id = schema::setting_identifier::<MissionControlSettings>("fade_enabled");
-                    env.open(LinkTarget {
-                        page: Category::Overview,
-                        layout: None,
-                        section: "Transitions",
-                        title: "Fade transitions",
-                        identifier: Some(&id),
-                    });
-                }
-                _ => {}
-            }
-        }),
-    );
-    list.ns_table_view()
-        .setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(TITLE)));
-    f.sync_when(
-        &list,
-        |s| {
-            let mc = &s.settings.ui.mission_control;
-            vec![
-                RelatedRow {
-                    title: "Scrolling layout navigation",
-                    symbol: "rectangle.split.2x2",
-                    summary: if s.settings.layout.scrolling.animate.unwrap_or(true) {
-                        "On".into()
-                    } else {
-                        "Off".into()
-                    },
-                },
-                RelatedRow {
-                    title: "Overview transitions",
-                    symbol: "rectangle.3.group",
-                    summary: if !mc.enabled {
-                        "Overview off".into()
-                    } else if !mc.fade_enabled {
-                        "Off".into()
-                    } else {
-                        format!("Fade · {} ms", mc.fade_duration_ms.round() as u64)
-                    },
-                },
-            ]
+    let links = |s: &ConfigSource| {
+        let overview = &s.settings.ui.mission_control;
+        let scrolling = match s.settings.layout.scrolling.animate {
+            Some(false) => "Off",
+            _ => "On",
+        };
+        let transitions = match (overview.enabled, overview.fade_enabled) {
+            (false, _) => "Overview off".into(),
+            (_, false) => "Off".into(),
+            _ => format!("Fade · {} ms", overview.fade_duration_ms.round() as u64),
+        };
+        [
+            (
+                "Scrolling layout navigation",
+                "rectangle.split.2x2",
+                scrolling.into(),
+            ),
+            ("Overview transitions", "rectangle.3.group", transitions),
+        ]
+    };
+    let list = f.links(TITLE, links, |index| match index {
+        0 => LinkTarget {
+            page: Category::Layouts,
+            layout: Some(layouts::Target::Layout(LayoutMode::Scrolling)),
+            section: "Navigation",
+            title: "Animate navigation",
+            ..Default::default()
         },
-        |list, rows| list.set_rows_if_changed(rows.clone()),
-    );
-    Section::new(&ui, TITLE).content(list)
+        _ => LinkTarget {
+            page: Category::Overview,
+            section: "Transitions",
+            title: "Fade transitions",
+            identifier: Some(schema::setting_identifier::<MissionControlSettings>(
+                "fade_enabled",
+            )),
+            ..Default::default()
+        },
+    });
+    Section::new(&f.ui, TITLE).content(list)
 }
 
 pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
@@ -409,7 +365,9 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         interval: Duration::ZERO,
     });
     let windows = Rc::new(LayoutPreview::illustration(&ui, PREVIEW_SIZE));
-    let caption = Rc::new(Caption::new(&ui, ""));
+    windows.ns_view().setAccessibilityElement(false);
+    let (tooltip, replay) = ("Click to rearrange windows", "Replay animation preview");
+    let stage = PreviewStage::new(&ui, 172.0, tooltip, replay).card("Preview animation", &windows);
     let preview = Rc::new_cyclic(|weak: &Weak<AnimationPreview>| {
         let observer_weak = weak.clone();
         let observer = AccessibilityObserver::on_change(&ui, move || {
@@ -424,7 +382,7 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         AnimationPreview {
             windows: windows.clone(),
             curve,
-            caption: caption.clone(),
+            caption: stage.caption(),
             state,
             timer: FrameTimer::new(&ui),
             _accessibility: observer,
@@ -436,53 +394,6 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
             preview.sync(*config);
         }
     });
-    let weak = Rc::downgrade(&preview);
-    let trigger = move || {
-        if let Some(preview) = weak.upgrade() {
-            preview.trigger();
-        }
-    };
-    let emblem = Button::new(&ui, "").borderless().on_click(trigger.clone());
-    emblem.width(276.0);
-    emblem.height(172.0);
-    emblem.accessibility_label("Preview animation");
-    emblem.tooltip("Click to rearrange windows");
-    emblem.ns_button().setFocusRingType(NSFocusRingType::Exterior);
-    let v = windows.ns_view();
-    v.setAccessibilityElement(false);
-    emblem.ns_view().addSubview(v);
-    v.centerXAnchor()
-        .constraintEqualToAnchor(&emblem.ns_view().centerXAnchor())
-        .setActive(true);
-    v.centerYAnchor()
-        .constraintEqualToAnchor(&emblem.ns_view().centerYAnchor())
-        .setActive(true);
-    let (left, right) = (Spacer::new(&ui), Spacer::new(&ui));
-    let equal = left
-        .ns_view()
-        .widthAnchor()
-        .constraintEqualToAnchor(&right.ns_view().widthAnchor());
-    let stage = HStack::new(&ui).spacing(0.0).push(left).push(emblem).push(right).keep(preview);
-    equal.setActive(true);
-    let stage_box = GroupBox::with_insets(&ui, stage, Insets {
-        top: 20.0,
-        left: 16.0,
-        bottom: 20.0,
-        right: 16.0,
-    });
-    stage_box
-        .ns_view()
-        .downcast_ref::<NSBox>()
-        .unwrap()
-        .setFillColor(&NSColor::underPageBackgroundColor());
-    let replay = Button::new(&ui, "Replay")
-        .symbol_with_title("play.fill")
-        .borderless()
-        .on_click(trigger);
-    replay.control_size(NSControlSize::Small);
-    replay.ns_button().setFont(Some(&Font::caption()));
-    replay.accessibility_label("Replay animation preview");
-    let footer = HStack::new(&ui).spacing(12.0).push(caption).push(Spacer::new(&ui)).push(replay);
     let mut field = |key: &str| f.field(key, |s| &s.settings, |s| &mut s.settings);
     let transitions = Section::new(&ui, "Transitions")
         .row(field("animate"))
@@ -493,10 +404,10 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         field("respect_reduce_motion")
             .description("Keep layout animations off while macOS Reduce Motion is enabled."),
     );
-    let related = related_settings(&mut f, model);
+    let related = related_settings(&mut f);
     f.finish(
         SettingsPage::new(&ui, "")
-            .section(Section::form(&ui, "").content(stage_box).footer(footer))
+            .section(stage.on_replay(move || preview.trigger()).into_section())
             .section(transitions)
             .section(accessibility)
             .section(related),

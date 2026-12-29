@@ -10,8 +10,8 @@ use cgs::ui::input::TextField;
 use cgs::ui::menu::{Menu, MenuItem};
 use cgs::ui::navigation::{HeaderControls, NavigationSplitView, Toolbar};
 use cgs::ui::settings::{
-    Section, SettingsHistory, SettingsRow, SettingsWindow, Validation, ValidationMessage,
-    searchable_settings_sidebar,
+    Section, SettingsHistory, SettingsLink, SettingsLinkList, SettingsRow, SettingsWindow,
+    Validation, ValidationMessage, searchable_settings_sidebar,
 };
 use cgs::ui::text::Label;
 use cgs::ui::view::{NativeView, PageHost, View};
@@ -35,6 +35,7 @@ mod animations;
 mod applications;
 mod commands;
 mod editors;
+mod gestures;
 mod interface;
 mod interface_preview;
 mod layouts;
@@ -63,8 +64,9 @@ pub struct Request {
 }
 
 /// One Settings hierarchy; enum order is the sidebar order and cache index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Category {
+    #[default]
     General,
     Layouts,
     Workspaces,
@@ -72,6 +74,7 @@ pub(super) enum Category {
     Animations,
     Keyboard,
     Mouse,
+    Gestures,
     MenuBar,
     Overview,
     StackTabs,
@@ -83,14 +86,15 @@ impl Category {
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 12] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
     (Category::Rules, "Rules", "line.3.horizontal.decrease"),
     (Category::Animations, "Animations", "circle.dotted.and.circle"),
     (Category::Keyboard, "Keyboard", "keyboard"),
-    (Category::Mouse, "Mouse & Trackpad", "computermouse"),
+    (Category::Mouse, "Mouse", "computermouse"),
+    (Category::Gestures, "Gestures", "hand.draw"),
     (Category::MenuBar, "Menu Bar", "menubar.rectangle"),
     (Category::Overview, "Overview", "rectangle.3.group"),
     (Category::StackTabs, "Stack Tabs", "square.stack.3d.up"),
@@ -131,12 +135,15 @@ pub(super) fn ensure_app_icon(ui: &Ui) {
     });
 }
 
+#[derive(Default)]
 struct LinkTarget<'a> {
     page: Category,
     layout: Option<layouts::Target>,
+    gesture: Option<gestures::Target>,
+    /// The setting to reveal. An empty title opens the page without looking for one.
     section: &'a str,
     title: &'a str,
-    identifier: Option<&'a str>,
+    identifier: Option<String>,
 }
 
 /// Runtime context shared by the window model and its sheet drafts.
@@ -311,6 +318,7 @@ struct Router {
     selected: Cell<Category>,
     history: RefCell<SettingsHistory<Category>>,
     layouts: std::cell::OnceCell<Rc<layouts::Inspector>>,
+    gestures: std::cell::OnceCell<Rc<gestures::Inspector>>,
     title: Rc<Label>,
     toolbar: RefCell<Weak<Toolbar>>,
     sidebar: RefCell<Weak<SettingsSidebar>>,
@@ -348,6 +356,10 @@ impl Router {
         self.layouts.get_or_init(|| layouts::Inspector::new(self.ui, &self.model))
     }
 
+    fn gestures(&self) -> &Rc<gestures::Inspector> {
+        self.gestures.get_or_init(|| gestures::Inspector::new(self.ui, &self.model))
+    }
+
     fn open_target(&self, target: LinkTarget<'_>) {
         self.navigate(target.page);
         if target.page == Category::Layouts
@@ -355,16 +367,25 @@ impl Router {
         {
             self.layouts().select_target(layout);
         }
-        self.host.reveal_setting(target.section, target.title, target.identifier);
+        if let Some(gesture) = target.gesture {
+            self.gestures().select_target(gesture);
+        }
+        if target.page == Category::Gestures && target.identifier.is_none() {
+            self.gestures().scroll_to_top();
+        } else if !target.title.is_empty() {
+            let identifier = target.identifier.as_deref();
+            self.host.reveal_setting(target.section, target.title, identifier);
+        }
     }
 
     fn open_search(&self, entry: &search::Entry) {
         self.open_target(LinkTarget {
             page: entry.page,
             layout: entry.target(),
+            gesture: entry.gesture(),
             section: search::section(&entry.location),
             title: entry.title,
-            identifier: entry.identifier.as_deref(),
+            identifier: entry.identifier.clone(),
         });
     }
 
@@ -373,10 +394,10 @@ impl Router {
         self.title.set_text(id.title());
         if self.pages.borrow()[id.index()].is_none() {
             let page_timing = timing::start();
-            let page = if id == Category::Layouts {
-                self.layouts().page()
-            } else {
-                pages::build(self.ui, &self.model, id)
+            let page = match id {
+                Category::Layouts => self.layouts().page(),
+                Category::Gestures => self.gestures().page(),
+                _ => pages::build(self.ui, &self.model, id),
             };
             self.pages.borrow_mut()[id.index()] = Some(page);
             if id == Category::General {
@@ -476,6 +497,7 @@ impl Settings {
             selected: Cell::new(Category::General),
             history: RefCell::new(SettingsHistory::new(Category::General)),
             layouts: std::cell::OnceCell::new(),
+            gestures: std::cell::OnceCell::new(),
             title: Rc::new(Label::new(&ui, Category::General.title())),
             toolbar: RefCell::new(Weak::new()),
             sidebar: RefCell::new(Weak::new()),
@@ -766,6 +788,29 @@ impl FormBuilder {
             },
             error,
         )
+    }
+
+    /// A card of links to other pages, from each one’s title, symbol and summary.
+    fn links<const N: usize>(
+        &mut self,
+        label: &str,
+        links: impl Fn(&ConfigSource) -> [(&'static str, &'static str, String); N] + 'static,
+        target: impl Fn(usize) -> LinkTarget<'static> + 'static,
+    ) -> Rc<SettingsLinkList> {
+        let model = self.model.clone();
+        let list = Rc::new(SettingsLinkList::new(&self.ui, label, move |index| {
+            if let Some(model) = model.upgrade() {
+                model.env.open(target(index));
+            }
+        }));
+        self.sync_when(&list, links, |list, links| {
+            list.set_links(&links.clone().map(|(title, symbol, summary)| SettingsLink {
+                title: title.into(),
+                symbol: symbol.into(),
+                summary,
+            }));
+        });
+        list
     }
 
     /// Schema rows for `keys`, in order.

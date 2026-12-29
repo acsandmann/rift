@@ -1,10 +1,9 @@
 //! Interface preferences. Previews are event-driven native views, never windows.
 use cgs::ui::app::Application;
 use cgs::ui::controls::{Button, NumberSlider, PathField, SymbolPicker};
-use cgs::ui::drawing::VisualEffect;
 use cgs::ui::image::ImageView;
 use cgs::ui::input::KeyRecorder;
-use cgs::ui::layout::{HStack, Spacer, VStack};
+use cgs::ui::layout::{GroupBox, HStack, Spacer, VStack, uniform_insets};
 use cgs::ui::settings::{Section, SettingsPage, ValidationMessage};
 use cgs::ui::style::Font;
 use cgs::ui::tabs::TabSelector;
@@ -152,10 +151,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         .push(indicator.clone())
         .push(text.clone())
         .push(Label::new(&ui, "9:41").font(&NSFont::systemFontOfSize(12.0)));
-    let bar = VisualEffect::new(&ui, NSVisualEffectMaterial::HeaderView, bar);
-    bar.ns_visual_effect_view()
-        .setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
-    bar.ns_visual_effect_view().setState(NSVisualEffectState::Active);
+    let stage = GroupBox::stage_with_insets(&ui, bar, uniform_insets(0.0));
     f.sync_when(
         &indicator,
         |s| s.settings.ui.menu_bar.clone(),
@@ -175,11 +171,6 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
             disabled.set_hidden(settings.enabled);
         },
     );
-    bar.ns_view().setWantsLayer(true);
-    if let Some(layer) = bar.ns_view().layer() {
-        layer.setCornerRadius(10.0);
-        layer.setMasksToBounds(true);
-    }
     let preview_caption = Rc::new(Caption::new(&ui, ""));
     f.sync_when(
         &preview_caption,
@@ -202,7 +193,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
             });
         },
     );
-    let preview = Section::form(&ui, "").content(bar).footer(preview_caption);
+    let preview = Section::form(&ui, "").content(stage).footer(preview_caption);
     let visibility = f.fields(
         Section::new(&ui, "Menu bar"),
         &["enabled", "show_binding_mode"],
@@ -520,11 +511,13 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
         });
         shortcuts = shortcuts.row(f.row(label, controls, message));
     }
+    let gestures = super::gestures::link_section(&mut f, Some(super::gestures::Target::Overview));
     f.finish(
         SettingsPage::new(&ui, "")
             .section(visibility)
             .section(recording)
             .section(transitions.row(duration))
+            .section(gestures)
             .section(shortcuts)
             .section(Caption::new(&ui, "Enabling Overview requires restarting Rift.")),
     )
@@ -700,9 +693,10 @@ pub(super) fn stack_tabs(ui: Ui, model: &Rc<Model>) -> Page {
             |s| &s.settings.ui.stack_line,
         ));
     }
+    let stage = GroupBox::stage_with_insets(&ui, preview, uniform_insets(0.0));
     f.finish(
         SettingsPage::new(&ui, "")
-            .section(Section::form(&ui, "").content(preview).footer(footer))
+            .section(Section::form(&ui, "").content(stage).footer(footer))
             .section(interaction)
             .section(placement),
     )
