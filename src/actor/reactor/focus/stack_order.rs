@@ -1,8 +1,5 @@
 use std::time::{Duration, Instant};
 
-use dispatchr::qos::QoS;
-use dispatchr::time::Time;
-
 use super::{
     FOCUS_LIFETIME, FocusAuthority, FocusState, Reactor, Request, STACK_BUDGET, SpaceId, WindowId,
 };
@@ -12,7 +9,6 @@ use crate::common::config::LayoutMode;
 use crate::layout_engine::systems::{LayoutSystem, WindowQuery};
 use crate::model::{VirtualWorkspaceId, WindowStore};
 use crate::sys::app::pid_t;
-use crate::sys::dispatch::DispatchExt;
 use crate::sys::geometry::CGRectExt;
 use crate::sys::window_server::{self, WindowServerId};
 
@@ -283,29 +279,35 @@ impl Reactor {
         let (generation, space) = (self.focus.generation, query.space);
         self.focus.stack_sample = Some(Sample { generation, resample: false });
 
-        let Some(tx) = &self.channels.events_tx else {
-            #[cfg(test)]
-            {
-                let order = window_server::space_window_order(space).unwrap_or_default();
-                self.handle_loop_event(Event::StackOrderSample(generation, order));
-            }
-            return;
+        let sample = move || {
+            let start = Instant::now();
+            let order = window_server::space_window_order(space).unwrap_or_default();
+            tracing::trace!(generation, elapsed = ?start.elapsed(), "Sampled stack order");
+
+            Event::StackOrderSample(generation, order)
         };
 
-        let Some(queue) = dispatchr::queue::global(QoS::UserInitiated) else {
-            self.focus.stack_sample = None;
-            return;
-        };
-        queue.after_f_s(
-            Time::NOW,
-            (tx.clone(), generation, space),
-            |(tx, generation, space)| {
-                let start = Instant::now();
-                let order = window_server::space_window_order(space).unwrap_or_default();
-                tracing::trace!(generation, elapsed = ?start.elapsed(), "Sampled stack order");
-                tx.send(Event::StackOrderSample(generation, order));
-            },
-        );
+        #[cfg(test)]
+        match &self.channels.events_tx {
+            Some(tx) => tx.send(sample()),
+            None => self.handle_loop_event(sample()),
+        }
+
+        #[cfg(not(test))]
+        {
+            use dispatchr::qos::QoS;
+            use dispatchr::time::Time;
+
+            use crate::sys::dispatch::DispatchExt;
+
+            if let Some(tx) = &self.channels.events_tx
+                && let Some(queue) = dispatchr::queue::global(QoS::UserInitiated)
+            {
+                queue.after_f_s(Time::NOW, (tx.clone(), sample), |(tx, sample)| tx.send(sample()));
+            } else {
+                self.focus.stack_sample = None;
+            }
+        }
     }
 
     fn stack_query(&self) -> Option<Query> {
