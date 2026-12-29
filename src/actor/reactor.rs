@@ -2433,9 +2433,7 @@ impl Reactor {
                 self.advance_stacking(generation, false);
                 return Ok(());
             }
-            Event::FocusInput
-            | Event::InputDelivered(_)
-            | Event::MouseMovedToEmptyDisplay(..) => {
+            Event::FocusInput | Event::InputDelivered(_) | Event::MouseMovedToEmptyDisplay(..) => {
                 unreachable!("handled before dispatch")
             }
             Event::ConfigUpdated(new_cfg) => {
