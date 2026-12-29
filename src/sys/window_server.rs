@@ -919,14 +919,14 @@ pub fn try_space_window_list_for_connection(
     }
 
     let window_list = copy_space_windows(spaces, owner, include_minimized)?;
-    let expected = window_list.len() as i32;
+    let expected = window_list.len();
     if expected == 0 {
         return Some(Vec::new());
     }
 
     let iterator = WindowIterator::new_from_cfarray(CFRetained::as_ptr(&window_list).as_ptr(), 0)?;
 
-    let mut windows = Vec::with_capacity(expected as usize);
+    let mut windows = Vec::with_capacity(expected);
 
     while iterator.advance().is_some() {
         if iterator_window_suitable(&iterator) {

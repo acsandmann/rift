@@ -1430,6 +1430,9 @@ impl Reactor {
         }
         self.expire_focus(Instant::now());
         if matches!(event, Event::KeyboardInput) {
+            if self.focus.check_stack_order {
+                self.check_stack_order();
+            }
             self.suppress_auto_workspace_switch_until_input = false;
             self.workspace_switch_manager.clear_auto_rollback();
             self.record.on_event(&event);
@@ -2867,6 +2870,12 @@ impl Reactor {
                 .extend(self.window_inventory_manager.in_flight.keys().copied());
         }
         self.handle_authoritative_space_snapshot(changes, snapshot);
+        if let Some(space) = self.focus.stack_space()
+            && (self.refreshes_blocked() || !self.is_space_active(space))
+        {
+            self.focus.cancel_stack_order();
+        }
+
         if recovering {
             changes.flush_inventory = true;
             changes.inventory_all = false;

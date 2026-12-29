@@ -77,6 +77,10 @@ fn missing_opposite_member_does_not_delay_a_confirmed_stack_raise() {
     assert!(raise.is_current());
     assert!(apps.requests().is_empty());
 
+    observe_stack(&mut reactor, space, [d, b, c, e], b);
+    assert!(raise.is_current());
+    assert!(apps.requests().is_empty());
+
     observe_stack(&mut reactor, space, [d, b, a, c, e], b);
     let next = take_repair(&mut apps, c);
     assert!(!raise.is_current());
@@ -240,9 +244,7 @@ fn stack_repair_resumes_when_native_focus_outlasts_the_command() {
             "click" => reactor.handle_event(Event::PointerFocusInput(Some(ids[0]), CGPoint::ZERO)),
             "expired" => {
                 reactor.expire_focus(reactor.focus.deadline().unwrap());
-                if reactor.focus.check_stack_order {
-                    reactor.check_stack_order();
-                }
+                reactor.handle_loop_event(Event::KeyboardInput);
             }
             _ => reactor.handle_event(Event::FocusExecuted(
                 d,
@@ -473,15 +475,22 @@ fn skipped_stack_raise_waits_for_confirmed_focus_without_holding_a_deadline() {
 }
 
 #[test]
-fn mission_control_revokes_queued_stack_repairs() {
-    let (mut apps, mut reactor, space, [a, b, c, d]) = stack::<4>();
-    observe_stack(&mut reactor, space, [d, a, b, c], d);
-    let raise = take_repair(&mut apps, b);
+fn leaving_the_active_space_revokes_queued_stack_repairs() {
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    for transition in ["mission control", "disconnected", "fullscreen"] {
+        let (mut apps, mut reactor, space, [a, b, c, d]) = stack::<4>();
+        observe_stack(&mut reactor, space, [d, a, b, c], d);
+        let raise = take_repair(&mut apps, b);
 
-    reactor.handle_loop_event(Event::MissionControlNativeEntered);
+        reactor.handle_loop_event(match transition {
+            "mission control" => Event::MissionControlNativeEntered,
+            "disconnected" => space_state_event(vec![], vec![]),
+            _ => space_state_event(vec![screen], vec![None]),
+        });
 
-    assert!(!raise.try_issue());
-    assert!(reactor.focus.deadline().is_none());
+        assert!(!raise.try_issue(), "{transition}");
+        assert!(reactor.focus.deadline().is_none());
+    }
 }
 
 #[test]

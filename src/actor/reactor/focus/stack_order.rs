@@ -76,6 +76,10 @@ fn blocks_raise(
 }
 
 impl FocusState {
+    pub(in crate::actor::reactor) fn stack_space(&self) -> Option<SpaceId> {
+        self.stack_query.as_ref().map(|query| query.space)
+    }
+
     pub(in crate::actor::reactor) fn stack_blocked_by(&self, id: WindowServerId) -> bool {
         self.stack_query
             .as_ref()
@@ -408,23 +412,28 @@ impl Reactor {
             outer.iter().any(|w| ranks.get(w).is_none_or(|&r| r < rank))
         };
         query.stalled.retain(still_covered);
+        if query.repair.as_ref().is_some_and(|repair| still_covered(&repair.window)) {
+            return;
+        }
 
         loop {
             let step = query.next_step(&ranks);
             tracing::trace!(generation, ?step, focused = ?query.focused, rechecks = query.rechecks, retried = query.retried, "Evaluated stack order");
-            if step == Step::Wait {
-                if query.repair.is_none()
-                    && let Some(&delay) = ORDER_RECHECK_DELAYS.get(query.rechecks)
-                {
-                    query.recheck_at = Some(Instant::now() + delay);
-                    query.rechecks += 1;
-                }
-                return;
+            if step != Step::Wait {
+                query.rechecks = 0;
+                query.repair = None;
             }
 
-            query.rechecks = 0;
-            query.repair = None;
             let window = match step {
+                Step::Wait => {
+                    if query.repair.is_none()
+                        && let Some(&delay) = ORDER_RECHECK_DELAYS.get(query.rechecks)
+                    {
+                        query.recheck_at = Some(Instant::now() + delay);
+                        query.rechecks += 1;
+                    }
+                    return;
+                }
                 Step::Settled => {
                     query.attempted.clear();
                     query.stalled.clear();
@@ -436,7 +445,6 @@ impl Reactor {
                     query.attempted.retain(still_covered);
                     return;
                 }
-                Step::Wait => return,
             };
 
             if query.stalled.len() >= MAX_STALLED_RAISES {
@@ -499,34 +507,27 @@ impl Query {
         let left = self.first_covered(self.members[..index].iter().copied(), ranks);
         let right = self.first_covered(self.members[index + 1..].iter().rev().copied(), ranks);
         match (left, right) {
-            (Step::Wait, _) | (_, Step::Wait) => Step::Wait,
             (Step::Raise(window), _) | (_, Step::Raise(window)) => Step::Raise(window),
-            (Step::Blocked, _) | (_, Step::Blocked) => Step::Blocked,
             (Step::Settled, Step::Settled) => Step::Settled,
+            _ => Step::Blocked,
         }
     }
 
     fn first_covered(
         &self,
-        mut outer_to_inner: impl Iterator<Item = WindowId>,
+        outer_to_inner: impl Iterator<Item = WindowId>,
         ranks: &HashMap<WindowId, usize>,
     ) -> Step {
         let mut frontmost = usize::MAX;
         let mut step = Step::Settled;
-        while let Some(window) = outer_to_inner.next() {
+        for window in outer_to_inner {
             let Some(&rank) = ranks.get(&window) else {
-                return if self.repair.as_ref().is_some_and(|repair| {
-                    repair.window == window || outer_to_inner.any(|w| w == repair.window)
-                }) {
-                    Step::Wait
-                } else {
-                    Step::Blocked
-                };
+                if step == Step::Settled {
+                    step = Step::Blocked;
+                }
+                continue;
             };
             let covered = rank > frontmost;
-            if covered && self.repair.as_ref().is_some_and(|r| r.window == window) {
-                return Step::Wait;
-            }
 
             if window.pid == self.focused.pid
                 || self.attempted.contains(&window)
@@ -580,6 +581,7 @@ mod tests {
         assert_eq!(next_raise(&stack, c, &ranks(&[a, c, b, e, d])), None);
         assert_eq!(next_raise(&stack, c, &ranks(&[c, a, b, d])), Some(b));
         assert_eq!(next_raise(&stack, c, &ranks(&[c, a, d])), None);
+        assert_eq!(next_raise(&stack, e, &ranks(&[e, a, b, d])), Some(b));
 
         let sibling = WindowId::new(c.pid, 2);
         let stack = [a, sibling, c, d, e];
@@ -598,6 +600,10 @@ mod tests {
         let members = [a, b, sibling, d, e];
         assert_eq!(next_raise(&members, e, &ranks(&[e, a, b, sibling, d])), Some(b));
         assert_eq!(next_raise(&members, e, &ranks(&[e, sibling, a, b, d])), Some(d));
+        assert_eq!(
+            next_raise(&[a, b, d, sibling, e], e, &ranks(&[e, sibling, a, b])),
+            None
+        );
 
         let mut query = Query::new(SpaceId::new(1), 3, vec![a, b, d, e]);
         query.blocker = Some((WindowServerId::new(88), 3));
