@@ -4,10 +4,10 @@ use cgs::ui::controls::{
     ValueChips,
 };
 use cgs::ui::input::{KeyRecorder, ModifierRecorder, Modifiers};
-use cgs::ui::layout::{Disclosure, HStack, Spacer, VStack};
+use cgs::ui::layout::{Disclosure, Divider, HStack, Spacer, VStack};
 use cgs::ui::settings::{Section, SettingsPage, SettingsRow, ValidationMessage};
 use cgs::ui::tabs::TabSelector;
-use cgs::ui::text::{Caption, Label, SubsectionTitle};
+use cgs::ui::text::{Caption, Label};
 use cgs::ui::view::{Metrics, NativeControl, NativeView, WeakView};
 use cgs::ui::window::Alert;
 use cgs::ui::{CGPoint, CGRect, CGSize, Insets, Ui};
@@ -407,22 +407,6 @@ const AUTOMATIC: Following = ("Automatic", "Automatic", |value| {
 pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Page {
     let mut f = FormBuilder::new(ui, model);
     f.tooltips = true;
-    let alignment = cgs::ui::settings::FormAlignment::new(180.0);
-    let subsection = |title: &str| {
-        let title = SubsectionTitle::new(&ui, title);
-        title
-            .ns_text_field()
-            .setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize_weight(
-                objc2_app_kit::NSFont::smallSystemFontSize(),
-                unsafe { objc2_app_kit::NSFontWeightMedium },
-            )));
-        Section::form(&ui, "").aligned(&alignment).content(title)
-    };
-    let options = || match mode {
-        LayoutMode::MasterStack => subsection("Master area"),
-        LayoutMode::Scrolling => subsection("Column sizing"),
-        _ => Section::form(&ui, "").aligned(&alignment),
-    };
     // A layout either follows the shared position or overrides it.
     macro_rules! insertion_point {
         ($layout:ident) => {
@@ -437,11 +421,10 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             .tooltip("Where this layout inserts new windows. Use shared setting follows New window position in Shared settings.")
         };
     }
-    let mut page = VStack::new(&ui).spacing(12.0);
-    let section = match mode {
+    let page = match mode {
         LayoutMode::Traditional => f
             .fields(
-                options(),
+                Section::embedded(&ui, ""),
                 &["equalize_nodes"],
                 |s| &s.settings.layout.traditional,
                 |s| &mut s.settings.layout.traditional,
@@ -449,7 +432,7 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             .row(insertion_point!(traditional)),
         LayoutMode::Bsp => f
             .fields(
-                options(),
+                Section::embedded(&ui, ""),
                 &["split_by_aspect_ratio"],
                 |s| &s.settings.layout.bsp,
                 |s| &mut s.settings.layout.bsp,
@@ -458,7 +441,7 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             .row(aspect_ratio(&mut f)),
         LayoutMode::Stack => f
             .fields(
-                options(),
+                Section::embedded(&ui, ""),
                 &[
                     "stack_offset",
                     "default_orientation",
@@ -469,7 +452,11 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             )
             .row(insertion_point!(stack)),
         LayoutMode::MasterStack => {
-            let master = options().row(
+            let natural = |s: &ConfigSource| match s.settings.layout.master_stack.master_side {
+                MasterStackSide::Left | MasterStackSide::Right => Orientation::Vertical,
+                MasterStackSide::Top | MasterStackSide::Bottom => Orientation::Horizontal,
+            };
+            let master = Section::embedded(&ui, "").row(
                 f.percentage(
                     "Master width",
                     |_| (5.0, 95.0),
@@ -478,19 +465,9 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
                 )
                 .suffix("%"),
             );
-            page = page.push(f.fields(
-                master,
-                &["master_count", "master_side"],
-                |s| &s.settings.layout.master_stack,
-                |s| &mut s.settings.layout.master_stack,
-            ));
-            let natural = |s: &ConfigSource| match s.settings.layout.master_stack.master_side {
-                MasterStackSide::Left | MasterStackSide::Right => Orientation::Vertical,
-                MasterStackSide::Top | MasterStackSide::Bottom => Orientation::Horizontal,
-            };
             f.fields(
-                subsection("Arrangement"),
-                &["new_window_placement"],
+                master,
+                &["master_count", "master_side", "new_window_placement"],
                 |s| &s.settings.layout.master_stack,
                 |s| &mut s.settings.layout.master_stack,
             )
@@ -513,7 +490,7 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             .row(insertion_point!(master_stack))
         }
         LayoutMode::Scrolling => {
-            let sizing = options()
+            let sizing = Section::embedded(&ui, "")
                 .row(
                     f.percentage(
                         "Default column width",
@@ -530,20 +507,16 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
                     .suffix("%"),
                 )
                 .row(width_presets(&mut f));
-            page = page.push(f.fields(
-                sizing,
-                &[
-                    "preserve_window_sizes",
-                    "min_column_width_ratio",
-                    "max_column_width_ratio",
-                ],
-                |s| &s.settings.layout.scrolling,
-                |s| &mut s.settings.layout.scrolling,
-            ));
-            let navigation = f
+            let section = f
                 .fields(
-                    subsection("Navigation"),
-                    &["alignment", "focus_navigation_style"],
+                    sizing,
+                    &[
+                        "preserve_window_sizes",
+                        "min_column_width_ratio",
+                        "max_column_width_ratio",
+                        "alignment",
+                        "focus_navigation_style",
+                    ],
                     |s| &s.settings.layout.scrolling,
                     |s| &mut s.settings.layout.scrolling,
                 )
@@ -556,16 +529,20 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
                     )
                     .description("Recommended")
                     .tooltip("Recommended. Motion shows where columns move as the strip scrolls."),
-                );
-            page = page.push(navigation);
+                )
+                .row(insertion_point!(scrolling));
             let gestures = super::gestures::link(&mut f, Some(super::gestures::Target::Scrolling));
-            page = page.push(subsection("Trackpad gestures").content(gestures));
-            subsection("Window placement").row(insertion_point!(scrolling))
+            gestures.set_embedded();
+            return f.finish(
+                VStack::new(&ui)
+                    .spacing(11.0)
+                    .push(section)
+                    .push(Divider::new(&ui))
+                    .push(gestures),
+            );
         }
-        LayoutMode::Floating => return f.finish(page),
+        LayoutMode::Floating => return f.finish(VStack::new(&ui)),
     };
-    let page = page.push(section);
-    alignment.apply();
     f.finish(page)
 }
 
@@ -699,7 +676,7 @@ fn width_presets(f: &mut FormBuilder) -> SettingsRow {
             chips.set_values(&widths.iter().map(|width| width * 100.0).collect::<Vec<_>>());
         },
     );
-    f.row("Width presets", chips, message).tooltip(
+    f.row("Width presets", chips, message).wide().tooltip(
         "Column widths the preset column width command cycles through, as percentages of the screen width. Drag widths to reorder them; click to adjust, or hover to remove.",
     )
 }
