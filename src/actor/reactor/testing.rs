@@ -712,7 +712,7 @@ impl Apps {
                 Request::Stack(_, authority) if authority.is_current() => {
                     events.push(Event::StackFinished(authority.generation));
                 }
-                Request::Focus(..) | Request::Stack(..) => {}
+                Request::Focus(..) | Request::Stack(..) | Request::RaiseBehind { .. } => {}
                 Request::CloseWindow(..) => todo!(),
             }
         }

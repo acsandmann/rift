@@ -838,6 +838,49 @@ pub fn space_window_list_for_connection(
     try_space_window_list_for_connection(spaces, owner, include_minimized).unwrap_or_default()
 }
 
+fn copy_space_windows(
+    spaces: &[u64],
+    owner: u32,
+    include_minimized: bool,
+) -> Option<CFRetained<CFArray<CFNumber>>> {
+    let cf_space_array = cf_number_array(spaces, |id| id as i64);
+
+    let mut set_tags: u64 = 0;
+    let mut clear_tags: u64 = 0;
+    let options: u32 = if include_minimized { 0x7 } else { 0x2 };
+
+    let window_list_ref = unsafe {
+        SLSCopyWindowsWithOptionsAndTags(
+            *G_CONNECTION,
+            owner,
+            CFRetained::as_ptr(&cf_space_array).as_ptr(),
+            options,
+            &mut set_tags,
+            &mut clear_tags,
+        )
+    };
+    let window_list_ref = NonNull::new(window_list_ref)?;
+
+    Some(unsafe { CFRetained::from_raw(window_list_ref) })
+}
+
+#[cfg(not(test))]
+pub(crate) fn space_window_order(space: SpaceId) -> Option<Vec<u32>> {
+    let window_list = copy_space_windows(&[space.get()], 0, false)?;
+    Some(
+        window_list
+            .iter()
+            .filter_map(|number| number.as_i64())
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn space_window_order(space: SpaceId) -> Option<Vec<u32>> {
+    try_space_window_list_for_connection(&[space.get()], 0, false)
+}
+
 /// None means the native query failed, not that the Space contains no windows.
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn try_space_window_list_for_connection(
@@ -875,36 +918,13 @@ pub fn try_space_window_list_for_connection(
         );
     }
 
-    let cf_space_array = cf_number_array(spaces, |id| id as i64);
-
-    let mut set_tags: u64 = 0;
-    let mut clear_tags: u64 = 0;
-    let options: u32 = if include_minimized { 0x7 } else { 0x2 };
-
-    let window_list_ref = unsafe {
-        SLSCopyWindowsWithOptionsAndTags(
-            *G_CONNECTION,
-            owner,
-            CFRetained::as_ptr(&cf_space_array).as_ptr(),
-            options,
-            &mut set_tags,
-            &mut clear_tags,
-        )
-    };
-
-    if window_list_ref.is_null() {
-        return None;
-    }
-
-    let expected = (unsafe { &*window_list_ref }).len() as i32;
+    let window_list = copy_space_windows(spaces, owner, include_minimized)?;
+    let expected = window_list.len() as i32;
     if expected == 0 {
-        unsafe { CFRelease(window_list_ref as *mut CFType) };
         return Some(Vec::new());
     }
 
-    let iterator = WindowIterator::new_from_cfarray(window_list_ref, 0);
-    unsafe { CFRelease(window_list_ref as *mut CFType) };
-    let iterator = iterator?;
+    let iterator = WindowIterator::new_from_cfarray(CFRetained::as_ptr(&window_list).as_ptr(), 0)?;
 
     let mut windows = Vec::with_capacity(expected as usize);
 

@@ -1,6 +1,8 @@
 //! Focus policy lives on the reactor. App actors hold revocable permission to
 //! make native calls, and never wait for WindowServer to report their effects.
 
+mod stack_order;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -17,8 +19,9 @@ use crate::sys::screen::SpaceId;
 
 const QUEUED: u8 = 0;
 const ISSUED: u8 = 1;
-const REVOKED: u8 = 2;
-const FINISHED: u8 = 3;
+const ACKNOWLEDGED: u8 = 2;
+const REVOKED: u8 = 3;
+const FINISHED: u8 = 4;
 const FOCUS_LIFETIME: Duration = Duration::from_secs(1);
 const STACK_BUDGET: Duration = Duration::from_millis(250);
 
@@ -64,7 +67,23 @@ impl FocusAuthority {
 
     fn issued(&self) -> bool { self.state.load(Ordering::Acquire) == ISSUED }
 
-    fn revoke(&self) -> bool { self.state.swap(REVOKED, Ordering::AcqRel) == ISSUED }
+    pub(crate) fn acknowledge_raise(&self) {
+        let _ =
+            self.state
+                .compare_exchange(ISSUED, ACKNOWLEDGED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn raise_acknowledged(&self) -> bool { self.state.load(Ordering::Acquire) == ACKNOWLEDGED }
+
+    fn revoke_queued(&self) -> bool {
+        self.state
+            .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn revoke(&self) -> bool {
+        matches!(self.state.swap(REVOKED, Ordering::AcqRel), ISSUED | ACKNOWLEDGED)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +142,10 @@ pub(super) struct FocusState {
     transfer: Option<(SpaceId, SpaceId, Instant)>,
     generation: u64,
     stacking: Option<Stacking>,
+    stack_query: Option<stack_order::Query>,
+    stack_sample: Option<stack_order::Sample>,
+    pub(super) stack_reordered: bool,
+    pub(super) check_stack_order: bool,
     warp: Option<FocusAuthority>,
     // Only issued operations can have late native effects. Keep a bounded
     // history while another intent is pending. Native events have no request ID.
@@ -160,6 +183,7 @@ impl FocusState {
             .iter()
             .map(|intent| intent.authority.deadline)
             .chain(self.stacking.iter().map(|stack| stack.authority.deadline))
+            .chain(self.stack_order_deadline())
             .min()
     }
 
@@ -310,6 +334,7 @@ impl Reactor {
             }
         }
         self.focus.stacking.take().unwrap().authority.revoke();
+        self.focus.check_stack_order = self.focus.latest.is_none();
         self.dispatch_focus();
     }
 
@@ -343,6 +368,18 @@ impl Reactor {
     }
 
     pub(super) fn cancel_focus(&mut self) {
+        self.focus.cancel_stack_order();
+        self.cancel_focus_intent();
+    }
+
+    fn end_unconfirmed_focus(&mut self) {
+        self.focus.check_stack_order |= self.focus.pending().is_some_and(|intent| {
+            self.main_window_tracker.window_server_focus() == Some(intent.window)
+        });
+        self.cancel_focus();
+    }
+
+    fn cancel_focus_intent(&mut self) {
         if let Some(stamp) = self.focus.latest.as_ref().and_then(|intent| intent.overview) {
             self.overview_focus_outcome(stamp, false);
         }
@@ -377,19 +414,28 @@ impl Reactor {
     }
 
     pub(super) fn focus_input(&mut self) {
+        self.pointer_focus_input();
+        self.focus.cancel_stack_order();
+    }
+
+    pub(super) fn pointer_focus_input(&mut self) {
         self.focus.transfer = None;
-        self.cancel_focus();
+        self.cancel_focus_intent();
         self.focus.superseded.clear();
     }
 
     pub(super) fn expire_focus(&mut self, now: Instant) {
+        if self.focus.stack_order_deadline().is_some_and(|deadline| now >= deadline) {
+            self.expire_stack_order();
+        }
+
         if self
             .focus
             .latest
             .as_ref()
             .is_some_and(|intent| now >= intent.authority.deadline)
         {
-            self.cancel_focus();
+            self.end_unconfirmed_focus();
         }
         if let Some(stack) = &self.focus.stacking
             && now >= stack.authority.deadline
@@ -539,7 +585,7 @@ impl Reactor {
         }
         match result {
             FocusExecution::Failed | FocusExecution::Cancelled | FocusExecution::Missing => {
-                self.cancel_focus();
+                self.end_unconfirmed_focus();
                 if matches!(result, FocusExecution::Missing) {
                     self.request_window_inventory(window.pid);
                 }
@@ -563,6 +609,7 @@ impl Reactor {
         };
         if observed == Some(intent.window) {
             let intent = self.focus.latest.take().unwrap();
+            self.focus.check_stack_order = true;
             trace!(window = ?intent.window, age = ?intent.authority.focus_age(), "Native focus converged");
             intent.authority.finish();
             if let Some(stamp) = intent.overview {

@@ -305,9 +305,32 @@ impl AXUIElement {
         AX_SIZE_ATTR.with(|attr| self.set_attribute_value(attr.as_ref(), value.as_ref()))
     }
 
+    fn raise_status(&self) -> AXError {
+        AX_RAISE_ACTION.with(|action| unsafe { self.inner.perform_action(action.as_ref()) })
+    }
+
+    pub(crate) fn raise_in_background(&self) -> Result<()> {
+        const FRAME_SECONDS: f32 = 1.0 / 60.0;
+        let configured = unsafe { self.inner.set_messaging_timeout(FRAME_SECONDS) };
+        if configured != AXError::Success {
+            return Err(Error::Ax(configured));
+        }
+
+        let status = self.raise_status();
+        let restored = unsafe { self.inner.set_messaging_timeout(0.0) };
+        if restored != AXError::Success {
+            tracing::debug!(?restored, "Failed to reset AX window timeout");
+        }
+
+        if status != AXError::Success {
+            return Err(Error::Ax(status));
+        }
+
+        Ok(())
+    }
+
     pub fn raise(&self) -> Result<()> {
-        let status =
-            AX_RAISE_ACTION.with(|action| unsafe { self.inner.perform_action(action.as_ref()) });
+        let status = self.raise_status();
         // Some apps (Rex, intermittently) refuse AXRaise. Nothing can raise such a
         // window, and a focus target is already brought front by its make-key
         // request. Failing here would leave the focus unconfirmed until the raise

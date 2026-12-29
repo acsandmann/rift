@@ -899,9 +899,10 @@ fn gesture_routes_exclude_disabled_displays_and_clear_when_all_are_disabled() {
     let initial = input_rx.try_recv().unwrap().1;
     assert!(matches!(initial, input::Request::LayoutModesChanged(modes) if modes.len() == 2));
 
-    for (event, count) in
-        [(Event::MissionControlNativeEntered, 0), (Event::MissionControlNativeExited, 2)]
-    {
+    for (event, count) in [
+        (Event::MissionControlNativeEntered, 0),
+        (Event::MissionControlNativeExited, 2),
+    ] {
         reactor.handle_event(event);
         assert!(drain_rx(&mut input_rx).any(|request| {
             matches!(request, input::Request::LayoutModesChanged(modes) if modes.len() == count)
@@ -3335,6 +3336,725 @@ fn stacking_dispatches_before_final_focus() {
 
 fn set_layout_mode(reactor: &mut Reactor, mode: LayoutMode) {
     reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout { workspace: None, mode });
+}
+
+fn stack_with_four_apps() -> (Apps, Reactor, SpaceId, [WindowId; 4]) {
+    stack_with_apps([11, 12, 13, 14])
+}
+
+fn stack_with_apps<const N: usize>(pids: [pid_t; N]) -> (Apps, Reactor, SpaceId, [WindowId; N]) {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    set_layout_mode(&mut reactor, LayoutMode::Stack);
+    let mut windows = pids.map(|pid| WindowId::new(pid, 1));
+    for window in windows {
+        apps.make_app_and_settle(&mut reactor, window.pid, make_windows(1));
+    }
+
+    windows.sort_by_key(|&window| {
+        let origin = reactor.windows.window(window).unwrap().frame_monotonic.origin;
+        (origin.x as i32, origin.y as i32)
+    });
+
+    (apps, reactor, space, windows)
+}
+
+fn observe_stack<const N: usize>(
+    reactor: &mut Reactor,
+    space: SpaceId,
+    order: [WindowId; N],
+    reordered: WindowId,
+) {
+    let ids = order.map(|window| reactor.test_window_server_id(window));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_loop_event(Event::WindowReordered(reactor.test_window_server_id(reordered)));
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(
+        order[0],
+        space,
+        Some(Instant::now()),
+    ));
+}
+
+#[track_caller]
+fn take_repair(apps: &mut Apps, expected: WindowId) -> focus::FocusAuthority {
+    let requests = apps.requests();
+    let [Request::RaiseBehind { window, authority, .. }] = requests.as_slice() else {
+        panic!("expected a single background raise for {expected:?}: {requests:?}");
+    };
+    assert_eq!(*window, expected);
+
+    authority.clone()
+}
+
+#[test]
+fn missing_opposite_member_does_not_delay_a_confirmed_stack_raise() {
+    let (mut apps, mut reactor, space, [a, b, c, d, e, _f]) =
+        stack_with_apps([11, 12, 13, 14, 15, 16]);
+    observe_stack(&mut reactor, space, [d, a, b, c, e], d);
+    let raise = take_repair(&mut apps, b);
+    assert!(raise.try_issue());
+    raise.acknowledge_raise();
+
+    observe_stack(&mut reactor, space, [d, a, c, e], b);
+    assert!(raise.is_current());
+    assert!(apps.requests().is_empty());
+
+    observe_stack(&mut reactor, space, [d, b, a, c, e], b);
+    let next = take_repair(&mut apps, c);
+    assert!(!raise.is_current());
+    assert!(next.try_issue());
+
+    observe_stack(&mut reactor, space, [d, c, b, a, e], c);
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn stack_repair_advances_directly_from_the_expected_reorder() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    assert!(take_repair(&mut apps, b).try_issue());
+
+    let ids = [d, b, a, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    let queries = window_server::window_order_query_count();
+    reactor.handle_loop_event(Event::WindowReordered(ids[1]));
+    take_repair(&mut apps, c);
+
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(d, space, None));
+    assert_eq!(window_server::window_order_query_count(), queries + 1);
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn confirmed_stack_progress_does_not_consume_the_stall_budget() {
+    let (mut apps, mut reactor, space, [a, b, c, d, e, f]) =
+        stack_with_apps([11, 12, 13, 14, 15, 16]);
+    observe_stack(&mut reactor, space, [f, a, b, c, d, e], f);
+    let mut order = [f, a, b, c, d, e];
+    let mut now = reactor.focus.deadline().unwrap();
+    for (index, window) in [b, c, d, e].into_iter().enumerate() {
+        let raise = take_repair(&mut apps, window);
+        assert!(raise.try_issue());
+        order[1..=index + 2].rotate_right(1);
+        let ids = order.map(|w| reactor.test_window_server_id(w));
+        let _order = override_space_window_list(space, &ids);
+        reactor.expire_focus(now);
+        now += Duration::from_millis(250);
+    }
+
+    assert!(apps.requests().is_empty());
+    assert!(reactor.focus.deadline().is_none());
+}
+
+#[test]
+fn stack_repair_shares_one_budget_across_slow_apps() {
+    let (mut apps, mut reactor, space, [a, b, c, d, e, f]) =
+        stack_with_apps([11, 12, 13, 14, 15, 16]);
+    let ids = [f, a, b, c, d, e].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(f, space, None));
+    assert!(take_repair(&mut apps, b).try_issue());
+
+    let first = reactor.focus.deadline().unwrap();
+    reactor.expire_focus(first);
+    assert!(take_repair(&mut apps, c).try_issue());
+    reactor.expire_focus(first + Duration::from_millis(250));
+    assert!(apps.requests().is_empty());
+    assert!(reactor.focus.deadline().is_none());
+}
+
+#[test]
+fn stack_repair_ignores_rift_panels_and_resumes_after_untracked_blockers_close() {
+    for pid in [77, std::process::id() as pid_t] {
+        let (mut apps, mut reactor, space, [a, b, c]) = stack_with_apps([11, 12, 13]);
+        let panel = WindowServerId::new(770001);
+        reactor.windows.observe_native_window(make_ws_info(panel, pid, CGRect::ZERO));
+        let [a_id, b_id, c_id] = [a, b, c].map(|w| reactor.test_window_server_id(w));
+        let _order = override_space_window_list(space, &[panel, a_id, c_id, b_id]);
+        reactor.handle_event(Event::WindowServerFocusChanged(a, space, None));
+
+        if pid == 77 {
+            assert!(apps.requests().is_empty());
+            reactor.handle_loop_event(Event::WindowClosed(panel));
+        }
+
+        take_repair(&mut apps, b);
+    }
+}
+
+#[test]
+fn stack_repair_stops_when_two_raises_restore_the_original_disorder() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    observe_stack(&mut reactor, space, [d, c, a, b], d);
+    take_repair(&mut apps, b);
+    observe_stack(&mut reactor, space, [d, b, c, a], b);
+    take_repair(&mut apps, c);
+
+    observe_stack(&mut reactor, space, [d, c, a, b], c);
+    observe_stack(&mut reactor, space, [d, c, a, b], a);
+    assert!(apps.requests().is_empty());
+    assert!(reactor.focus.deadline().is_none());
+
+    observe_stack(&mut reactor, space, [d, c, b, a], b);
+    observe_stack(&mut reactor, space, [d, a, b, c], a);
+    take_repair(&mut apps, b);
+}
+
+#[test]
+fn stack_order_recovers_when_focus_precedes_the_last_reorder_without_a_notification() {
+    let (mut apps, mut reactor, space, [a, b, c]) = stack_with_apps([11, 12, 13]);
+    observe_stack(&mut reactor, space, [c, b, a], c);
+    let early = [c, a, b].map(|w| reactor.test_window_server_id(w));
+    let _early = override_space_window_list(space, &early);
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(a, space, None));
+    assert!(apps.requests().is_empty());
+
+    reactor.expire_focus(reactor.focus.deadline().expect("wait for the front window"));
+    assert!(apps.requests().is_empty());
+
+    let late = [a, c, b].map(|w| reactor.test_window_server_id(w));
+    let _late = override_space_window_list(space, &late);
+    reactor.expire_focus(reactor.focus.deadline().expect("order still lagging"));
+    let repair = take_repair(&mut apps, b);
+    assert!(repair.try_issue());
+
+    observe_stack(&mut reactor, space, [a, b, c], b);
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn stack_order_stops_rechecking_a_stale_front_window_and_yields_to_new_focus() {
+    let (mut apps, mut reactor, space, [a, b, c]) = stack_with_apps([11, 12, 13]);
+    let order = [c, a, b].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &order);
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(a, space, None));
+    let first = reactor.focus.deadline().expect("initial recheck");
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(b, space, None));
+    let queries = window_server::window_order_query_count();
+    reactor.expire_focus(first);
+    assert_eq!(window_server::window_order_query_count(), queries);
+    assert!(reactor.focus.deadline().is_none());
+
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(a, space, None));
+    for _ in 0..4 {
+        let Some(deadline) = reactor.focus.deadline() else {
+            break;
+        };
+        reactor.expire_focus(deadline);
+    }
+
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn acknowledged_stack_raise_with_no_native_effect_gets_one_verified_retry() {
+    let (mut apps, mut reactor, space, [a, b, c]) = stack_with_apps([11, 12, 13]);
+    let order = [a, c, b].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &order);
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(a, space, None));
+
+    for _ in 0..2 {
+        let raise = take_repair(&mut apps, b);
+        assert!(raise.try_issue());
+        raise.acknowledge_raise();
+        let queries = window_server::window_order_query_count();
+
+        reactor.expire_focus(reactor.focus.deadline().expect("waiting for native order"));
+
+        assert_eq!(window_server::window_order_query_count(), queries + 1);
+        assert!(!raise.is_current());
+    }
+
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn acknowledged_stack_raise_needs_no_retry_if_only_the_notification_was_lost() {
+    let (mut apps, mut reactor, space, [a, b, c]) = stack_with_apps([11, 12, 13]);
+    observe_stack(&mut reactor, space, [a, c, b], a);
+    let raise = take_repair(&mut apps, b);
+    assert!(raise.try_issue());
+    raise.acknowledge_raise();
+
+    let order = [a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &order);
+    reactor.expire_focus(reactor.focus.deadline().expect("waiting for native order"));
+
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn late_stack_raise_can_repair_an_edge_that_was_previously_visible() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let ids = [d, a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    assert!(take_repair(&mut apps, b).try_issue());
+    reactor.expire_focus(reactor.focus.deadline().unwrap());
+    assert!(take_repair(&mut apps, c).try_issue());
+    observe_stack(&mut reactor, space, [d, c, a, b], c);
+    assert!(apps.requests().is_empty());
+
+    observe_stack(&mut reactor, space, [d, b, c, a], b);
+    take_repair(&mut apps, c);
+}
+
+#[test]
+fn one_unresponsive_window_does_not_exhaust_both_stall_slots() {
+    let (mut apps, mut reactor, space, [a, b, c, d, e]) = stack_with_apps([11, 12, 13, 14, 15]);
+    let ids = [c, a, b, e, d].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(c, space, None));
+
+    for _ in 0..2 {
+        let raise = take_repair(&mut apps, b);
+        assert!(raise.try_issue());
+        raise.acknowledge_raise();
+        reactor.expire_focus(reactor.focus.deadline().unwrap());
+    }
+
+    take_repair(&mut apps, d);
+}
+
+#[test]
+fn stack_repair_resumes_when_native_focus_outlasts_the_command() {
+    for outcome in ["click", "expired", "failed"] {
+        let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+        observe_stack(&mut reactor, space, [a, b, c, d], a);
+        reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+            window_id: d.into(),
+            window_server_id: None,
+        })));
+        let requests = apps.requests();
+        let [Request::Focus(_, authority, _)] = requests.as_slice() else {
+            panic!("expected focus request: {requests:?}");
+        };
+        assert!(authority.try_issue());
+        let ids = [d, a, b, c].map(|w| reactor.test_window_server_id(w));
+        let _order = override_space_window_list(space, &ids);
+        reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+        assert!(apps.requests().is_empty());
+
+        match outcome {
+            "click" => reactor.handle_event(Event::PointerFocusInput(Some(ids[0]), CGPoint::ZERO)),
+            "expired" => {
+                reactor.expire_focus(reactor.focus.deadline().unwrap());
+                if reactor.focus.check_stack_order {
+                    reactor.check_stack_order();
+                }
+            }
+            _ => reactor.handle_event(Event::FocusExecuted(
+                d,
+                authority.generation,
+                focus::FocusExecution::Failed,
+            )),
+        }
+
+        take_repair(&mut apps, b);
+    }
+}
+
+#[test]
+fn stack_timeout_allows_the_other_side_to_repair_without_retrying() {
+    let (mut apps, mut reactor, space, [a, b, c, d, e]) = stack_with_apps([11, 12, 13, 14, 15]);
+    let ids = [c, a, b, e, d].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(c, space, None));
+    let first = take_repair(&mut apps, b);
+    assert!(first.try_issue());
+
+    reactor.expire_focus(reactor.focus.deadline().expect("pending background raise"));
+    assert!(!first.is_current());
+    take_repair(&mut apps, d);
+    reactor.expire_focus(reactor.focus.deadline().expect("second background raise"));
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn rejected_stack_raise_does_not_block_an_inner_edge_or_retry() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let ids = [d, a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    let first = take_repair(&mut apps, b);
+    assert!(first.try_issue());
+
+    reactor.handle_loop_event(Event::StackRaiseFailed(first.generation));
+    let second = take_repair(&mut apps, c);
+    reactor.handle_loop_event(Event::StackRaiseFailed(first.generation));
+    assert!(second.is_current());
+    reactor.handle_loop_event(Event::StackRaiseFailed(second.generation));
+
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn stack_repair_survives_clicks_and_skips_republishing_unchanged_tabs() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let (tx, mut tabs) = actor::channel();
+    reactor.channels.stack_line_tx = Some(tx);
+    reactor.config.settings.ui.stack_line.enabled = true;
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    assert!(last_groups(&mut tabs).is_some());
+    let first = take_repair(&mut apps, b);
+
+    let queries = window_server::window_order_query_count();
+    reactor.handle_event(Event::PointerFocusInput(
+        Some(reactor.test_window_server_id(d)),
+        CGPoint::ZERO,
+    ));
+    assert!(first.is_current());
+    assert_eq!(window_server::window_order_query_count(), queries);
+    observe_stack(&mut reactor, space, [d, b, a, c], b);
+    let second = take_repair(&mut apps, c);
+    observe_stack(&mut reactor, space, [d, c, b, a], c);
+    assert!(!second.is_current());
+    assert_eq!(window_server::window_order_query_count(), queries + 2);
+    assert!(last_groups(&mut tabs).is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn six_window_jump_costs_four_raises_and_five_order_samples() {
+    let (mut apps, mut reactor, space, [a, b, c, d, e, f]) =
+        stack_with_apps([11, 12, 13, 14, 15, 16]);
+    observe_stack(&mut reactor, space, [a, b, c, d, e, f], a);
+    assert!(apps.requests().is_empty());
+
+    let queries = window_server::window_order_query_count();
+    let mut order = [f, a, b, c, d, e];
+    observe_stack(&mut reactor, space, order, f);
+    for (index, window) in [b, c, d, e].into_iter().enumerate() {
+        let authority = take_repair(&mut apps, window);
+        assert!(authority.try_issue());
+        order[1..=index + 2].rotate_right(1);
+        observe_stack(&mut reactor, space, order, window);
+    }
+
+    assert_eq!(window_server::window_order_query_count(), queries + 5);
+    assert!(reactor.focus.deadline().is_none());
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn issued_stack_raise_is_remembered_when_focus_moves_again() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    let first = take_repair(&mut apps, b);
+    assert!(first.try_issue());
+
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: c.into(),
+        window_server_id: None,
+    })));
+    assert!(!first.is_current());
+    let requests = apps.requests();
+    let [Request::Focus(_, authority, _)] = requests.as_slice() else {
+        panic!("expected focus on {c:?}: {requests:?}");
+    };
+    assert!(authority.try_issue());
+    reactor.handle_event(Event::ApplicationGloballyActivated(c.pid));
+    let activation = apps.requests();
+    assert!(activation.iter().all(|r| matches!(r, Request::ApplicationGloballyActivated(_))));
+    reactor.handle_event(Event::ApplicationActivated(c.pid, Quiet::No));
+    reactor.handle_event(Event::WindowServerFocusChanged(b, space, None));
+    reactor.handle_event(Event::FocusExecuted(
+        c,
+        authority.generation,
+        focus::FocusExecution::Issued,
+    ));
+    let corrections = apps.requests();
+    assert!(
+        matches!(corrections.as_slice(), [Request::Focus(target, ..)] if *target == c),
+        "{corrections:?}"
+    );
+}
+
+#[test]
+fn stack_order_coalesces_across_focus_changes_before_applying_the_latest_sample() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let (tx, mut samples) = actor::channel();
+    reactor.channels.events_tx = Some(tx);
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    let (_, first) = samples.blocking_recv().unwrap();
+    reactor.channels.events_tx = None;
+    let queries = window_server::window_order_query_count();
+
+    observe_stack(&mut reactor, space, [a, d, b, c], a);
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    assert_eq!(window_server::window_order_query_count(), queries);
+    assert!(apps.requests().is_empty());
+
+    let ids = [d, a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_loop_event(first);
+    assert_eq!(window_server::window_order_query_count(), queries + 1);
+    take_repair(&mut apps, b);
+}
+
+#[test]
+fn a_known_blocker_moving_above_a_queued_target_cancels_the_raise() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let panel = WindowServerId::new(770001);
+    reactor.windows.observe_native_window(make_ws_info(panel, 77, CGRect::ZERO));
+    let [a_id, b_id, c_id, d_id] = [a, b, c, d].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &[d_id, a_id, b_id, panel, c_id]);
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    let repair = take_repair(&mut apps, b);
+
+    let _order = override_space_window_list(space, &[d_id, panel, a_id, b_id, c_id]);
+    reactor.handle_loop_event(Event::WindowReordered(panel));
+    assert!(!repair.try_issue());
+    assert!(apps.requests().is_empty());
+
+    reactor.handle_loop_event(Event::WindowClosed(panel));
+    take_repair(&mut apps, b);
+}
+
+#[test]
+fn new_blocker_revokes_a_queued_raise_and_rechecks_when_it_moves() {
+    let (mut apps, mut reactor, space, [a, b, c]) = stack_with_apps([11, 12, 13]);
+    observe_stack(&mut reactor, space, [a, c, b], a);
+    let repair = take_repair(&mut apps, b);
+    let panel = WindowServerId::new(770001);
+    reactor.windows.observe_native_window(make_ws_info(panel, 77, CGRect::ZERO));
+    let [a, b_id, c] = [a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &[a, panel, c, b_id]);
+    reactor.handle_loop_event(Event::WindowReordered(panel));
+    assert!(!repair.try_issue());
+    assert!(apps.requests().is_empty());
+
+    let _order = override_space_window_list(space, &[a, c, b_id, panel]);
+    reactor.handle_loop_event(Event::WindowReordered(panel));
+    take_repair(&mut apps, b);
+}
+
+#[test]
+fn stack_order_coalesces_busy_samples_and_ignores_late_results() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let (tx, mut samples) = actor::channel();
+    reactor.channels.events_tx = Some(tx);
+    let order = [d, a, b, c].map(|w| reactor.test_window_server_id(w).as_u32());
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    let (_, Event::StackOrderSample(first, _)) = samples.blocking_recv().unwrap() else {
+        panic!("expected a background sample");
+    };
+
+    for window in [b, c, a] {
+        observe_stack(&mut reactor, space, [d, a, b, c], window);
+    }
+    reactor.handle_loop_event(Event::StackOrderSample(first, order.to_vec()));
+    assert!(apps.requests().is_empty());
+    let (_, Event::StackOrderSample(second, _)) = samples.blocking_recv().unwrap() else {
+        panic!("expected a coalesced sample");
+    };
+    assert!(second > first);
+
+    reactor.handle_loop_event(Event::StackOrderSample(first, order.to_vec()));
+    assert!(apps.requests().is_empty());
+    reactor.handle_loop_event(Event::StackOrderSample(second, order.to_vec()));
+    take_repair(&mut apps, b);
+    assert!(samples.try_recv().is_err());
+}
+
+#[test]
+fn skipped_stack_raise_waits_for_confirmed_focus_without_holding_a_deadline() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let ids = [d, a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    let first = take_repair(&mut apps, b);
+    let queries = window_server::window_order_query_count();
+
+    reactor.handle_loop_event(Event::StackRaiseSkipped(first.generation));
+    assert!(!first.is_current());
+    assert!(reactor.focus.deadline().is_none());
+    assert_eq!(window_server::window_order_query_count(), queries);
+    assert!(apps.requests().is_empty());
+
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(d, space, None));
+    let second = take_repair(&mut apps, b);
+    reactor.handle_loop_event(Event::StackRaiseSkipped(first.generation));
+    assert!(second.is_current());
+    reactor.handle_event(Event::PointerFocusInput(
+        Some(reactor.test_window_server_id(c)),
+        CGPoint::ZERO,
+    ));
+    assert!(!second.is_current());
+    reactor.handle_loop_event(Event::WindowServerFocusChanged(c, space, None));
+    assert!(!second.is_current());
+}
+
+#[test]
+fn mission_control_revokes_queued_stack_repairs() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    observe_stack(&mut reactor, space, [d, a, b, c], d);
+    let raise = take_repair(&mut apps, b);
+
+    reactor.handle_loop_event(Event::MissionControlNativeEntered);
+
+    assert!(!raise.try_issue());
+    assert!(reactor.focus.deadline().is_none());
+}
+
+#[test]
+fn stack_repair_protects_excluded_windows_only_on_the_same_layer() {
+    for managed in [None, Some(false)] {
+        let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+        let utility = WindowId::new(77, 1);
+        let id = WindowServerId::new(770001);
+        let frame = CGRect::new(CGPoint::new(30., 30.), CGSize::new(200., 200.));
+        reactor.add_test_window_with_manageability(utility, id, Some(space), frame, false);
+        reactor.windows.window_mut(utility).unwrap().manage_override = managed;
+
+        observe_stack(&mut reactor, space, [d, utility, a, b, c], d);
+        assert!(apps.requests().is_empty(), "excluded utility: {managed:?}");
+
+        let mut info = reactor.windows.get_window_server_info(id).unwrap();
+        info.layer = 3;
+        reactor.windows.track_window_server_info(info);
+        observe_stack(&mut reactor, space, [d, utility, a, b, c], utility);
+        take_repair(&mut apps, b);
+    }
+}
+
+#[test]
+fn hiding_an_excluded_window_unblocks_the_stack_without_a_focus_change() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let utility = WindowId::new(77, 1);
+    let id = WindowServerId::new(770001);
+    let frame = CGRect::new(CGPoint::new(30., 30.), CGSize::new(200., 200.));
+    reactor.add_test_window_with_manageability(utility, id, Some(space), frame, false);
+    let ids = [d, utility, a, b, c].map(|w| reactor.test_window_server_id(w));
+    let _order = override_space_window_list(space, &ids);
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    assert!(apps.requests().is_empty());
+
+    reactor.handle_loop_event(Event::WindowServerHidden(id));
+    take_repair(&mut apps, b);
+}
+
+#[test]
+fn stack_repair_leaves_floating_windows_above_tiles() {
+    let (mut apps, mut reactor, space, [a, b, c, floating]) = stack_with_four_apps();
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, floating));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(reactor.layout_manager.layout_engine.is_window_floating(floating));
+
+    observe_stack(&mut reactor, space, [c, floating, a, b], c);
+    assert!(apps.requests().is_empty());
+    observe_stack(&mut reactor, space, [c, a, b, floating], floating);
+    take_repair(&mut apps, b);
+}
+
+#[test]
+fn native_stack_focus_jump_repairs_hidden_edges_without_requesting_focus() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let mut observe = |key, order: [WindowId; 4], reordered: Option<WindowId>| {
+        let server_ids = order.map(|window| reactor.test_window_server_id(window));
+        let _order = override_space_window_list(space, &server_ids);
+        if let Some(window) = reordered {
+            reactor
+                .handle_loop_event(Event::WindowReordered(reactor.test_window_server_id(window)));
+        }
+
+        reactor.handle_event(Event::WindowServerFocusChanged(key, space, None));
+        match apps.requests().as_slice() {
+            [] => None,
+            [Request::RaiseBehind { window, focused, .. }] if *focused == key => Some(*window),
+            other => panic!("unexpected focus or layout request: {other:?}"),
+        }
+    };
+
+    assert_eq!(observe(a, [a, b, c, d], None), None);
+    assert_eq!(observe(d, [a, b, c, d], None), None, "focus before reorder");
+    assert_eq!(observe(d, [d, a, b, c], Some(d)), Some(b));
+    assert_eq!(observe(d, [d, a, b, c], Some(b)), None, "B hasn't moved");
+    assert_eq!(observe(d, [d, b, a, c], Some(b)), Some(c));
+    assert_eq!(observe(d, [d, c, b, a], Some(c)), None);
+
+    let queries = window_server::window_order_query_count();
+    assert_eq!(observe(d, [d, c, b, a], None), None);
+    assert_eq!(window_server::window_order_query_count(), queries);
+    assert_eq!(observe(d, [d, a, b, c], Some(a)), Some(b), "external reorder");
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(d));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.selected_window(space),
+        Some(d)
+    );
+}
+
+#[test]
+fn stack_repair_waits_for_command_focus_and_yields_to_new_input() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    let order = [d, a, b, c].map(|window| reactor.test_window_server_id(window));
+    let _order = override_space_window_list(space, &order);
+    reactor.handle_event(Event::WindowServerFocusChanged(a, space, None));
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: d.into(),
+        window_server_id: None,
+    })));
+    let requests = apps.requests();
+    let [Request::Focus(target, authority, _)] = requests.as_slice() else {
+        panic!("stack repair should not delay focus: {requests:?}");
+    };
+    assert_eq!(*target, d);
+    assert!(authority.try_issue());
+
+    reactor.handle_event(Event::ApplicationGloballyActivated(d.pid));
+    reactor.handle_event(Event::ApplicationActivated(d.pid, Quiet::No));
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    assert!(!apps.requests().iter().any(|r| matches!(r, Request::RaiseBehind { .. })));
+    reactor.handle_event(Event::FocusExecuted(
+        d,
+        authority.generation,
+        focus::FocusExecution::Issued,
+    ));
+    let requests = apps.requests();
+    let [Request::RaiseBehind { window, authority, .. }] = requests.as_slice() else {
+        panic!("expected repair after focus settled: {requests:?}");
+    };
+    assert_eq!(*window, b);
+
+    reactor.handle_event(Event::FocusInput);
+    assert!(!authority.is_current());
+    reactor.handle_loop_event(Event::StackOrderSample(
+        authority.generation,
+        order.map(WindowServerId::as_u32).to_vec(),
+    ));
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn stack_order_needs_two_participating_windows_on_the_same_side() {
+    let (mut apps, mut reactor, space, [a, b, c, d]) = stack_with_four_apps();
+    reactor.handle_event(Event::WindowMinimized(b));
+    apps.simulate_until_quiet(&mut reactor);
+    let _order =
+        override_space_window_list(space, &[d, a, c].map(|w| reactor.test_window_server_id(w)));
+
+    let queries = window_server::window_order_query_count();
+    reactor.handle_event(Event::WindowServerFocusChanged(c, space, None));
+    assert_eq!(window_server::window_order_query_count(), queries);
+    reactor.handle_event(Event::WindowServerFocusChanged(d, space, None));
+    assert!(
+        matches!(apps.requests().as_slice(), [Request::RaiseBehind { window, .. }] if *window == c)
+    );
+
+    reactor.config.settings.layout.stack.stack_offset = 0.0;
+    let queries = window_server::window_order_query_count();
+    reactor.handle_event(Event::WindowServerFocusChanged(a, space, None));
+    assert_eq!(window_server::window_order_query_count(), queries);
 }
 
 #[test]
