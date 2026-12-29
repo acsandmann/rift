@@ -298,8 +298,9 @@ pub enum Event {
         Option<MouseState>,
     ),
     WindowFrameWriteFailed(WindowId, TransactionId),
-    /// A topology invalidation fenced the write before all of its setters ran.
-    WindowFrameWriteRevoked(WindowId, TransactionId),
+    /// A topology invalidation fenced these writes before all of their setters ran.
+    /// One event carries a whole batch so that it is rewritten in one arrange.
+    WindowFrameWriteRevoked(Vec<(WindowId, TransactionId)>),
     WindowTitleChanged(WindowId, String),
     MenuOpened(pid_t),
     MenuClosed(pid_t),
@@ -417,8 +418,8 @@ pub struct Reactor {
     refocus_state: RefocusState,
     suppress_auto_workspace_switch_until_input: bool,
     pending_space_change: Option<ForwardedSpaceState>,
-    // A revoked write must be rewritten once the next topology is accepted, even
-    // when that topology is unchanged and its acceptance would arrange nothing.
+    // A revoked write must be rewritten once layouts can be committed again, even
+    // when the accepted topology is unchanged and would arrange nothing.
     revoked_frame_write_pending: bool,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
@@ -1331,6 +1332,23 @@ impl Reactor {
         )
     }
 
+    /// Rewrites revoked frame writes in one arrange once layouts can be committed
+    /// under an accepted topology; until then the request stays pending, because
+    /// `commit_layouts` would drop it.
+    fn rewrite_revoked_frames(&mut self, changes: &mut Changes) {
+        if !self.revoked_frame_write_pending
+            || self.refreshes_blocked()
+            || self.pending_space_change.is_some()
+            || self.is_mission_control_active()
+        {
+            return;
+        }
+        self.revoked_frame_write_pending = false;
+        // A failed write is never animated, so it is rewritten directly, while
+        // `Animated` leaves presentations already in flight running.
+        changes.arrange(None, Presentation::Animated);
+    }
+
     fn refreshes_blocked(&self) -> bool {
         !self.space_state.authoritative
             || self.topology_guard.invalidated_revision() > self.space_state.revision
@@ -1939,19 +1957,20 @@ impl Reactor {
                 // Retry on the next arrange pass. A busy app must not drive its own retry loop.
                 return Ok(());
             }
-            Event::WindowFrameWriteRevoked(wid, txid) => {
-                if let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) {
-                    self.window_tx_store.fail(server, txid);
+            Event::WindowFrameWriteRevoked(writes) => {
+                for (wid, txid) in writes {
+                    let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) else {
+                        continue;
+                    };
+                    // A replaced transaction is rewritten by its successor.
+                    if self.window_tx_store.get(&server).is_some_and(|record| record.txid == txid) {
+                        self.window_tx_store.fail(server, txid);
+                        self.revoked_frame_write_pending = true;
+                    }
                 }
                 // Only a guard advance revokes a write, so a rewrite under the accepted
-                // topology cannot be revoked again without a new topology change. While
-                // that topology is pending, its acceptance arranges instead, so no
-                // rewrite reuses revoked coordinates.
-                if self.refreshes_blocked() || self.pending_space_change.is_some() {
-                    self.revoked_frame_write_pending = true;
-                } else {
-                    changes.arrange(None, Presentation::Instant);
-                }
+                // topology cannot be revoked again without a new topology change.
+                self.rewrite_revoked_frames(changes);
                 return Ok(());
             }
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
@@ -2412,6 +2431,7 @@ impl Reactor {
             Event::MissionControlNativeExited => {
                 self.set_mission_control_active(false);
                 self.try_apply_pending_space_change(changes);
+                self.rewrite_revoked_frames(changes);
                 self.refresh_windows_after_mission_control(changes);
                 return Ok(());
             }
@@ -3550,9 +3570,7 @@ impl Reactor {
         self.space_state.revision = space_state.revision;
         self.windows.accept_topology_revision(space_state.revision);
         self.space_state.authoritative = true;
-        if std::mem::take(&mut self.revoked_frame_write_pending) {
-            changes.arrange(None, Presentation::Instant);
-        }
+        self.rewrite_revoked_frames(changes);
         let builtin_uuid = space_state
             .screens
             .iter()

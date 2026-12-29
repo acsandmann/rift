@@ -1059,7 +1059,7 @@ fn frame_write_event(wid: WindowId, txid: Option<TransactionId>, write: Authoriz
             Event::WindowFrameChanged(wid, frame, txid, Requested(true), None)
         }
         AuthorizedWrite::Revoked(_) => {
-            Event::WindowFrameWriteRevoked(wid, txid.unwrap_or_default())
+            Event::WindowFrameWriteRevoked(vec![(wid, txid.unwrap_or_default())])
         }
     }
 }
@@ -1825,9 +1825,9 @@ impl State {
         if let Request::SetWindowFrames(frames, txid, _, _, authority) = &request
             && !authority.is_current()
         {
-            for (wid, _) in frames {
-                self.send_event(Event::WindowFrameWriteRevoked(*wid, *txid));
-            }
+            self.send_event(Event::WindowFrameWriteRevoked(
+                frames.iter().map(|&(wid, _)| (wid, *txid)).collect(),
+            ));
             return Ok(false);
         }
         let Some((request, authority)) = request.authorized() else {
@@ -1875,9 +1875,10 @@ impl State {
                 });
             }
             Request::SetWindowFrames(frames, txid, mode, disable_eui, _) => {
+                let mut revoked = Vec::new();
                 for (wid, desired) in frames {
                     if !authority.is_current() {
-                        self.send_event(Event::WindowFrameWriteRevoked(wid, txid));
+                        revoked.push((wid, txid));
                         continue;
                     }
                     if let Ok(window) = self.window(wid)
@@ -1920,7 +1921,10 @@ impl State {
                         }
                     };
                     let frame = write.frame();
-                    self.window_mut(wid)?.last_known_frame = frame;
+                    let Ok(window) = self.window_mut(wid) else {
+                        continue;
+                    };
+                    window.last_known_frame = frame;
                     if !self.width_retries.is_empty() {
                         self.width_retries.retain(|retry| retry.wid != wid);
                     }
@@ -1941,7 +1945,13 @@ impl State {
                         });
                     }
 
-                    self.send_event(frame_write_event(wid, Some(txid), write));
+                    match frame_write_event(wid, Some(txid), write) {
+                        Event::WindowFrameWriteRevoked(writes) => revoked.extend(writes),
+                        event => self.send_event(event),
+                    }
+                }
+                if !revoked.is_empty() {
+                    self.send_event(Event::WindowFrameWriteRevoked(revoked));
                 }
             }
             Request::BeginWindowAnimation(wid, source, _) => {
@@ -3588,7 +3598,7 @@ mod frame_tests {
     }
 
     fn is_revocation(event: &Event, wid: WindowId, txid: TransactionId) -> bool {
-        matches!(event, Event::WindowFrameWriteRevoked(w, t) if *w == wid && *t == txid)
+        matches!(event, Event::WindowFrameWriteRevoked(writes) if writes == &[(wid, txid)])
     }
 
     fn is_acknowledgement(event: &Event, wid: WindowId, txid: TransactionId) -> bool {

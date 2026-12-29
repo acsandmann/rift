@@ -1774,7 +1774,7 @@ fn write_revoked_by_a_transient_lock_is_rewritten_once_under_the_accepted_topolo
         // The lock revokes the write; the native topology returns unchanged.
         reactor.handle_event(Event::TopologyInvalidated(next_test_topology_revision()));
         let unlocked = space_state_event(vec![screen], vec![Some(space)]);
-        let revoked = Event::WindowFrameWriteRevoked(kept, txid);
+        let revoked = Event::WindowFrameWriteRevoked(vec![(kept, txid)]);
         let rewrites = |requests: &[Request]| {
             requests
                 .iter()
@@ -1817,6 +1817,86 @@ fn write_revoked_by_a_transient_lock_is_rewritten_once_under_the_accepted_topolo
             "an accepted rewrite must not schedule another"
         );
     }
+}
+
+/// Closes the last of `count` windows and returns the regrow writes of the rest.
+fn regrow_after_close(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    count: usize,
+) -> Vec<(WindowId, CGRect, TransactionId)> {
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(reactor, screen, space, 1, make_windows(count));
+    reactor.handle_event(Event::WindowDestroyed(WindowId::new(1, count as u32)));
+    let writes: Vec<_> = apps
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::SetWindowFrames(frames, txid, ..) => Some(
+                frames
+                    .into_iter()
+                    .map(move |(wid, frame)| (wid, frame, txid))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(writes.len(), count - 1, "every remaining window must regrow");
+    writes
+}
+
+fn rewritten(
+    requests: &[Request],
+    (wid, target, txid): (WindowId, CGRect, TransactionId),
+) -> usize {
+    requests
+        .iter()
+        .filter(|request| {
+            matches!(request, Request::SetWindowFrames(frames, retry, ..)
+                if *retry != txid && frames.contains(&(wid, target)))
+        })
+        .count()
+}
+
+#[test]
+fn revoked_batch_is_rewritten_in_one_arrange() {
+    let (mut apps, mut reactor) = test_context();
+    let writes = regrow_after_close(&mut apps, &mut reactor, 4);
+    let before = reactor.layout_calculations.len();
+    reactor.handle_event(Event::WindowFrameWriteRevoked(
+        writes.iter().map(|&(wid, _, txid)| (wid, txid)).collect(),
+    ));
+    assert_eq!(reactor.layout_calculations.len() - before, 1);
+    let requests = apps.requests();
+    for &write in &writes {
+        assert_eq!(rewritten(&requests, write), 1, "{write:?}");
+    }
+}
+
+#[test]
+fn revocation_of_a_replaced_transaction_arranges_nothing() {
+    let (mut apps, mut reactor) = test_context();
+    let (wid, _, txid) = regrow_after_close(&mut apps, &mut reactor, 2)[0];
+    let wsid = reactor.test_window_server_id(wid);
+    let replacement = reactor.window_tx_store.next_id();
+    reactor.window_tx_store.insert(wsid, replacement, CGRect::ZERO);
+    let before = reactor.layout_calculations.len();
+    reactor.handle_event(Event::WindowFrameWriteRevoked(vec![(wid, txid)]));
+    assert_eq!(reactor.layout_calculations.len(), before);
+    assert!(apps.requests().is_empty());
+}
+
+#[test]
+fn revocation_during_mission_control_is_rewritten_when_it_ends() {
+    let (mut apps, mut reactor) = test_context();
+    let write = regrow_after_close(&mut apps, &mut reactor, 2)[0];
+    reactor.handle_event(Event::MissionControlNativeEntered);
+    reactor.handle_event(Event::WindowFrameWriteRevoked(vec![(write.0, write.2)]));
+    assert_eq!(rewritten(&apps.requests(), write), 0);
+    reactor.handle_event(Event::MissionControlNativeExited);
+    assert_eq!(rewritten(&apps.requests(), write), 1);
 }
 
 #[test]
