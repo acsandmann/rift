@@ -496,6 +496,12 @@ impl Reactor {
             && !self.focus.has_superseded_activation(pid, Instant::now())
     }
 
+    pub(super) fn supersede_focus_for_global_activation(&mut self, pid: i32) {
+        if self.can_supersede_focus(pid) {
+            self.cancel_focus();
+        }
+    }
+
     pub(super) fn accept_resolved_activation(
         &mut self,
         pid: i32,

@@ -1698,6 +1698,10 @@ impl Reactor {
                 if self.apps.get(&pid).and_then(|app| app.info.bundle_id.as_deref())
                     != Some("com.apple.loginwindow")
                 {
+                    // Revoke any landed retry as soon as another app takes
+                    // global activation, before its AX reply arrives or when
+                    // an untracked launcher never emits ApplicationActivated.
+                    self.supersede_focus_for_global_activation(pid);
                     self.send_app_request(pid, Request::ApplicationGloballyActivated(pid));
                     // Recover missing/stale inventory, but leave apps with only
                     // intentionally excluded windows alone.

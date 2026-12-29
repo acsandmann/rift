@@ -3736,6 +3736,123 @@ fn superseded_activation_guard_only_blocks_in_flight_focus_writes() {
 }
 
 #[test]
+fn global_activation_cancels_landed_focus_before_ax_reply_and_for_untracked_apps() {
+    // Tracked app: queued correction is revoked on global activation before the
+    // app thread resolves AX, while workspace switching still waits for AX.
+    {
+        let (mut apps, mut reactor, space, source, target) = cross_app_workspace_context();
+        let (verify_tx, mut verify_rx) = actor::channel();
+        reactor.window_notify_tx = Some(verify_tx);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        let authority = take_focus_request(&mut apps, target);
+        assert!(authority.try_issue());
+        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
+        reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
+        reactor.handle_event(Event::FocusExecuted(
+            target,
+            authority.generation,
+            focus::FocusExecution::NativeOnly,
+        ));
+        reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
+        let correction = take_focus_request(&mut apps, target);
+
+        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
+        reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
+        assert!(
+            !correction.try_issue(),
+            "global activation must revoke a queued retry before the AX reply"
+        );
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(1),
+            "workspace switch must still wait for resolved ApplicationActivated"
+        );
+
+        reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(0)
+        );
+        assert_eq!(
+            reactor.layout_manager.layout_engine.selected_window(space),
+            Some(source)
+        );
+    }
+
+    // Untracked launcher cancels only landed focus; after cancellation, an
+    // earlier in-flight revoked write stays blocked while a clean pick switches.
+    let launcher_pid = 99;
+    for landed in [false, true] {
+        let (mut apps, mut reactor, space, source, target) = cross_app_workspace_context();
+        let stale = WindowId::new(3, 1);
+        apps.make_app_and_settle(&mut reactor, stale.pid, make_windows(1));
+        if landed {
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, stale));
+            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+            apps.simulate_until_quiet(&mut reactor);
+            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+            assert!(take_focus_request(&mut apps, stale).try_issue());
+            reactor.handle_event(Event::ApplicationGloballyActivated(stale.pid));
+        }
+
+        let (verify_tx, mut verify_rx) = actor::channel();
+        reactor.window_notify_tx = Some(verify_tx);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        let authority = take_focus_request(&mut apps, target);
+        assert!(authority.try_issue());
+        reactor.handle_event(Event::FocusExecuted(
+            target,
+            authority.generation,
+            focus::FocusExecution::NativeOnly,
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
+        let active_authority = if landed {
+            reactor.handle_event(Event::ApplicationActivated(target.pid, Quiet::No));
+            reactor.handle_event(inconclusive_focus_verification(&mut verify_rx));
+            take_focus_request(&mut apps, target)
+        } else {
+            authority
+        };
+
+        reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
+        reactor.handle_event(Event::ApplicationGloballyActivated(launcher_pid));
+        assert_eq!(active_authority.is_current(), !landed, "landed={landed}");
+        assert_eq!(
+            reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+            Some(1),
+            "landed={landed}"
+        );
+
+        if landed {
+            assert!(!active_authority.try_issue());
+            assert!(reactor.focus.pending().is_none());
+
+            // Delayed activation from the earlier revoked write stays blocked.
+            reactor.handle_event(Event::ApplicationGloballyDeactivated(launcher_pid));
+            reactor.handle_event(Event::ApplicationGloballyActivated(stale.pid));
+            reactor.handle_event(Event::ApplicationActivated(stale.pid, Quiet::No));
+            assert_eq!(
+                reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+                Some(1)
+            );
+
+            // Picking an unrelated app from the launcher still follows it.
+            reactor.handle_event(Event::ApplicationGloballyDeactivated(stale.pid));
+            reactor.handle_event(Event::ApplicationGloballyActivated(source.pid));
+            reactor.handle_event(Event::ApplicationActivated(source.pid, Quiet::No));
+            assert_eq!(
+                reactor.layout_manager.layout_engine.workspaces().active_workspace_idx(space),
+                Some(0)
+            );
+            assert_eq!(
+                reactor.layout_manager.layout_engine.selected_window(space),
+                Some(source)
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_focus_target_refreshes_inventory_without_replaying_focus() {
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);
