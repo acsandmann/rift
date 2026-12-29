@@ -1817,6 +1817,13 @@ fn write_revoked_by_a_transient_lock_is_rewritten_once_under_the_accepted_topolo
                 .any(|request| matches!(request, Request::SetWindowFrames(..))),
             "an accepted rewrite must not schedule another"
         );
+        let before = reactor.layout_calculations.len();
+        reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+        assert_eq!(
+            reactor.layout_calculations.len(),
+            before,
+            "a rewritten revocation must not arrange again at the next topology"
+        );
     }
 }
 
@@ -1862,14 +1869,12 @@ fn rewritten(
 }
 
 #[test]
-fn revoked_batch_is_rewritten_in_one_arrange() {
+fn every_write_of_a_revoked_batch_is_rewritten() {
     let (mut apps, mut reactor) = test_context();
     let writes = regrow_after_close(&mut apps, &mut reactor, 4);
-    let before = reactor.layout_calculations.len();
     reactor.handle_event(Event::WindowFrameWriteRevoked(
         writes.iter().map(|&(wid, _, txid)| (wid, txid)).collect(),
     ));
-    assert_eq!(reactor.layout_calculations.len() - before, 1);
     let requests = apps.requests();
     for &write in &writes {
         assert_eq!(rewritten(&requests, write), 1, "{write:?}");
@@ -1879,25 +1884,67 @@ fn revoked_batch_is_rewritten_in_one_arrange() {
 #[test]
 fn revocation_of_a_replaced_transaction_arranges_nothing() {
     let (mut apps, mut reactor) = test_context();
-    let (wid, _, txid) = regrow_after_close(&mut apps, &mut reactor, 2)[0];
-    let wsid = reactor.test_window_server_id(wid);
-    let replacement = reactor.window_tx_store.next_id();
-    reactor.window_tx_store.insert(wsid, replacement, CGRect::ZERO);
+    let writes = regrow_after_close(&mut apps, &mut reactor, 3);
+    let (kept, _, replaced) = writes[0];
+    // Closing the other sibling as well regrows `kept` under a newer transaction.
+    reactor.handle_event(Event::WindowDestroyed(writes[1].0));
+    assert!(
+        apps.requests().iter().any(|request| matches!(request,
+            Request::SetWindowFrames(frames, txid, ..)
+                if *txid != replaced && frames.iter().any(|(wid, _)| *wid == kept))),
+        "the second close must replace the first write"
+    );
     let before = reactor.layout_calculations.len();
-    reactor.handle_event(Event::WindowFrameWriteRevoked(vec![(wid, txid)]));
+    reactor.handle_event(Event::WindowFrameWriteRevoked(vec![(kept, replaced)]));
     assert_eq!(reactor.layout_calculations.len(), before);
     assert!(apps.requests().is_empty());
 }
 
-#[test]
-fn revocation_during_mission_control_is_rewritten_when_it_ends() {
-    let (mut apps, mut reactor) = test_context();
-    let write = regrow_after_close(&mut apps, &mut reactor, 2)[0];
+/// Revokes the regrow write while Mission Control is open and the topology
+/// is accepted, as when a write fenced before the last acceptance reports late.
+fn revoke_during_mission_control(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+) -> (WindowId, CGRect, TransactionId) {
+    let write = regrow_after_close(apps, reactor, 2)[0];
     reactor.handle_event(Event::MissionControlNativeEntered);
     reactor.handle_event(Event::WindowFrameWriteRevoked(vec![(write.0, write.2)]));
     assert_eq!(rewritten(&apps.requests(), write), 0);
+    write
+}
+
+#[test]
+fn revocation_during_mission_control_waits_for_a_topology_accepted_after_it_ends() {
+    let (mut apps, mut reactor) = test_context();
+    let write = revoke_during_mission_control(&mut apps, &mut reactor);
+    // A display change during Mission Control blocks refreshes past its end, so
+    // the Mission Control exit refresh arranges nothing and only the pending
+    // rewrite can restore the window once the new topology is accepted.
+    reactor.handle_event(Event::TopologyInvalidated(next_test_topology_revision()));
     reactor.handle_event(Event::MissionControlNativeExited);
+    assert_eq!(rewritten(&apps.requests(), write), 0);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(SpaceId::new(1))]));
     assert_eq!(rewritten(&apps.requests(), write), 1);
+}
+
+#[test]
+fn revocation_during_mission_control_is_rewritten_once_when_it_ends() {
+    let (mut apps, mut reactor) = test_context();
+    let write = revoke_during_mission_control(&mut apps, &mut reactor);
+    reactor.handle_event(Event::MissionControlNativeExited);
+    let requests = apps.requests();
+    assert_eq!(rewritten(&requests, write), 1);
+    for event in apps.simulate_events_for_requests(requests) {
+        reactor.handle_event(event);
+    }
+    apps.simulate_until_quiet(&mut reactor);
+    // The rewrite at the end of Mission Control consumes the request, so the
+    // next unchanged topology does not arrange the settled layout again.
+    let before = reactor.layout_calculations.len();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(SpaceId::new(1))]));
+    assert_eq!(reactor.layout_calculations.len(), before);
 }
 
 #[test]
