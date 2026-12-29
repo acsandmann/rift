@@ -103,6 +103,7 @@ pub(super) struct FocusIntent {
     execution: Option<FocusExecution>,
     verification_pending: bool,
     awaiting_activation: bool,
+    activation_pending: bool,
     pub(super) space: Option<SpaceId>,
     corrected: bool,
     force_raise: bool,
@@ -217,6 +218,7 @@ impl Reactor {
                 }
             }
             let space = overview.map(|(space, _)| space).or_else(|| self.focus_space(window));
+            let awaiting_activation = !self.main_window_tracker.is_globally_frontmost(window.pid);
             self.focus.latest = Some(FocusIntent {
                 window,
                 pointer: plan.pointer,
@@ -226,7 +228,8 @@ impl Reactor {
                 observed: None,
                 execution: None,
                 verification_pending: false,
-                awaiting_activation: !self.main_window_tracker.is_globally_frontmost(window.pid),
+                awaiting_activation,
+                activation_pending: awaiting_activation,
                 space,
                 corrected: false,
                 force_raise,
@@ -454,6 +457,29 @@ impl Reactor {
         }
     }
 
+    fn can_supersede_focus(&self, pid: i32) -> bool {
+        let Some(intent) = &self.focus.latest else {
+            return false;
+        };
+        // A fresh activation can arrive without FocusInput (e.g. open -b or a
+        // launcher). Yield once the target focus has executed and activated,
+        // without interrupting overview, active workspace switches, wake
+        // suppression, or late superseded activations.
+        intent.overview.is_none()
+            && !intent.activation_pending
+            // Queuing a correction clears the original execution result.
+            && (intent.execution.is_some() || intent.corrected)
+            && intent.window.pid != pid
+            && !self.suppress_auto_workspace_switch_until_input
+            && self.workspace_switch_manager.active_workspace_switch.is_none()
+            && !self.workspace_switch_manager.manual_switch_in_progress()
+            && !self
+                .focus
+                .superseded
+                .iter()
+                .any(|(old, until)| old.pid == pid && Instant::now() < *until)
+    }
+
     pub(super) fn accept_resolved_activation(
         &mut self,
         pid: i32,
@@ -464,6 +490,7 @@ impl Reactor {
         };
         if intent.window.pid == pid && intent.awaiting_activation {
             intent.awaiting_activation = false;
+            intent.activation_pending = false;
             // The app can restore its old main window after an early native
             // sample. Recheck the destination if resolved activation disagrees.
             if window != Some(intent.window)
@@ -476,6 +503,11 @@ impl Reactor {
                 intent.execution = Some(FocusExecution::AxFallback(window));
             }
             self.reconcile_focus(true);
+            return false;
+        }
+        if self.can_supersede_focus(pid) {
+            self.cancel_focus();
+            return true;
         }
         false
     }

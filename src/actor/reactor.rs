@@ -1664,10 +1664,14 @@ impl Reactor {
                             .filter(|wid| self.windows.is_admitted(*wid))
                             .or_else(|| self.sole_admitted_window(pid))
                     };
+                    let had_pending_focus = self.focus.pending().is_some();
                     if self.accept_resolved_activation(
                         pid,
                         self.main_window_tracker.app_main_window(pid),
                     ) {
+                        if had_pending_focus {
+                            self.commit_presentations();
+                        }
                         self.auto_switch_to_window_workspace(changes, activation_window);
                         self.reconcile_observed_focus(changes, activation_window);
                     }
