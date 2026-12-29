@@ -247,7 +247,7 @@ impl DisplayLink {
                 let target: Retained<DisplayLinkTarget> = unsafe { msg_send![super(target), init] };
                 // The target is retained by the link. It does not retain the link in return.
                 let link = unsafe { screen.displayLinkWithTarget_selector(&target, sel!(tick:)) };
-                if fps > 0.0 {
+                if fps > 0.0 && link.respondsToSelector(sel!(setPreferredFrameRateRange:)) {
                     link.setPreferredFrameRateRange(CAFrameRateRange::new(fps, fps, fps));
                 }
                 DisplayLinkThread::global().send(LinkCmd::Attach {
