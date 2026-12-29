@@ -1752,6 +1752,74 @@ fn failed_frame_write_retries_full_geometry_on_next_arrange() {
 }
 
 #[test]
+fn write_revoked_by_a_transient_lock_is_rewritten_once_under_the_accepted_topology() {
+    for revocation_first in [false, true] {
+        let (mut apps, mut reactor) = test_context();
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let space = SpaceId::new(1);
+        let (kept, closed) = (WindowId::new(1, 1), WindowId::new(1, 2));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+        reactor.handle_event(Event::WindowDestroyed(closed));
+        let (target, txid) = apps
+            .requests()
+            .into_iter()
+            .find_map(|request| match request {
+                Request::SetWindowFrames(frames, txid, ..) => {
+                    frames.into_iter().find(|(wid, _)| *wid == kept).map(|(_, frame)| (frame, txid))
+                }
+                _ => None,
+            })
+            .expect("closing a sibling must grow the kept window");
+
+        // The lock revokes the write; the native topology returns unchanged.
+        reactor.handle_event(Event::TopologyInvalidated(next_test_topology_revision()));
+        let unlocked = space_state_event(vec![screen], vec![Some(space)]);
+        let revoked = Event::WindowFrameWriteRevoked(kept, txid);
+        let rewrites = |requests: &[Request]| {
+            requests
+                .iter()
+                .filter(|request| {
+                    matches!(request, Request::SetWindowFrames(frames, retry, ..)
+                        if *retry != txid && frames.contains(&(kept, target)))
+                })
+                .count()
+        };
+        let mut requests = Vec::new();
+        if revocation_first {
+            reactor.handle_event(revoked);
+            assert!(
+                apps.requests().is_empty(),
+                "no rewrite may use the revoked topology"
+            );
+            reactor.handle_event(unlocked);
+            requests.extend(apps.requests());
+        } else {
+            reactor.handle_event(unlocked);
+            requests.extend(apps.requests());
+            assert_eq!(
+                rewrites(&requests),
+                0,
+                "accepting an unchanged topology arranges nothing by itself"
+            );
+            reactor.handle_event(revoked);
+            requests.extend(apps.requests());
+        }
+        assert_eq!(rewrites(&requests), 1, "revocation first: {revocation_first}");
+
+        for event in apps.simulate_events_for_requests(requests) {
+            reactor.handle_event(event);
+        }
+        assert!(
+            !apps
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::SetWindowFrames(..))),
+            "an accepted rewrite must not schedule another"
+        );
+    }
+}
+
+#[test]
 fn accepted_frame_settles_the_write_without_retrying_an_adjusted_size() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
