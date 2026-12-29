@@ -5,8 +5,9 @@ use tracing::{debug, warn};
 
 use crate::actor::spaces;
 use crate::actor::wm_controller::{self, WmEvent};
-use crate::sys::app::{AppInfo, NSRunningApplicationExt, pid_t};
+use crate::sys::app::{AppInfo, pid_t};
 use crate::sys::carbon::{CarbonListener, Event, event_type};
+use crate::sys::process::ProcessSerialNumber;
 
 const NO_ERR: i32 = 0;
 
@@ -19,20 +20,13 @@ const TYPE_PROCESS_SERIAL_NUMBER: u32 = 1_886_613_024; // 'psn '
 
 type OSStatus = i32;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-struct ProcessSerialNumber {
-    high_long_of_psn: u32,
-    low_long_of_psn: u32,
-}
-
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut pid_t) -> OSStatus;
 }
 
 fn app_info_for_pid(pid: pid_t) -> AppInfo {
-    if let Some(app) = NSRunningApplication::with_process_id(pid) {
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
         AppInfo::from(&*app)
     } else {
         warn!("Carbon event: failed to resolve NSRunningApplication for pid {pid}, falling back");
@@ -62,7 +56,6 @@ unsafe fn pid_for_psn(psn: &ProcessSerialNumber) -> Option<pid_t> {
 
 pub struct ProcessActor {
     _listener: CarbonListener,
-    _sender: wm_controller::Sender,
 }
 
 impl ProcessActor {
@@ -72,7 +65,6 @@ impl ProcessActor {
             event_type(K_EVENT_CLASS_APPLICATION, K_EVENT_APP_FRONT_SWITCHED),
         ];
 
-        let wm_sender = sender.clone();
         let listener = CarbonListener::application(&types, move |ev: Event| {
             let psn = match unsafe {
                 ev.parameter::<ProcessSerialNumber>(
@@ -93,7 +85,7 @@ impl ProcessActor {
                 K_EVENT_APP_LAUNCHED => {
                     debug!("Carbon: App launched ({pid})");
                     let info = app_info_for_pid(pid);
-                    wm_sender.send(WmEvent::AppLaunch(
+                    sender.send(WmEvent::AppLaunch(
                         pid,
                         info,
                         crate::actor::wm_controller::AppDiscoverySource::Process,
@@ -108,7 +100,7 @@ impl ProcessActor {
                     // quarantined even when AppKit omits SessionDidResignActive.
                     let info = app_info_for_pid(pid);
                     spaces_sender.send(session_event_for_front_app(&info));
-                    wm_sender.send(WmEvent::AppGloballyActivated(pid));
+                    sender.send(WmEvent::AppGloballyActivated(pid));
                 }
                 _ => {}
             }
@@ -118,10 +110,7 @@ impl ProcessActor {
         .expect("Failed to create Carbon application event listener");
 
         debug!("ProcessActor: Carbon listener installed");
-        Self {
-            _listener: listener,
-            _sender: sender,
-        }
+        Self { _listener: listener }
     }
 
     pub async fn run(self) { future::pending::<()>().await; }

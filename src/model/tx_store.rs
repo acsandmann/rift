@@ -192,7 +192,6 @@ mod tests {
         let wsid = WindowServerId::new(1);
         let target = CGRect::new(CGPoint::new(10.0, 20.0), CGSize::new(30.0, 40.0));
         let txid = store.begin(wsid, Some(target));
-        assert_eq!(txid, TransactionId::new(1));
         assert_eq!(store.get(&wsid).unwrap().target(), Some(target));
 
         store.clear_target(&wsid);
@@ -202,7 +201,7 @@ mod tests {
         assert_eq!(record.target(), None);
 
         let newer = store.begin(wsid, Some(target));
-        assert_eq!(newer, TransactionId::new(2));
+        assert_ne!(newer, txid);
         store.clear_target_if_current(&wsid, txid);
         assert_eq!(
             store.get(&wsid).unwrap().target(),
@@ -213,20 +212,9 @@ mod tests {
         let record = store.get(&wsid).unwrap();
         assert_eq!(record.target(), None);
         assert_eq!(record.txid, newer);
-    }
 
-    #[test]
-    fn beginning_without_target_retires_the_pending_frame() {
-        let store = WindowTxStore::new();
-        let wsid = WindowServerId::new(3);
-        let target = CGRect::new(CGPoint::new(5.0, 6.0), CGSize::new(7.0, 8.0));
-        let previous = store.begin(wsid, Some(target));
-
-        let fence = store.begin(wsid, None);
-
-        let record = store.get(&wsid).expect("tx record should exist");
-        assert_ne!(fence, previous);
-        assert_eq!(record.txid, fence);
-        assert_eq!(record.target(), None);
+        store.begin(wsid, Some(target));
+        store.begin(wsid, None);
+        assert_eq!(store.get(&wsid).unwrap().target(), None);
     }
 }

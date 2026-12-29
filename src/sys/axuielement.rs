@@ -5,16 +5,12 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 
-use cgs::compositor::G_CONNECTION;
 use objc2_application_services::{AXError, AXUIElement as RawAXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFData, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType,
+    CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType,
 };
 
-use super::skylight::CGSGetWindowBounds;
-use crate::actor::app::WindowId;
 use crate::sys::app::pid_t;
-use crate::sys::skylight::_AXUIElementCreateWithRemoteToken;
 
 pub const AX_WINDOW_ROLE: &str = "AXWindow";
 pub const AX_STANDARD_WINDOW_SUBROLE: &str = "AXStandardWindow";
@@ -102,38 +98,6 @@ impl AXUIElement {
         Self::new(inner)
     }
 
-    // TODO: im not sure this works...
-    #[inline]
-    pub fn from_window_id(wid: WindowId) -> Self {
-        const BUFSIZE: usize = 0x14;
-        const MAGIC: u32 = 0x636f636f;
-
-        let mut data = [0u8; BUFSIZE];
-
-        let pid_bytes = (wid.pid as u32).to_ne_bytes();
-        data[0x0..0x0 + pid_bytes.len()].copy_from_slice(&pid_bytes);
-
-        let magic_bytes = MAGIC.to_ne_bytes();
-        data[0x8..0x8 + magic_bytes.len()].copy_from_slice(&magic_bytes);
-
-        let element_id = wid.idx.get() as u64;
-        let element_bytes = element_id.to_ne_bytes();
-        data[0xc..0xc + element_bytes.len()].copy_from_slice(&element_bytes);
-
-        debug_assert_eq!(data.len(), BUFSIZE);
-        let data = CFData::from_bytes(&data);
-
-        let inner = unsafe {
-            _AXUIElementCreateWithRemoteToken(CFRetained::<CFData>::as_ptr(&data).as_ptr())
-        };
-        Self::new(unsafe {
-            CFRetained::from_raw(NonNull::new(inner).expect("non-null AXUIElement pointer"))
-        })
-    }
-
-    #[inline]
-    pub fn retained(&self) -> CFRetained<RawAXUIElement> { self.inner.clone() }
-
     #[allow(non_snake_case)]
     #[inline]
     pub fn as_concrete_TypeRef(&self) -> &RawAXUIElement { self.deref() }
@@ -145,13 +109,6 @@ impl AXUIElement {
     pub unsafe fn from_get_rule(ptr: *const RawAXUIElement) -> Self {
         let ptr = NonNull::new(ptr.cast_mut()).expect("attempted to create a NULL object");
         let retained = unsafe { CFRetained::retain(ptr) };
-        Self::new(retained)
-    }
-
-    #[inline]
-    pub unsafe fn from_create_rule(ptr: *const RawAXUIElement) -> Self {
-        let ptr = NonNull::new(ptr.cast_mut()).expect("attempted to create a NULL object");
-        let retained = unsafe { CFRetained::from_raw(ptr) };
         Self::new(retained)
     }
 
@@ -220,9 +177,10 @@ impl AXUIElement {
 
     /// One request-local metadata read. Settable state is deliberately separate.
     pub(crate) fn window_attributes(&self) -> Result<WindowAttributes> {
-        window_attributes_with_fallback(self.copy_window_attributes(), || {
-            self.window_attributes_individually()
-        })
+        match self.copy_window_attributes()? {
+            Some(attributes) => Ok(attributes),
+            None => self.window_attributes_individually(),
+        }
     }
 
     fn window_attributes_individually(&self) -> Result<WindowAttributes> {
@@ -251,16 +209,6 @@ impl AXUIElement {
         let values =
             NonNull::new(values.cast_mut()).map(|values| unsafe { CFRetained::from_raw(values) });
         finish_bulk_window_attributes(status, values)
-    }
-
-    pub fn fframe(&self, wid: WindowId) -> Result<CGRect> {
-        let mut frame = CGRect::default();
-        let result = unsafe { CGSGetWindowBounds(*G_CONNECTION, wid.idx.get(), &mut frame) };
-        if result == 0 {
-            Ok(frame)
-        } else {
-            Err(Error::Ax(AXError(result)))
-        }
     }
 
     pub fn role(&self) -> Result<String> {
@@ -333,6 +281,16 @@ impl AXUIElement {
         Ok(Some(AXUIElement::new(element)))
     }
 
+    pub fn close_button(&self) -> Result<Option<AXUIElement>> {
+        let value = match self.copy_attribute("AXCloseButton") {
+            Ok(Some(value)) => value,
+            Ok(None) | Err(Error::Ax(AXError::AttributeUnsupported)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let element = self.downcast::<RawAXUIElement>(value)?;
+        Ok(Some(AXUIElement::new(element)))
+    }
+
     pub fn attribute(&self, name: &'static str) -> Result<Option<CFRetained<CFType>>> {
         self.copy_attribute(name)
     }
@@ -361,6 +319,16 @@ impl AXUIElement {
         }
     }
 
+    pub fn press(&self) -> Result<()> {
+        let action = CFString::from_static_str("AXPress");
+        let status = unsafe { self.inner.perform_action(action.as_ref()) };
+        if status == AXError::Success {
+            Ok(())
+        } else {
+            Err(Error::Ax(status))
+        }
+    }
+
     fn set_attribute_value(&self, name: &CFString, value: &CFType) -> Result<()> {
         let status = unsafe { self.inner.set_attribute_value(name, value) };
         if status == AXError::Success {
@@ -375,11 +343,8 @@ impl AXUIElement {
         with_attr(name, |attr| self.set_attribute_value(attr, cf_bool.as_ref()))
     }
 
-    pub fn can_move(&self) -> Result<bool> { self.is_settable("AXPosition") }
-
     pub fn can_resize(&self) -> Result<bool> { self.is_settable("AXSize") }
 
-    #[allow(unused)]
     pub fn element_at_position(point: CGPoint) -> Option<Self> {
         let mut out_ptr: *const RawAXUIElement = std::ptr::null();
         let status = unsafe {
@@ -466,16 +431,6 @@ fn finish_bulk_window_attributes(
     }
 }
 
-fn window_attributes_with_fallback(
-    bulk: Result<Option<WindowAttributes>>,
-    fallback: impl FnOnce() -> Result<WindowAttributes>,
-) -> Result<WindowAttributes> {
-    match bulk? {
-        Some(attributes) => Ok(attributes),
-        None => fallback(),
-    }
-}
-
 fn bulk_attribute(value: CFRetained<CFType>) -> Result<CFRetained<CFType>> {
     use objc2_core_foundation::CFNull;
     if value.downcast_ref::<CFNull>().is_some() {
@@ -549,23 +504,4 @@ fn rect_from_axvalue(value: &AXValue) -> Result<CGRect> {
 fn make_axvalue<T>(ty: AXValueType, value: &mut T) -> Result<CFRetained<AXValue>> {
     let ptr = NonNull::new((value as *mut T).cast::<c_void>()).expect("value pointer");
     unsafe { AXValue::new(ty, ptr) }.ok_or(Error::Ax(AXError::Failure))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    #[test]
-    fn separately_retained_elements_share_logical_identity() {
-        let pid = std::process::id() as pid_t;
-        let first = AXUIElement::application(pid);
-        let second = AXUIElement::application(pid);
-
-        let mut by_element = HashMap::new();
-        by_element.insert(first, 1);
-
-        assert_eq!(by_element.get(&second), Some(&1));
-    }
 }

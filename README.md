@@ -43,6 +43,7 @@
 - hot reloadable configuration
 - mach port based IPC for communicating with rift from <a href="https://rift.software/ecosystem/plugins/">third-party programs</a> (sketchybar, etc)
 - works with "Displays have separate Spaces" enabled (unlike all other major WMs)
+- works on macOS 13 (Ventura) and above
 
 ## quick start
 Get up and running via the docs:

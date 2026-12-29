@@ -9,11 +9,10 @@ use serde::Serialize;
 use tracing::{error, info, trace};
 
 pub mod cli_exec;
-pub mod protocol;
 pub mod subscriptions;
 
-pub use protocol::{RiftCommand, RiftRequest, RiftResponse};
-pub use rift_client::{ClientError as RiftMachClientError, RiftMachClient, RiftMachSubscription};
+pub use rift_client::RiftMachClient;
+use rift_protocol::{EventKind, RiftRequest, RiftResponse};
 
 use crate::actor::config as config_actor;
 use crate::actor::reactor::{self, Event};
@@ -211,10 +210,7 @@ impl IpcRequestHandler {
             RiftRequest::InitializeSettings => {
                 // Register first: every change after this point is either represented
                 // by the actor's snapshot or queued on the client's subscription port.
-                if !self.server_state.subscribe_client(
-                    client_port,
-                    rift_protocol::EventKind::ConfigChanged.to_string(),
-                ) {
+                if !self.server_state.subscribe_client(client_port, EventKind::ConfigChanged) {
                     send_error_response(header, "Failed to monitor subscription port");
                     return;
                 }
@@ -222,28 +218,28 @@ impl IpcRequestHandler {
                 return;
             }
             RiftRequest::Subscribe { event } => {
-                if self.server_state.subscribe_client(client_port, event.to_string()) {
-                    encode_success(serde_json::json!({ "subscribed": event.to_string() }))
+                if self.server_state.subscribe_client(client_port, event) {
+                    encode_success(serde_json::json!({ "subscribed": event }))
                 } else {
                     encode_error("Failed to monitor subscription port")
                 }
             }
             RiftRequest::Unsubscribe { event } => {
-                self.server_state.unsubscribe_client(client_port, event.to_string());
-                encode_success(serde_json::json!({ "unsubscribed": event.to_string() }))
+                self.server_state.unsubscribe_client(client_port, event);
+                encode_success(serde_json::json!({ "unsubscribed": event }))
             }
             RiftRequest::SubscribeCli { event, command, args } => {
-                self.server_state
-                    .subscribe_cli(event.to_string(), command.clone(), args.clone());
-                encode_success(serde_json::json!({
-                    "cli_subscribed": event.to_string(),
+                let response = encode_success(serde_json::json!({
+                    "cli_subscribed": event,
                     "command": command,
                     "args": args
-                }))
+                }));
+                self.server_state.subscribe_cli(event, command, args);
+                response
             }
             RiftRequest::UnsubscribeCli { event } => {
-                self.server_state.unsubscribe_cli(event.to_string());
-                encode_success(serde_json::json!({ "cli_unsubscribed": event.to_string() }))
+                self.server_state.unsubscribe_cli(event);
+                encode_success(serde_json::json!({ "cli_unsubscribed": event }))
             }
             RiftRequest::ListCliSubscriptions => {
                 encode_success(self.server_state.list_cli_subscriptions())
@@ -447,7 +443,6 @@ fn handle_reactor_command(
     encode_success("Command executed successfully")
 }
 
-#[derive(Clone)]
 struct ConfigRequestHandler {
     config_tx: config_actor::Sender,
 }
@@ -612,13 +607,11 @@ fn encode_response(response: &impl Serialize) -> Vec<u8> {
         }
     };
 
-    if response_json.last().copied() != Some(0) {
-        response_json.push(0);
-    }
+    response_json.push(0);
     response_json
 }
 
-fn send_encoded_response(original_msg: *mut mach_msg_header_t, response_json: &[u8]) {
+fn send_encoded_response(original_msg: &mut mach_msg_header_t, response_json: &[u8]) {
     // An unsendable reply would leave the client waiting; report the size instead.
     if response_json.len() > MAX_RESPONSE_SIZE {
         let message = format!("Response exceeds the {MAX_RESPONSE_SIZE}-byte IPC limit");
@@ -632,11 +625,7 @@ fn send_encoded_response(original_msg: *mut mach_msg_header_t, response_json: &[
         ) {
             error!(
                 "Failed to send mach reply for message id {}",
-                if original_msg.is_null() {
-                    -1
-                } else {
-                    (*original_msg).msgh_id
-                }
+                original_msg.msgh_id
             );
         }
     }

@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::changes::SpaceChange;
 use super::parking_occluders::ParkingOccluders;
-use super::{Changes, Event, Presentation, WorkspaceSwitchOrigin};
+use super::{Changes, Event, Presentation, TransactionId, WorkspaceSwitchOrigin};
 use crate::actor;
 use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
 use crate::actor::reactor::Reactor;
@@ -18,12 +18,12 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{DragDropSettings, LayoutMode};
 use crate::layout_engine::LayoutEngine;
 use crate::layout_engine::engine::GroupContainerInfo;
-use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
+use crate::model::broadcast::{BroadcastEvent, BroadcastSender};
 use crate::model::virtual_workspace::VirtualWorkspaceId;
 use crate::sys::geometry::Round;
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::WindowServerId;
 
-/// Manages drag operations and window swapping
 pub struct DragManager {
     pub actor: crate::actor::drag::DragActor,
     pub native_motion_active: Arc<AtomicBool>,
@@ -134,12 +134,20 @@ pub(super) struct AutoSwitchRollback {
     pub at: Instant,
 }
 
-/// Manages workspace switching state
 #[derive(Default)]
 pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
     pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
     auto_rollback: Option<AutoSwitchRollback>,
+    pub(super) held_parks: Vec<(SpaceId, HeldParks)>,
+}
+
+/// Writes hiding the workspace a switch left, held until its replacement has
+/// landed so the wallpaper never shows between the two.
+pub(super) struct HeldParks {
+    pub(super) reveals: Vec<(WindowServerId, TransactionId)>,
+    pub(super) parks: Vec<(WindowId, CGRect)>,
+    pub(super) deadline: Instant,
 }
 
 impl WorkspaceSwitchManager {
@@ -194,7 +202,6 @@ pub(super) struct Channels {
     pub events_tx: Option<actor::Sender<Event>>,
 }
 
-/// Manages layout engine state
 pub struct LayoutManager {
     pub layout_engine: LayoutEngine,
     pub(super) parking_occluders: ParkingOccluders,
@@ -277,7 +284,7 @@ impl Reactor {
             .settings
             .layout
             .gaps
-            .effective_for_display(screen.display_uuid_opt());
+            .effective_for_screen(screen.display_uuid_opt(), screen.is_builtin);
         let groups = self.layout_manager.layout_engine.collect_group_containers(
             space,
             screen.frame,
@@ -348,6 +355,14 @@ impl Reactor {
             {
                 presentation = presentation.max(Presentation::Instant);
             }
+            // Fullscreen is a resize. Keep scrolling pans animated independently
+            // without rewriting the global config or replaying a stale frame.
+            if presentation == Presentation::Animated
+                && !self.config.settings.animate
+                && self.layout_manager.layout_engine.scrolling_fullscreen_transition(space)
+            {
+                presentation = Presentation::Instant;
+            }
             let mut update = CalculatedLayout {
                 space,
                 presentation,
@@ -364,7 +379,12 @@ impl Reactor {
                 let layout = &mut self.layout_manager;
                 let windows = &self.windows;
                 let display_uuid = screen.display_uuid_opt();
-                let gaps = self.config.settings.layout.gaps.effective_for_display(display_uuid);
+                let gaps = self
+                    .config
+                    .settings
+                    .layout
+                    .gaps
+                    .effective_for_screen(display_uuid, screen.is_builtin);
                 // Accepted topology owns display information. Geometry uses it without
                 // refreshing the engine's display mapping on every frame commit.
                 #[cfg(test)]
@@ -395,11 +415,10 @@ impl Reactor {
                     },
                 );
                 let engine = &layout.layout_engine;
-                let bounds = (engine.active_layout_mode_at(space) == LayoutMode::Scrolling)
-                    .then(|| {
+                let bounds =
+                    (engine.active_layout_mode_at(space) == LayoutMode::Scrolling).then(|| {
                         ScrollingDisplayBounds::for_screen(frame, screens.iter().map(|s| s.frame))
-                    })
-                    .flatten();
+                    });
                 if let Some(bounds) = bounds
                     && let Some(workspace) = engine.workspaces().active_workspace(space)
                 {
@@ -551,7 +570,7 @@ impl Reactor {
                     .collect();
 
                 let event = BroadcastEvent::StacksChanged {
-                    workspace_id: protocol_workspace_id(workspace_id),
+                    workspace_id: workspace_id.protocol_id(),
                     workspace_index,
                     workspace_name,
                     stacks,

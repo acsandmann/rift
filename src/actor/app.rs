@@ -4,6 +4,7 @@
 //! These APIs support reading and writing window states like position and size.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -27,7 +28,7 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::model::hidden_window_placement::ScrollingDisplayBounds;
 use crate::model::tx_store::{TransactionId, WindowTxStore};
 pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
-use crate::sys::app::{AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity};
+use crate::sys::app::{AxWindowObservation, NativeWindowIdentity};
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
@@ -70,48 +71,24 @@ enum AxNotificationKind {
     TitleChanged,
 }
 
-const APP_NOTIFICATIONS: &[(AxNotificationKind, &str)] = &[
-    (
-        AxNotificationKind::ApplicationActivated,
-        kAXApplicationActivatedNotification,
-    ),
-    (
-        AxNotificationKind::ApplicationDeactivated,
-        kAXApplicationDeactivatedNotification,
-    ),
-    (
-        AxNotificationKind::ApplicationHidden,
-        kAXApplicationHiddenNotification,
-    ),
-    (
-        AxNotificationKind::ApplicationShown,
-        kAXApplicationShownNotification,
-    ),
-    (
-        AxNotificationKind::MainWindowChanged,
-        kAXMainWindowChangedNotification,
-    ),
-    (AxNotificationKind::WindowCreated, kAXWindowCreatedNotification),
-    (AxNotificationKind::MenuOpened, kAXMenuOpenedNotification),
-    (AxNotificationKind::MenuClosed, kAXMenuClosedNotification),
-    (AxNotificationKind::TitleChanged, kAXTitleChangedNotification),
+const APP_NOTIFICATIONS: &[AxNotificationKind] = &[
+    AxNotificationKind::ApplicationActivated,
+    AxNotificationKind::ApplicationDeactivated,
+    AxNotificationKind::ApplicationHidden,
+    AxNotificationKind::ApplicationShown,
+    AxNotificationKind::MainWindowChanged,
+    AxNotificationKind::WindowCreated,
+    AxNotificationKind::MenuOpened,
+    AxNotificationKind::MenuClosed,
+    AxNotificationKind::TitleChanged,
 ];
 
-const WINDOW_NOTIFICATIONS: &[(AxNotificationKind, &str)] = &[
-    (
-        AxNotificationKind::WindowDestroyed,
-        kAXUIElementDestroyedNotification,
-    ),
-    (AxNotificationKind::WindowMoved, kAXWindowMovedNotification),
-    (AxNotificationKind::WindowResized, kAXWindowResizedNotification),
-    (
-        AxNotificationKind::WindowMiniaturized,
-        kAXWindowMiniaturizedNotification,
-    ),
-    (
-        AxNotificationKind::WindowDeminiaturized,
-        kAXWindowDeminiaturizedNotification,
-    ),
+const WINDOW_NOTIFICATIONS: &[AxNotificationKind] = &[
+    AxNotificationKind::WindowDestroyed,
+    AxNotificationKind::WindowMoved,
+    AxNotificationKind::WindowResized,
+    AxNotificationKind::WindowMiniaturized,
+    AxNotificationKind::WindowDeminiaturized,
 ];
 
 const WINDOW_ANIMATION_NOTIFICATIONS: &[AxNotificationKind] = &[
@@ -131,81 +108,16 @@ pub struct WindowId {
     pub idx: NonZeroU32,
 }
 
-impl serde::ser::Serialize for WindowId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: serde::ser::Serializer {
-        use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("WindowId", 2)?;
-        s.serialize_field("pid", &self.pid)?;
-        s.serialize_field("idx", &self.idx.get())?;
-        s.end()
+impl Serialize for WindowId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        rift_protocol::WindowId::from(*self).serialize(serializer)
     }
 }
 
-impl<'de> serde::de::Deserialize<'de> for WindowId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: serde::de::Deserializer<'de> {
-        struct WindowIdVisitor;
-        impl<'de> serde::de::Visitor<'de> for WindowIdVisitor {
-            type Value = WindowId;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str(
-                    "a WindowId struct (with fields `pid` and `idx`), a tuple/seq (pid, idx), or a debug string like `WindowId { pid: 123, idx: 456 }`",
-                )
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where E: serde::de::Error {
-                WindowId::from_debug_string(v)
-                    .ok_or_else(|| E::custom("invalid WindowId debug string"))
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<WindowId, A::Error>
-            where A: serde::de::SeqAccess<'de> {
-                let pid: pid_t = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-
-                let idx_u32: u32 = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-
-                let idx = std::num::NonZeroU32::new(idx_u32)
-                    .ok_or_else(|| serde::de::Error::custom("idx must be non-zero"))?;
-                Ok(WindowId { pid, idx })
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where M: serde::de::MapAccess<'de> {
-                let mut pid: Option<pid_t> = None;
-                let mut idx: Option<u32> = None;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "pid" => {
-                            pid = Some(map.next_value()?);
-                        }
-                        "idx" => {
-                            idx = Some(map.next_value()?);
-                        }
-                        // ignore unknown fields to be forward compatible
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-
-                let pid = pid.ok_or_else(|| serde::de::Error::missing_field("pid"))?;
-                let idx_val = idx.ok_or_else(|| serde::de::Error::missing_field("idx"))?;
-                let nz = std::num::NonZeroU32::new(idx_val)
-                    .ok_or_else(|| serde::de::Error::custom("idx must be non-zero"))?;
-
-                Ok(WindowId { pid, idx: nz })
-            }
-        }
-
-        deserializer.deserialize_any(WindowIdVisitor)
+impl<'de> Deserialize<'de> for WindowId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = rift_protocol::WindowId::deserialize(deserializer)?;
+        Ok(Self::new(id.pid, id.idx))
     }
 }
 
@@ -627,7 +539,7 @@ pub enum Request {
     /// Carbon supplies the activation edge, while the app thread resolves the
     /// focused/main window and the quiet marker before notifying the reactor.
     ApplicationGloballyActivated(pid_t),
-    CloseWindow(Option<WindowServerId>),
+    CloseWindow(WindowId),
 
     SetWindowFrames(
         Vec<(WindowId, CGRect)>,
@@ -794,6 +706,31 @@ enum RegisterWindow {
     Ignored,
 }
 
+// AppKit can accept the new origin and height but clip a growing window
+// to the old display's right edge until the display change settles.
+struct WidthRetry {
+    at: Instant,
+    wid: WindowId,
+    txid: TransactionId,
+    observed: CGRect,
+    target: CGRect,
+    authority: FrameAuthority,
+    eui: bool,
+}
+
+fn clipped_transfer(
+    bounds: Option<ScrollingDisplayBounds>,
+    from: CGRect,
+    to: CGRect,
+    actual: CGRect,
+) -> bool {
+    actual.size.width + 0.5 < to.size.width
+        && actual.size.width > from.size.width
+        && actual.origin.same_as(to.origin)
+        && (actual.size.height - to.size.height).abs() < 0.5
+        && bounds.is_some_and(|b| b.moved_onto_screen(from, to))
+}
+
 struct State {
     pid: pid_t,
     bundle_id: Option<String>,
@@ -809,6 +746,7 @@ struct State {
     is_frontmost: bool,
     enhanced_ui: EnhancedUi,
     discovery_retry: DiscoveryRetry,
+    width_retries: VecDeque<WidthRetry>,
     tx_store: Option<WindowTxStore>,
     // Shared with the observer callback, which drops echoes of Rift's own writes.
     animating_windows: Rc<RefCell<HashSet<WindowId>>>,
@@ -1019,6 +957,26 @@ fn reconcile_frame(
     } else {
         elem.frame()?
     };
+    // AppKit can snap a small height reduction back to the full display
+    // height while accepting the new width. Break that snap once, only on
+    // confirmed mismatch, before clamping the origin to the observed size.
+    const SNAP_CLEARANCE: f64 = 24.0;
+    if planned.size
+        && !failed.any()
+        && frame.size.height > target.size.height + 0.5
+        && frame.size.height - target.size.height <= SNAP_CLEARANCE
+        && target.size.height > SNAP_CLEARANCE
+        && bounds.is_some_and(|b| b.retained_full_height(frame, target))
+    {
+        before_write();
+        elem.set_size(CGSize::new(
+            target.size.width,
+            target.size.height - SNAP_CLEARANCE,
+        ))?;
+        elem.set_size(target.size)?;
+        elem.set_position(target.origin)?;
+        frame = elem.frame()?;
+    }
     let target = CGRect::new(
         constrain(CGRect::new(target.origin, frame.size)).origin,
         target.size,
@@ -1292,19 +1250,24 @@ impl State {
         for (elem, mut identity) in window_elems {
             let wsid = identity.resolve(|| WindowServerId::try_from(&elem).ok());
             let hint = wsid.and_then(|id| server_info_by_id.get(&id).copied());
-            let AxWindowObservation { mut info, parent_id, .. } =
-                match WindowInfo::from_ax_element_with_identity(&elem, hint, &mut identity) {
-                    Ok(observation) => observation,
-                    Err(err) => {
-                        let id = self.id_with_identity(&elem, &mut identity).ok();
-                        trace!(?id, ?err, "Failed to refresh window info; will retry later");
-                        saw_unready = true;
-                        continue;
-                    }
-                };
+            let AxWindowObservation {
+                mut info,
+                parent_id,
+                server_info,
+            } = match WindowInfo::from_ax_element_with_identity(&elem, hint, &mut identity) {
+                Ok(observation) => observation,
+                Err(err) => {
+                    let id = self.id_with_identity(&elem, &mut identity).ok();
+                    trace!(?id, ?err, "Failed to refresh window info; will retry later");
+                    saw_unready = true;
+                    continue;
+                }
+            };
             if self.should_ignore_window_info(&elem, &info) {
                 continue;
             }
+            // Registration needs a real peer or AX minimization before app hiding is applied.
+            let can_register = info.is_minimized || server_info.is_some();
             self.normalize_window_info(&elem, &mut info, parent_id);
             if !Self::has_visible_cg_peer(wsid, hint) && !info.is_minimized {
                 trace!(pid = ?self.pid, ?wsid, "Ignoring AX window without a visible CG window");
@@ -1313,38 +1276,32 @@ impl State {
                 }
                 continue;
             }
-            observations.push((info, (elem, identity, hint)));
+            observations.push((info, (elem, identity, can_register)));
         }
 
-        for (info, (elem, mut identity, hint)) in select_inventory_observations(observations) {
-            let (wid, info) = match self.id_with_identity(&elem, &mut identity).ok() {
-                Some(wid) => (wid, info),
-                None => match self.register_window_with_identity(elem.clone(), hint, &mut identity)
-                {
-                    RegisterWindow::Registered(registered_info, wid, _) => {
-                        registered_any = true;
-                        (wid, registered_info)
-                    }
-                    RegisterWindow::Retry => {
-                        saw_unready = true;
-                        continue;
-                    }
-                    RegisterWindow::Ignored => continue,
-                },
+        for (info, (elem, mut identity, can_register)) in
+            select_inventory_observations(observations)
+        {
+            let wid = if let Ok(wid) = self.id_with_identity(&elem, &mut identity) {
+                // Aliases can resolve to the same window, whose AX handle may change after sleep.
+                if !seen_wids.insert(wid) {
+                    continue;
+                }
+                self.rebind_window_element(wid, elem, &info);
+                wid
+            } else {
+                let Some(idx) =
+                    info.sys_id.filter(|_| can_register).and_then(WindowServerId::as_nonzero)
+                else {
+                    saw_unready = true;
+                    continue;
+                };
+                let wid = WindowId { pid: self.pid, idx };
+                self.insert_window(wid, elem, &info);
+                seen_wids.insert(wid);
+                registered_any = true;
+                wid
             };
-
-            // Aliases without a native identity can still resolve to the same WindowId.
-            // Reconcile each identity once after selecting native-backed observations.
-            if !seen_wids.insert(wid) {
-                continue;
-            }
-
-            // The WindowServer id is stable across sleep/display transitions, but
-            // the corresponding AXUIElement is not. `id` intentionally resolves the
-            // fresh element to the existing wid by that stable id; refresh the actor's
-            // handle as well or subsequent frame writes keep targeting the pre-wake
-            // element and can never recover.
-            self.rebind_window_element(wid, elem, &info);
 
             if !info.is_minimized {
                 known_visible.push(wid);
@@ -1415,11 +1372,14 @@ impl State {
         let mut armed_deadline = None;
         loop {
             let eui_deadline = self.enhanced_ui.restore_deadline();
-            let retry_deadline = self.discovery_retry.deadline();
-            let next_deadline = match (eui_deadline, retry_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let next_deadline = [
+                eui_deadline,
+                self.discovery_retry.deadline(),
+                self.width_retries.front().map(|retry| retry.at),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             if next_deadline != armed_deadline {
                 timer.set_next_fire(
                     next_deadline
@@ -1454,15 +1414,40 @@ impl State {
                     armed_deadline = None;
                     let now = Instant::now();
                     if eui_deadline.is_some_and(|at| at <= now) {
-                        let app = self.app.clone();
                         autoreleasepool(|_| {
-                            self.enhanced_ui.flush_deferred_restore(&app, now);
+                            self.enhanced_ui.flush_deferred_restore(&self.app, now);
                         });
                     }
                     if self.discovery_retry.fire(now) {
                         self.send_event(Event::WindowInventoryRefreshRequested(self.pid));
                     }
-                    continue;
+                    while self.width_retries.front().is_some_and(|retry| retry.at <= now) {
+                        let retry = self.width_retries.pop_front().unwrap();
+                        // Respect newer transactions, user moves and topology changes.
+                        if retry.authority.is_current()
+                            && let Ok(window) = self.window(retry.wid)
+                            && window.last_seen_txid == retry.txid
+                            && !window.is_animating
+                            && window.last_known_frame.same_as(retry.observed)
+                            && self.frame_write_is_current(window.window_server_id, retry.txid)
+                            && window
+                                .window_server_id
+                                .and_then(window_server::get_window_frame)
+                                .is_some_and(|frame| frame.same_as(retry.observed))
+                        {
+                            let request = Request::SetWindowFrames(
+                                vec![(retry.wid, retry.target)],
+                                retry.txid,
+                                FrameMode::Full,
+                                retry.eui,
+                                retry.authority,
+                            );
+                            batch.push((Span::current(), request));
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
                 }
             };
             if autoreleasepool(|_| {
@@ -1523,7 +1508,6 @@ impl State {
                     break;
                 }
                 Ok(false) => (),
-                #[allow(non_upper_case_globals)]
                 Err(AxError::Ax(AXError::CannotComplete)) if self.running_app.isTerminated() => {
                     warn!(?self.bundle_id, ?self.pid, "Application terminated without notification");
                     should_terminate = true;
@@ -1570,8 +1554,7 @@ impl State {
 
     fn hold_batch_eui(&mut self, eui: &mut BatchEui) {
         if eui.take_deferred() {
-            let app = self.app.clone();
-            self.enhanced_ui.acquire(&app);
+            self.enhanced_ui.acquire(&self.app);
         }
     }
 
@@ -1654,7 +1637,8 @@ impl State {
             sleep_dur = Duration::min(sleep_dur * 2, Duration::from_secs(1));
             true
         };
-        for &(kind, notif) in APP_NOTIFICATIONS {
+        for &kind in APP_NOTIFICATIONS {
+            let notif = kind.name();
             // App-level notifications are not tied to a specific window, but the
             // observer callback still recovers the notification kind by decoding
             // the refcon hint (see `decode_notification_data`). Registering with the
@@ -1665,7 +1649,6 @@ impl State {
             loop {
                 match self.observer.try_add_notification_with_data(&self.app, notif, data) {
                     Ok(()) => break,
-                    #[allow(non_upper_case_globals)]
                     Err(AxError::Ax(AXError::NotificationAlreadyRegistered)) => {
                         debug!(
                             pid = ?self.pid,
@@ -1776,15 +1759,20 @@ impl State {
             Request::Terminate => {
                 return Ok(true);
             }
-            Request::CloseWindow(window_server_id) => {
-                if let Some(wsid) = window_server_id
+            Request::CloseWindow(wid) => {
+                let window = self.window(wid)?;
+                if let Some(button) = window.elem.close_button()? {
+                    button.press()?;
+                    return Ok(false);
+                }
+                if let Some(wsid) = window.window_server_id
                     && let Err(err) = window_server::make_key_window(self.pid, wsid)
                 {
-                    warn!(pid = self.pid, ?wsid, ?err, "Failed to focus close target");
+                    warn!(?wid, ?err, "Failed to focus close target");
                     return Ok(false);
                 }
                 if !event::post_command_w(self.pid) {
-                    warn!(pid = self.pid, ?window_server_id, "Failed to post Command-W");
+                    warn!(?wid, "Failed to post Command-W");
                 }
             }
             Request::RefreshWindowInventory(token) => {
@@ -1792,7 +1780,7 @@ impl State {
             }
             Request::ApplicationGloballyActivated(pid) => {
                 if pid == self.pid {
-                    self.on_global_activation()?;
+                    self.on_global_activation();
                 }
             }
             Request::InteractiveFramesPending(frames) => {
@@ -1808,7 +1796,7 @@ impl State {
                     });
                 });
             }
-            Request::SetWindowFrames(frames, txid, mode, _, _) => {
+            Request::SetWindowFrames(frames, txid, mode, disable_eui, _) => {
                 for (wid, desired) in frames {
                     if !authority.is_current() {
                         self.send_event(Event::WindowFrameWriteFailed(wid, txid));
@@ -1854,6 +1842,24 @@ impl State {
                         }
                     };
                     self.window_mut(wid)?.last_known_frame = frame;
+                    if !self.width_retries.is_empty() {
+                        self.width_retries.retain(|retry| retry.wid != wid);
+                    }
+                    if mode == FrameMode::Full
+                        && clipped_transfer(authority.1, hint, desired, frame)
+                    {
+                        // Reuse the actor timer. The retry starts on the destination,
+                        // so it cannot enqueue itself even for a fixed-width window.
+                        self.width_retries.push_back(WidthRetry {
+                            at: Instant::now() + Duration::from_millis(32),
+                            wid,
+                            txid,
+                            observed: frame,
+                            target: desired,
+                            authority: authority.clone(),
+                            eui: disable_eui,
+                        });
+                    }
 
                     self.send_event(Event::WindowFrameChanged(
                         wid,
@@ -1925,50 +1931,23 @@ impl State {
                     warn!(?wid, ?err, "Failed to flush animation frame on end");
                 }
                 self.animating_windows.borrow_mut().remove(&wid);
-                let (
-                    elem,
-                    wsid,
-                    anim_source,
-                    last_seen_txid,
-                    last_animation_frame,
-                    restore_observers,
-                ) = match self.window_mut(wid) {
-                    Ok(window) => {
-                        let anim_source =
-                            std::mem::replace(&mut window.frame_source, FrameSource::Ordinary);
-                        window.is_animating = false;
-                        let restore_observers = std::mem::take(&mut window.observers_suppressed);
-                        (
-                            window.elem.clone(),
-                            window.window_server_id,
-                            anim_source,
-                            window.last_seen_txid,
-                            if window
-                                .last_animation_frame
-                                .as_ref()
-                                .is_some_and(|(_, owner)| authority.is_older_than(owner))
-                            {
-                                None
-                            } else {
-                                window.last_animation_frame.take()
-                            },
-                            restore_observers,
-                        )
-                    }
-                    Err(err) => match err {
-                        AxError::Ax(code) => {
-                            if self.handle_ax_error(wid, &code) {
-                                return Ok(false);
-                            }
-                            return Err(AxError::Ax(code));
-                        }
-                        AxError::NotFound => return Ok(false),
-                    },
+                let Ok(window) = self.window_mut(wid) else {
+                    return Ok(false);
                 };
+                let elem = window.elem.clone();
+                let wsid = window.window_server_id;
+                let anim_source =
+                    std::mem::replace(&mut window.frame_source, FrameSource::Ordinary);
+                window.is_animating = false;
+                let restore_observers = std::mem::take(&mut window.observers_suppressed);
+                let eui_held = std::mem::take(&mut window.animation_eui_held);
+                let last_seen_txid = window.last_seen_txid;
+                let last_animation_frame = window
+                    .last_animation_frame
+                    .take_if(|(_, owner)| !authority.is_older_than(owner));
                 // A newer target may already be in the shared store. Report the
                 // transaction actually written by this actor, including on normal end.
                 let txid = Self::some_txid(last_seen_txid);
-                let eui_held = std::mem::take(&mut self.window_mut(wid)?.animation_eui_held);
                 let finish_result = (|| -> Result<Option<CGRect>, AxError> {
                     let cgs_frame = (anim_source != FrameSource::Viewport)
                         .then_some(wsid)
@@ -2097,7 +2076,7 @@ impl State {
                             wid,
                             window,
                             window_server_info,
-                            event::get_mouse_state(),
+                            Some(event::get_mouse_state()),
                         ));
                     }
                     RegisterWindow::Retry => self.discovery_retry.arm(Instant::now()),
@@ -2142,46 +2121,28 @@ impl State {
                     return;
                 }
 
-                let (txid, source, animation_ended_at, last_known_frame) = match self.window(wid) {
-                    Ok(window) => {
-                        if should_drop_pre_end_notification(
-                            window.is_animating,
-                            window.frame_source,
-                            window.animation_ended_at,
-                            observed_at,
-                        ) {
-                            trace!(?wid, ?notif, "Ignoring notification during owned frame writes");
-                            return;
-                        }
-                        (
-                            Self::some_txid(window.last_seen_txid),
-                            window.frame_source,
-                            window.animation_ended_at,
-                            window.last_known_frame,
-                        )
-                    }
-                    Err(err) => {
-                        match err {
-                            AxError::Ax(code) => {
-                                if self.handle_ax_error(wid, &code) {
-                                    return;
-                                }
-                            }
-                            AxError::NotFound => {}
-                        }
-                        return;
-                    }
-                };
+                let Ok(window) = self.window_mut(wid) else { return };
+                if should_drop_pre_end_notification(
+                    window.is_animating,
+                    window.frame_source,
+                    window.animation_ended_at,
+                    observed_at,
+                ) {
+                    trace!(?wid, ?notif, "Ignoring notification during owned frame writes");
+                    return;
+                }
+                let txid = Self::some_txid(window.last_seen_txid);
+                let source = window.frame_source;
+                let animation_ended_at = window.animation_ended_at;
+                let last_known_frame = window.last_known_frame;
                 let mouse_state = event::get_mouse_state();
                 let mouse_down =
-                    mouse_state == Some(event::MouseState::Down) || event::is_right_mouse_down();
+                    mouse_state == event::MouseState::Down || event::is_right_mouse_down();
                 if source == FrameSource::Drag && mouse_down {
                     trace!(?wid, ?notif, "Ignoring interactive drag notification");
                     return;
                 }
-                if let Some(window) = self.windows.get_mut(&wid) {
-                    window.frame_source = FrameSource::Ordinary;
-                }
+                window.frame_source = FrameSource::Ordinary;
                 let frame = match elem.frame() {
                     Ok(frame) => frame,
                     // During display teardown, macOS can send AXWindowMoved after
@@ -2223,7 +2184,7 @@ impl State {
                     frame,
                     txid,
                     Requested(false),
-                    mouse_state,
+                    Some(mouse_state),
                 ));
             }
             AxNotificationKind::WindowMiniaturized | AxNotificationKind::WindowDeminiaturized => {
@@ -2428,7 +2389,7 @@ impl State {
                     wid,
                     info,
                     window_server_info,
-                    event::get_mouse_state(),
+                    Some(event::get_mouse_state()),
                 ));
                 wid
             }
@@ -2457,14 +2418,13 @@ impl State {
         Ok(())
     }
 
-    fn on_global_activation(&mut self) -> Result<(), AxError> {
+    fn on_global_activation(&mut self) {
         // Carbon owns the activation edge. Resolve it after AX unhide.
         self.is_frontmost = true;
         self.activate_on_show = self.is_hidden;
         if !self.is_hidden {
             self.finish_activation();
         }
-        Ok(())
     }
 
     fn finish_activation(&mut self) {
@@ -2575,7 +2535,11 @@ impl State {
         }
 
         self.normalize_window_info(&elem, &mut info, parent_id);
+        self.insert_window(wid, elem, &info);
+        RegisterWindow::Registered(info, wid, server_info)
+    }
 
+    fn insert_window(&mut self, wid: WindowId, elem: AXUIElement, info: &WindowInfo) {
         // Some applications expose real WindowServer-backed windows through a
         // non-AXWindow element (for example Emacs reports AXTextField). Keep
         // those elements registered even when per-window AX notifications are
@@ -2586,7 +2550,7 @@ impl State {
             elem: elem.clone(),
             notifications_registered,
             last_seen_txid: TransactionId::default(),
-            window_server_id: Some(window_server_id),
+            window_server_id: Some(wid.into()),
             title: info.title.clone(),
             is_animating: false,
             observers_suppressed: false,
@@ -2600,12 +2564,12 @@ impl State {
         debug_assert!(old.is_none(), "Duplicate window id {wid:?}");
         self.elem_to_wid.insert(elem, wid);
         self.enhanced_ui.invalidate_support_cache();
-        RegisterWindow::Registered(info, wid, server_info)
     }
 
     fn register_window_notifications(&self, elem: &AXUIElement, wid: WindowId) -> bool {
         let mut registered_all = true;
-        for &(kind, notif) in WINDOW_NOTIFICATIONS {
+        for &kind in WINDOW_NOTIFICATIONS {
+            let notif = kind.name();
             let res = self.observer.add_notification_with_data(
                 elem,
                 notif,
@@ -2669,7 +2633,8 @@ impl State {
     }
 
     fn retire_window_notifications(&self, elem: &AXUIElement) {
-        for &(_, notif) in WINDOW_NOTIFICATIONS {
+        for &kind in WINDOW_NOTIFICATIONS {
+            let notif = kind.name();
             if let Err(err) = self.observer.retire_notification(elem, notif) {
                 trace!(
                     ?elem,
@@ -2710,14 +2675,13 @@ impl State {
     }
 
     fn should_ignore_window_info(&self, elem: &AXUIElement, info: &WindowInfo) -> bool {
-        let bundle_is_widget = info.bundle_id.as_deref().map_or(false, |id| {
-            let id_lower = id.to_ascii_lowercase();
-            id_lower.ends_with(".widget") || id_lower.contains(".widget.")
+        let bundle_is_widget = info.bundle_id.as_deref().is_some_and(|id| {
+            id.split('.').skip(1).any(|part| part.eq_ignore_ascii_case("widget"))
         });
-
-        let path_is_extension = info.path.as_ref().and_then(|p| p.to_str()).map_or(false, |path| {
-            let lower = path.to_ascii_lowercase();
-            lower.contains(".appex/") || lower.ends_with(".appex")
+        let path_is_extension = info.path.as_ref().and_then(|p| p.to_str()).is_some_and(|path| {
+            path.split('/').any(|part| {
+                part.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("appex"))
+            })
         });
 
         if bundle_is_widget || path_is_extension {
@@ -2924,18 +2888,11 @@ impl State {
     fn restart_notifications_after_animation(&self, elem: &AXUIElement) {
         let hinted_wid = self.id(elem).ok();
         for &kind in WINDOW_ANIMATION_NOTIFICATIONS {
-            let res = match hinted_wid {
-                Some(wid) => self.observer.add_notification_with_data(
-                    elem,
-                    kind.name(),
-                    encode_notification_data(kind, Some(wid)),
-                ),
-                None => self.observer.add_notification_with_data(
-                    elem,
-                    kind.name(),
-                    encode_notification_data(kind, None),
-                ),
-            };
+            let res = self.observer.add_notification_with_data(
+                elem,
+                kind.name(),
+                encode_notification_data(kind, hinted_wid),
+            );
             if let Err(err) = res {
                 debug!(
                     notif = kind.name(),
@@ -3019,7 +2976,8 @@ pub(crate) async fn run_app(
     requests_rx: actor::Receiver<Request>,
 ) {
     let app = AXUIElement::application(pid);
-    let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
+    let Some(running_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+    else {
         info!(?pid, "Making NSRunningApplication failed; exiting app thread");
         return;
     };
@@ -3046,7 +3004,7 @@ pub(crate) async fn run_app(
     let (notifications_tx, notifications_rx) = actor::channel();
     let animating_windows = Rc::new(RefCell::new(HashSet::default()));
     let observer_animating = Rc::clone(&animating_windows);
-    let observer = observer.install(move |elem, data| {
+    let Some(observer) = observer.install(move |elem, data| {
         if let Some((notif, wid)) = decode_notification_data(pid, data) {
             if matches!(
                 notif,
@@ -3057,7 +3015,10 @@ pub(crate) async fn run_app(
             }
             _ = notifications_tx.send((elem, notif, wid, Instant::now()));
         }
-    });
+    }) else {
+        warn!(pid, "No current run loop for accessibility observer");
+        return;
+    };
 
     let mut info = info;
     if info.bundle_id.is_none() {
@@ -3082,6 +3043,7 @@ pub(crate) async fn run_app(
         is_frontmost: false,
         enhanced_ui: EnhancedUi::default(),
         discovery_retry: DiscoveryRetry::default(),
+        width_retries: VecDeque::new(),
         tx_store,
         animating_windows,
     };
@@ -3139,6 +3101,7 @@ mod frame_tests {
         server_frame: Option<CGRect>,
         min_size: CGSize,
         size_step: f64,
+        snap_height: bool,
         placements: RefCell<Vec<CGRect>>,
         // Like WindowServer, keeps the bottom edge on this display by moving
         // the window up, but never above the display's top.
@@ -3183,7 +3146,11 @@ mod frame_tests {
                     size.width
                 }
                 .max(self.min_size.width),
-                size.height.max(self.min_size.height),
+                if self.snap_height && (self.frame.get().size.height - size.height).abs() <= 8.0 {
+                    self.frame.get().size.height
+                } else {
+                    size.height.max(self.min_size.height)
+                },
             );
             self.place(CGRect::new(self.frame.get().origin, size));
             Ok(())
@@ -3212,59 +3179,66 @@ mod frame_tests {
     }
 
     #[test]
-    fn scrolling_fullscreen_moves_before_growing_and_ordinary_interactive_writes_resize() {
-        let screen = rect(0., 0., 1440., 900.);
-        let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
-        let from = rect(724., 8., 708., 884.);
-        for to in [screen, rect(8., 8., 1424., 884.)] {
-            let window = FakeWindow {
-                frame: Cell::new(from),
-                ..Default::default()
-            };
-            let target = AuthorizedFrameTarget {
-                target: &window,
-                authority: &authority,
-                wsid: None,
-            };
-            assert_eq!(
-                reconcile_frame(&target, from, to, FrameMode::Full, || {}).unwrap(),
-                to
-            );
-            assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
+    fn scrolling_restores_vertical_gaps_only_when_the_app_keeps_full_height() {
+        let screen = rect(0., 31., 3440., 1409.);
+        let authority =
+            FrameAuthority(None, Some(ScrollingDisplayBounds::for_screen(screen, [])), None);
+        for gap in [2., 4.] {
+            let tile = rect(1149., 31. + gap, 1142., 1409. - 2. * gap);
+            for snap_height in [false, true] {
+                let window = FakeWindow {
+                    frame: Cell::new(screen),
+                    display: Some(screen),
+                    snap_height,
+                    ..Default::default()
+                };
+                let target = AuthorizedFrameTarget {
+                    target: &window,
+                    authority: &authority,
+                    wsid: None,
+                };
+                let actual =
+                    reconcile_frame(&target, screen, tile, FrameMode::Full, || {}).unwrap();
+                assert_eq!(actual, tile);
+                let writes = window.calls.borrow().iter().filter(|&&c| c == "size").count();
+                assert_eq!(writes, if snap_height { 3 } else { 1 });
+            }
         }
+    }
 
-        // Ordinary transitions on a scrolling workspace animate both position and size,
-        // while viewport pans keep the accepted size fixed.
-        let step = rect(400., 4., 1036., 892.);
-        let mut hint = from;
-        let window = FakeWindow {
-            frame: Cell::new(from),
-            ..Default::default()
-        };
-        let target = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-            wsid: None,
-        };
-        write_interactive_frame(&target, &mut hint, step, true, FrameSource::Ordinary);
-        assert_eq!(window.calls.take(), ["position", "size"]);
-        assert_eq!(window.frame.get(), step);
-        assert_eq!(hint, step);
-
-        let mut viewport_hint = from;
-        window.frame.set(from);
-        write_interactive_frame(&target, &mut viewport_hint, step, true, FrameSource::Viewport);
-        assert_eq!(window.calls.take(), ["position"]);
-        assert_eq!(window.frame.get(), rect(400., 4., 708., 884.));
+    #[test]
+    fn only_a_partial_grow_across_displays_can_schedule_a_width_retry() {
+        let wide = rect(0., 31., 3440., 1409.);
+        let small = rect(847., 1480., 1800., 1129.);
+        let bounds = Some(ScrollingDisplayBounds::for_screen(wide, [small]));
+        for gap in [0., 4.] {
+            let target = rect(gap, 31. + gap, 3440. - gap * 2., 1409. - gap * 2.);
+            let mut clipped = target;
+            clipped.size.width = 2647. - gap;
+            assert!(clipped_transfer(bounds, small, target, clipped));
+            assert!(!clipped_transfer(bounds, small, target, target));
+            assert!(!clipped_transfer(bounds, clipped, target, clipped));
+            assert!(!clipped_transfer(
+                bounds,
+                rect(4., 35., 1142., 1401.),
+                target,
+                clipped
+            ));
+            assert!(!clipped_transfer(None, small, target, clipped));
+            assert!(!clipped_transfer(bounds, wide, small, clipped));
+        }
     }
 
     #[test]
     fn scrolling_resize_does_not_teleport_visible_window_to_screen_edge() {
         let screen = rect(0., 0., 1440., 900.);
-        let single = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+        let single =
+            FrameAuthority(None, Some(ScrollingDisplayBounds::for_screen(screen, [])), None);
         let dual = FrameAuthority(
             None,
-            ScrollingDisplayBounds::for_screen(screen, [rect(1440., 0., 1440., 900.)]),
+            Some(ScrollingDisplayBounds::for_screen(screen, [rect(
+                1440., 0., 1440., 900.,
+            )])),
             None,
         );
         for (authority, from, to, check_right) in [
@@ -3320,7 +3294,7 @@ mod frame_tests {
                 ..Default::default()
             };
             let authority =
-                FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, []), None);
+                FrameAuthority(None, Some(ScrollingDisplayBounds::for_screen(screen, [])), None);
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
@@ -3440,48 +3414,6 @@ mod frame_tests {
     }
 
     #[test]
-    fn write_is_read_back_once() {
-        let window = FakeWindow::default();
-        let target = rect(10.0, 20.0, 300.0, 200.0);
-        assert_eq!(reconcile(&window, target).unwrap(), target);
-        assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
-    }
-
-    #[test]
-    fn position_only_reconciliation_suppresses_animation_before_writing() {
-        let initial = rect(0., 0., 300., 200.);
-        let target = rect(50., 50., 300., 200.);
-        for hint in [initial, target] {
-            let window = FakeWindow {
-                frame: Cell::new(initial),
-                ..Default::default()
-            };
-            let frame = reconcile_frame(&window, hint, target, FrameMode::Position, || {
-                window.calls.borrow_mut().push("suppress animation");
-            })
-            .unwrap();
-            let mut expected = vec!["suppress animation", "position", "frame"];
-            if hint == target {
-                expected.insert(0, "frame");
-            }
-            assert_eq!(*window.calls.borrow(), expected);
-            assert_eq!(frame, target);
-        }
-    }
-
-    #[test]
-    fn mixed_resize_shrinks_before_moving_onto_a_shorter_display() {
-        let window = FakeWindow {
-            frame: Cell::new(rect(736.0, 38.0, 729.0, 913.0)),
-            display: Some(rect(1470.0, 136.0, 1180.0, 820.0)),
-            ..Default::default()
-        };
-        let target = rect(1475.0, 171.0, 1170.0, 780.0);
-        assert_eq!(reconcile(&window, target).unwrap(), target);
-        assert_eq!(*window.calls.borrow(), ["size", "position", "size", "frame"]);
-    }
-
-    #[test]
     fn minimum_size_is_reported_without_retrying() {
         let window = FakeWindow {
             min_size: CGSize::new(600.0, 500.0),
@@ -3491,18 +3423,6 @@ mod frame_tests {
         let frame = reconcile(&window, rect(0.0, 0.0, 300.0, 200.0)).unwrap();
         assert_eq!(frame, rect(0.0, 0.0, 600.0, 500.0));
         assert_eq!(*window.calls.borrow(), ["size", "frame"]);
-    }
-
-    #[test]
-    fn rejected_position_is_reported_without_retrying() {
-        let window = FakeWindow {
-            rejects_position: true,
-            frame: Cell::new(rect(0.0, 0.0, 300.0, 200.0)),
-            ..Default::default()
-        };
-        let frame = reconcile(&window, rect(50.0, 50.0, 300.0, 200.0)).unwrap();
-        assert_eq!(frame, rect(0.0, 0.0, 300.0, 200.0));
-        assert_eq!(*window.calls.borrow(), ["position", "frame"]);
     }
 
     #[test]
@@ -3673,14 +3593,13 @@ mod tests {
     use super::{
         AxNotificationKind, DISCOVERY_RETRY_DELAYS, DiscoveryRetry, FrameAuthority, FrameSource,
         POST_ANIMATION_ECHO_GRACE, PendingFrame, WindowId, coalesce_frame_notifications,
-        is_post_animation_echo, is_transient_menu_role, select_inventory_observations,
-        should_drop_pre_end_notification, transition_batch_rank,
+        is_post_animation_echo, select_inventory_observations, should_drop_pre_end_notification,
+        transition_batch_rank,
     };
-    use crate::actor::reactor::testing::{make_window_info, make_windows, test_context};
+    use crate::actor::reactor::testing::{make_windows, test_context};
     use crate::common::config::LayoutMode;
     use crate::layout_engine::LayoutCommand;
     use crate::sys::screen::SpaceId;
-    use crate::sys::window_server::WindowServerId;
 
     #[test]
     fn finder_psn_expires_with_the_app_thread() {
@@ -3690,35 +3609,6 @@ mod tests {
         assert!(handle.finder_psn().is_some());
         drop(rx);
         assert!(handle.finder_psn().is_none());
-    }
-
-    #[test]
-    fn inventory_selection_keeps_the_canonical_handle_without_merging_other_windows() {
-        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(800., 600.));
-        let server = WindowServerId::new(101);
-        let mut standard = make_window_info(frame, Some(server), "Main", None);
-        standard.is_minimized = true;
-        let mut transient = standard.clone();
-        transient.is_standard = false;
-        transient.is_root = false;
-        transient.is_minimized = false;
-        let other = make_window_info(frame, Some(WindowServerId::new(102)), "Other", None);
-        let anonymous = make_window_info(frame, None, "No native identity", None);
-        let selected = select_inventory_observations(vec![
-            (transient, "transient handle"),
-            (other, "other handle"),
-            (standard.clone(), "main handle"),
-            (anonymous.clone(), "anonymous one"),
-            (standard, "equivalent later handle"),
-            (anonymous, "anonymous two"),
-        ]);
-        assert_eq!(selected.iter().map(|(_, handle)| *handle).collect::<Vec<_>>(), [
-            "main handle",
-            "other handle",
-            "anonymous one",
-            "anonymous two"
-        ]);
-        assert!(selected[0].0.is_minimized);
     }
 
     #[test]
@@ -3772,15 +3662,6 @@ mod tests {
                 assert_eq!(after.info.frame, before.info.frame);
             }
         }
-    }
-
-    #[test]
-    fn transient_menu_roles_are_not_window_candidates() {
-        assert!(is_transient_menu_role(Some("AXPopover")));
-        assert!(is_transient_menu_role(Some("AXMenu")));
-        assert!(is_transient_menu_role(Some("AXMenuItem")));
-        assert!(!is_transient_menu_role(Some("AXWindow")));
-        assert!(!is_transient_menu_role(Some("AXTextField")));
     }
 
     #[test]

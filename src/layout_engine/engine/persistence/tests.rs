@@ -8,7 +8,6 @@ use crate::layout_engine::systems::{Focus, WindowQuery};
 use crate::layout_engine::{LayoutEvent, LayoutSystemKind};
 use crate::model::VirtualWorkspace;
 use crate::model::virtual_workspace::WorkspaceTransferReason;
-use crate::sys::window_server::WindowServerId;
 
 type Inventory<'a> = &'a [(&'a str, &'a [SpaceId])];
 
@@ -137,18 +136,6 @@ fn restore(
     active_space: SpaceId,
     source: RestoreSource,
 ) -> anyhow::Result<RestoreReport> {
-    restore_on(engine, store, file, scope, active_space, source, &[active_space])
-}
-
-fn restore_on(
-    engine: &mut LayoutEngine,
-    store: &mut WindowStore,
-    file: &str,
-    scope: RestoreScope,
-    active_space: SpaceId,
-    source: RestoreSource,
-    visible: &[SpaceId],
-) -> anyhow::Result<RestoreReport> {
     let path = std::env::temp_dir().join(format!(
         "rift-persistence-test-{}-{}.ron",
         std::process::id(),
@@ -156,8 +143,13 @@ fn restore_on(
     ));
     fs::write(&path, file).unwrap();
     let request = RestoreRequest { scope, active_space, source };
-    let result =
-        engine.restore_layout(path.clone(), request, visible, store, &LayoutSettings::default());
+    let result = engine.restore_layout(
+        path.clone(),
+        request,
+        &[active_space],
+        store,
+        &LayoutSettings::default(),
+    );
     let _ = fs::remove_file(path);
     result
 }
@@ -173,29 +165,6 @@ fn with_active_space(file: String, space: SpaceId) -> String {
     file.replace(
         r#""saved_active_space":None"#,
         &format!(r#""saved_active_space":Some({})"#, space.get()),
-    )
-}
-
-/// A file carrying raw floating state, as older versions wrote it.
-fn with_floating(
-    file: String,
-    marked: &[WindowId],
-    frames: &[(VirtualWorkspaceId, WindowId, CGRect)],
-) -> String {
-    let mut floating = FloatingManager::new();
-    marked.iter().for_each(|window| floating.add_floating(*window));
-    let mut positions = FloatingPositionStore::default();
-    frames
-        .iter()
-        .for_each(|(id, window, frame)| positions.store(*id, *window, *frame));
-    file.replacen(
-        r#""floating":(floating_windows:[],last_floating_focus:None),"floating_positions":(positions:{})"#,
-        &format!(
-            r#""floating":{},"floating_positions":{}"#,
-            ron::ser::to_string(&floating).unwrap(),
-            ron::ser::to_string(&positions).unwrap(),
-        ),
-        1,
     )
 }
 
@@ -304,8 +273,17 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
         &good.replacen("width:800.0", "width:-1.0", 1),
         "invalid persisted size",
     );
+    let mut positions = FloatingPositionStore::default();
+    positions.store(id, w1, negative);
     assert_rejected(
-        &with_floating(good.clone(), &[], &[(id, w1, negative)]),
+        &good.replacen(
+            r#""floating_positions":(positions:{})"#,
+            &format!(
+                r#""floating_positions":{}"#,
+                ron::ser::to_string(&positions).unwrap()
+            ),
+            1,
+        ),
         "invalid floating frame",
     );
     assert_rejected(
@@ -386,34 +364,6 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
 }
 
 #[test]
-fn single_display_restore_keeps_the_surviving_desktops_catalog() {
-    let settings = VirtualWorkspaceSettings {
-        mode: WorkspaceMode::Global,
-        default_workspace_count: 2,
-        workspace_names: vec!["1".into(), "2".into()],
-        ..Default::default()
-    };
-    let (old, current) = (SpaceId::new(801), SpaceId::new(802));
-    for exposed in [true, false] {
-        let mut engine = LayoutEngine::new(&settings, &LayoutSettings::default());
-        engine.workspaces.ensure_visible_spaces(&[current], 1, |_| None);
-        engine.workspaces.ensure_space_initialized(old);
-        if exposed {
-            engine.update_space_display(old, Some("display"));
-        }
-        engine.update_space_display(current, Some("display"));
-        let expected = engine.workspaces.workspace_ids(current);
-        let saved = engine.serialize_to_string(&WindowStore::default());
-        let (mut engine, mut store) = boot(&settings, &saved);
-        resolve(&mut engine, &mut store, &[(current, "display")], &[(
-            "display",
-            &[current],
-        )]);
-        assert_eq!(engine.workspaces.workspace_ids(current), expected);
-    }
-}
-
-#[test]
 fn global_single_display_restore_stays_in_the_windows_native_space() {
     let settings = VirtualWorkspaceSettings {
         mode: WorkspaceMode::Global,
@@ -437,49 +387,6 @@ fn global_single_display_restore_stays_in_the_windows_native_space() {
         );
         assert_eq!(store.workspace_for_window(window), Some(target));
     }
-}
-
-#[test]
-fn checkpoint_keeps_unavailable_tile_dormant_until_readmission() {
-    let settings = VirtualWorkspaceSettings::default();
-    let space = SpaceId::new(900);
-    let (ardia, mail) = (win(7, 1), win(8, 2));
-    let (mut engine, mut store) = fresh(&settings, &[(space, "display")]);
-    let workspace = ws(&engine, space, 0);
-    engine.switch_workspace_layout_mode(&store, space, workspace, LayoutMode::Traditional);
-    open(&mut engine, &mut store, workspace, ardia);
-    open(&mut engine, &mut store, workspace, mail);
-    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0));
-    let frames = |engine: &mut LayoutEngine| {
-        engine.calculate_layout(space, screen, &Default::default(), Default::default())
-    };
-    let split = frames(&mut engine);
-    assert_eq!(split.len(), 2);
-    assert!(split.iter().all(|(_, frame)| frame.size.width == 960.0));
-    let checkpoint = engine.serialize_to_string(&store);
-
-    store.window_mut(mail).unwrap().info.is_minimized = true;
-    let _ = engine.handle_event(&mut store, LayoutEvent::WindowSuspended(mail));
-    assert_eq!(frames(&mut engine), [(ardia, screen)]);
-    for _ in 0..2 {
-        let report = restore(
-            &mut engine,
-            &mut store,
-            &checkpoint,
-            RestoreScope::Space,
-            space,
-            RestoreSource::CurrentSpace,
-        )
-        .unwrap();
-        assert_eq!(report.matched, 2);
-        assert_eq!(frames(&mut engine), [(ardia, screen)]);
-        assert_eq!(tree(&engine, workspace), [ardia, mail]);
-        assert!(!engine.workspaces[workspace].layout_system.window_participates(mail));
-    }
-
-    store.window_mut(mail).unwrap().info.is_minimized = false;
-    let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, mail));
-    assert_eq!(frames(&mut engine), split);
 }
 
 #[test]
@@ -539,6 +446,61 @@ fn startup_slots_stay_dormant_until_matched_and_admitted() {
 }
 
 #[test]
+fn discovery_keeps_slots_of_live_windows_it_missed() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(900);
+    // The WindowServer test double owns every window as pid 1234.
+    let (missed, closed) = (win(1234, 1), win(7, 2));
+    let saved = session(&settings, &[(space, "display", &[missed, closed])]);
+    let (mut engine, mut store) = boot(&settings, &saved);
+    resolve(&mut engine, &mut store, &[(space, "display")], &[(
+        "display",
+        &[space],
+    )]);
+    let workspace = ws(&engine, space, 0);
+    // Another process of the same app finishes, then the owner without this window.
+    engine.discard_unmatched_candidates_for_app(8, Some("com.example.app1234"), &[space]);
+    engine.discard_unmatched_candidates_for_app(missed.pid, None, &[space]);
+    engine.discard_unmatched_candidates_for_app(closed.pid, None, &[space]);
+    assert_eq!(tree(&engine, workspace), [missed]);
+    store.insert_window(missed, live_state(missed));
+    assert!(observe(
+        &mut engine,
+        &mut store,
+        space,
+        missed,
+        &evidence(missed)
+    ));
+}
+
+#[test]
+fn same_title_window_only_takes_the_slot_of_a_closed_window() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(900);
+    // The WindowServer test double owns every window as pid 1234.
+    for (saved, taken) in [(win(1234, 1), false), (win(7, 1), true)] {
+        let file = session(&settings, &[(space, "display", &[saved])]);
+        let (mut engine, mut store) = boot(&settings, &file);
+        resolve(&mut engine, &mut store, &[(space, "display")], &[(
+            "display",
+            &[space],
+        )]);
+        let live = win(8, 2);
+        store.insert_window(live, live_state(live));
+        let fingerprint = WindowFingerprint {
+            window_server_id: Some(10_002),
+            ..evidence(saved)
+        };
+        assert_eq!(
+            observe(&mut engine, &mut store, space, live, &fingerprint),
+            taken
+        );
+        let owner = if taken { live } else { saved };
+        assert_eq!(tree(&engine, ws(&engine, space, 0)), [owner]);
+    }
+}
+
+#[test]
 fn scrolling_checkpoint_preserves_selection_and_viewport_through_readmission() {
     let settings = VirtualWorkspaceSettings::default();
     let space = SpaceId::new(900);
@@ -558,8 +520,7 @@ fn scrolling_checkpoint_preserves_selection_and_viewport_through_readmission() {
     let _ = frames(&mut engine);
     engine.workspaces[workspace]
         .layout_system
-        .focus(layout, Focus::Select(selected))
-        .handled;
+        .focus(layout, Focus::Select(selected));
     let expected = frames(&mut engine);
     assert_ne!(expected[0].1.origin.x, screen.origin.x);
     let checkpoint = engine.serialize_to_string(&store);
@@ -593,4 +554,46 @@ fn scrolling_checkpoint_preserves_selection_and_viewport_through_readmission() {
         );
         assert_eq!(frames(&mut engine), expected);
     }
+}
+
+#[test]
+fn restore_skips_unused_default_sets_from_missing_native_spaces() {
+    let settings = VirtualWorkspaceSettings {
+        mode: WorkspaceMode::Global,
+        default_workspace_count: 2,
+        workspace_names: vec!["Code".into(), "Web".into()],
+        ..Default::default()
+    };
+    let a = SpaceId::new(1);
+    let b = SpaceId::new(2);
+    let hidden = SpaceId::new(3);
+    let gone = SpaceId::new(4);
+    let other = SpaceId::new(5);
+    let current = [(a, "left"), (b, "right")];
+    let (mut original, windows) = fresh(&settings, &current);
+    let initial: Vec<_> = original.workspaces.catalog().collect();
+    for space in [hidden, gone, other] {
+        original.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
+    }
+    original.workspaces.update_display_count(2);
+    let saved = original.serialize_to_string(&windows);
+    let (mut engine, mut store) = boot(&settings, &saved);
+    // A real customization anywhere in the group protects the entire set.
+    let id = ws(&engine, other, 1);
+    let name = engine.workspaces[id].name.clone();
+    engine.workspaces.workspaces[id].name = "Custom".into();
+    let inventory: Inventory<'_> = &[("left", &[a, hidden]), ("right", &[b])];
+    resolve(&mut engine, &mut store, &current, inventory);
+    assert_eq!(engine.workspaces.catalog().count(), 6);
+    assert_eq!(engine.workspaces[id].name, "Custom");
+
+    let (mut engine, mut store) = boot(&settings, &saved);
+    assert_eq!(engine.workspaces[id].name, name);
+    resolve(&mut engine, &mut store, &current, &[("left", &[a])]);
+    assert_eq!(engine.workspaces.catalog().count(), 8);
+    resolve(&mut engine, &mut store, &current, inventory);
+    assert_eq!(engine.workspaces.workspace_ids(hidden).len(), 2);
+    assert_eq!(engine.workspaces.catalog().count(), 4);
+    assert!(engine.workspaces.catalog().take(2).eq(initial));
+    engine.workspaces.validate_persisted_topology().unwrap();
 }

@@ -16,6 +16,7 @@ pub mod process;
 pub mod reactor;
 pub mod spaces;
 pub mod stack_line;
+pub mod updater;
 pub mod window_notify;
 pub mod wm_controller;
 
@@ -25,6 +26,25 @@ pub type Receiver<Event> = UnboundedReceiver<(Span, Event)>;
 pub fn channel<Event>() -> (Sender<Event>, Receiver<Event>) {
     let (tx, rx) = unbounded_channel();
     (Sender(tx), rx)
+}
+
+pub(crate) async fn recv_coalesced<Event>(
+    rx: &mut Receiver<Event>,
+    pending: &mut Option<(Span, Event)>,
+    mut merge: impl FnMut(&mut (Span, Event), (Span, Event)) -> Result<(), (Span, Event)>,
+) -> Option<(Span, Event)> {
+    let mut item = match pending.take() {
+        Some(item) => Some(item),
+        None => rx.recv().await,
+    }?;
+    for _ in 0..32 {
+        let Ok(next) = rx.try_recv() else { break };
+        if let Err(next) = merge(&mut item, next) {
+            *pending = Some(next);
+            break;
+        }
+    }
+    Some(item)
 }
 
 impl<Event> Sender<Event> {

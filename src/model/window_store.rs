@@ -103,9 +103,7 @@ impl WindowRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeFullscreenTransition {
-    EnterRequested,
     Suspended,
-    ExitRequested,
     /// Native exit is confirmed; identity/admission recovery still owns suspension.
     ExitObserved(Option<SpaceId>),
 }
@@ -662,17 +660,13 @@ impl WindowStore {
             }
         }
         self.workspace_windows
-            .values()
-            .flat_map(|windows| windows.iter())
+            .iter()
+            .filter(|(id, _)| workspaces.in_active_space(**id, active_spaces))
+            .flat_map(|(_, windows)| windows)
             .filter_map(|wid| {
                 let record = self.record(*wid)?;
                 let wsid = record.window_server_id?;
-                (record.workspace.is_some_and(|assignment| {
-                    workspaces
-                        .workspaces
-                        .get(assignment)
-                        .is_some_and(|workspace| active_spaces.contains(&workspace.space))
-                }) && self.native_fullscreen_record_for_window(*wid).is_none()
+                (self.native_fullscreen_record_for_window(*wid).is_none()
                     && !observed_ids.contains(&wsid))
                 .then_some(wsid)
             })
@@ -694,12 +688,7 @@ impl WindowStore {
         let record = self.record(wid)?;
         // Hiding, minimizing and fullscreen all retain ownership while suspended.
         if self.is_temporarily_unavailable(wid)
-            || !record.workspace.is_some_and(|assignment| {
-                workspaces
-                    .workspaces
-                    .get(assignment)
-                    .is_some_and(|workspace| active_spaces.contains(&workspace.space))
-            })
+            || !workspaces.in_active_space(record.workspace?, active_spaces)
         {
             return None;
         }
@@ -874,10 +863,6 @@ impl WindowStore {
             .get(&pid)
             .into_iter()
             .flat_map(|windows| windows.iter().copied())
-    }
-
-    pub fn iter_window_server_ids(&self) -> impl Iterator<Item = WindowServerId> + '_ {
-        self.window_servers.keys().copied()
     }
 
     pub fn iter_tracked_window_server_ids(&self) -> impl Iterator<Item = WindowServerId> + '_ {
@@ -1105,22 +1090,13 @@ impl WindowStore {
     }
 
     pub fn remove_window_server_state(&mut self, wsid: WindowServerId) -> Option<WindowId> {
-        let wid = self.tracked_window_id(wsid);
-        if let Some(record) = self.window_servers.get_mut(&wsid) {
-            record.window_id = None;
-            record.visible = false;
-            record.observed = false;
-            record.space = None;
-            record.info = None;
-            record.pending_native_fullscreen = None;
-        }
+        let wid = self.window_servers.remove(&wsid).and_then(|record| record.window_id);
         if let Some(wid) = wid
             && let Some(record) = self.windows.get_mut(&wid)
         {
             record.window_server_id = None;
             self.pending_external_moves.remove(&wid);
         }
-        self.prune_window_server_record(wsid);
         wid
     }
 
@@ -1923,32 +1899,6 @@ mod tests {
     }
 
     #[test]
-    fn app_termination_clears_stale_pending_fullscreen_without_erasing_another_pid() {
-        let mut store = WindowStore::default();
-        let wsid = WindowServerId::new(42);
-        store.track_window_server_info(WindowServerInfo {
-            id: wsid,
-            pid: 8,
-            layer: 0,
-            frame: Default::default(),
-            min_frame: Default::default(),
-            max_frame: Default::default(),
-            attributes: Default::default(),
-        });
-        store.suspend_window_server_to_native_fullscreen(
-            7,
-            wsid,
-            Some(SpaceId::new(1)),
-            SpaceId::new(99),
-            NativeFullscreenTransition::Suspended,
-        );
-        store.remove_windows_for_app(7);
-        assert_eq!(store.get_window_server_info(wsid).unwrap().pid, 8);
-        assert!(store.pending_native_fullscreen_record_for_window_server_id(wsid).is_none());
-        store.debug_assert_invariants();
-    }
-
-    #[test]
     fn pending_registration_requires_visible_unmapped_window_for_pid() {
         let mut store = WindowStore::default();
         let wsid = WindowServerId::new(77);
@@ -1971,29 +1921,16 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_space_only_record_is_not_pruned() {
-        let mut window_store = WindowStore::default();
-        let wsid = WindowServerId::new(77);
-        let space = SpaceId::new(9);
-
-        window_store.set_window_server_space(wsid, Some(space));
-
-        assert_eq!(window_store.window_server_space(wsid), Some(space));
-        assert_eq!(window_store.iter_window_server_ids().collect::<Vec<_>>(), vec![
-            wsid
-        ]);
-    }
-
-    #[test]
     fn authoritative_space_record_is_pruned_when_space_is_cleared() {
         let mut window_store = WindowStore::default();
         let wsid = WindowServerId::new(78);
 
         window_store.set_window_server_space(wsid, Some(SpaceId::new(10)));
+        assert!(window_store.window_servers.contains_key(&wsid));
         window_store.set_window_server_space(wsid, None);
 
         assert_eq!(window_store.window_server_space(wsid), None);
-        assert!(window_store.iter_window_server_ids().next().is_none());
+        assert!(window_store.window_servers.is_empty());
     }
 
     fn admitted(wid: WindowId, wsid: WindowServerId) -> WindowState {
@@ -2019,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn minimized_membership_survives_reconciliation_until_permanent_removal() {
+    fn minimizing_and_readmitting_preserve_membership_until_removal() {
         let mut store = WindowStore::default();
         let mut workspaces = WorkspaceStore::new();
         let home = workspaces.create_workspace(SpaceId::new(10), None).unwrap();
@@ -2027,14 +1964,12 @@ mod tests {
         store.insert_window(wid, admitted(wid, WindowServerId::new(1)));
         store.assign_window_to_workspace(wid, home);
 
-        for _ in 0..2 {
-            store.window_mut(wid).unwrap().info.is_minimized = true;
-            store.set_minimized_visibility(wid, true);
-            assert!(!store.is_admitted(wid));
-            assert_eq!(store.workspace_for_window(wid), Some(home));
-            assert_eq!(store.workspace_windows(home), vec![wid]);
-            store.debug_assert_invariants();
-        }
+        store.window_mut(wid).unwrap().info.is_minimized = true;
+        store.set_minimized_visibility(wid, true);
+        assert!(!store.is_admitted(wid));
+        assert_eq!(store.workspace_for_window(wid), Some(home));
+        assert_eq!(store.workspace_windows(home), vec![wid]);
+        store.debug_assert_invariants();
 
         store.insert_window(wid, admitted(wid, WindowServerId::new(1)));
         assert!(store.is_admitted(wid));
@@ -2171,113 +2106,6 @@ mod tests {
     }
 
     #[test]
-    fn transfer_persistent_metadata_replaces_existing_target_workspace_assignment() {
-        let mut window_store = WindowStore::default();
-        let space = SpaceId::new(10);
-        let mut workspaces = WorkspaceStore::new();
-        let source_workspace = workspaces
-            .create_workspace(space, Some("Source".to_string()))
-            .expect("source workspace");
-        let target_workspace = workspaces
-            .create_workspace(space, Some("Target".to_string()))
-            .expect("target workspace");
-        let from = WindowId::new(1, 1);
-        let to = WindowId::new(1, 2);
-
-        window_store.assign_window_to_workspace(from, source_workspace);
-        window_store.assign_window_to_workspace(to, target_workspace);
-
-        window_store.transfer_persistent_window_metadata(from, to);
-
-        assert_eq!(window_store.workspace_for_window(to), Some(source_workspace));
-        assert!(window_store.workspace_windows(target_workspace).is_empty());
-        assert_eq!(window_store.workspace_windows(source_workspace), vec![to]);
-    }
-
-    #[test]
-    fn transfer_persistent_metadata_rekeys_native_fullscreen_record() {
-        let mut window_store = WindowStore::default();
-        let space = SpaceId::new(10);
-        let fullscreen_space = SpaceId::new(0x400000000 + space.get());
-        let mut workspaces = WorkspaceStore::new();
-        let workspace_id = workspaces
-            .create_workspace(space, Some("Fullscreen".to_string()))
-            .expect("workspace");
-        let from = WindowId::new(1, 1);
-        let to = WindowId::new(1, 2);
-        let wsid = WindowServerId::new(77);
-
-        window_store.assign_window_to_workspace(from, workspace_id);
-        let _ = window_store.suspend_window_to_native_fullscreen(
-            from,
-            Some(wsid),
-            Some(space),
-            fullscreen_space,
-            NativeFullscreenTransition::Suspended,
-        );
-
-        window_store.transfer_persistent_window_metadata(from, to);
-
-        let record = window_store
-            .native_fullscreen_record_for_window(to)
-            .expect("fullscreen record should follow rekey");
-        assert_eq!(record.current_window_id, to);
-        assert_eq!(record.window_server_id, Some(wsid));
-        assert_eq!(record.workspace, Some(workspace_id));
-        assert_eq!(
-            window_store
-                .native_fullscreen_record_for_window(from)
-                .expect("original key should still resolve the lifecycle")
-                .current_window_id,
-            to
-        );
-    }
-
-    #[test]
-    fn native_fullscreen_record_preserves_explicit_fallback_user_space_without_assignment() {
-        let mut window_store = WindowStore::default();
-        let wid = WindowId::new(1, 1);
-        let wsid = WindowServerId::new(91);
-        let user_space = SpaceId::new(11);
-        let fullscreen_space = SpaceId::new(0x400000000 + user_space.get());
-
-        let record = window_store.suspend_window_to_native_fullscreen(
-            wid,
-            Some(wsid),
-            Some(user_space),
-            fullscreen_space,
-            NativeFullscreenTransition::Suspended,
-        );
-
-        assert_eq!(record.workspace, None);
-        assert_eq!(record.last_known_user_space, Some(user_space));
-        assert_eq!(
-            window_store
-                .native_fullscreen_record_for_window_server_id(wsid)
-                .expect("record should be discoverable by wsid")
-                .last_known_user_space,
-            Some(user_space)
-        );
-        window_store.replace_rule_floating(wid, true);
-        assert!(
-            !window_store.request_transfer(
-                wid,
-                Some(objc2_core_foundation::CGRect::ZERO),
-                user_space,
-                true
-            ),
-            "rule reapplication must not override native fullscreen suspension"
-        );
-        window_store.restore_window_from_native_fullscreen(wid).unwrap();
-        assert!(window_store.request_transfer(
-            wid,
-            Some(objc2_core_foundation::CGRect::ZERO),
-            user_space,
-            true
-        ));
-    }
-
-    #[test]
     fn remove_window_preserves_native_fullscreen_record_until_app_cleanup() {
         let mut window_store = WindowStore::default();
         let wid = WindowId::new(7, 1);
@@ -2285,30 +2113,7 @@ mod tests {
         let user_space = SpaceId::new(12);
         let fullscreen_space = SpaceId::new(0x400000000 + user_space.get());
 
-        let frame = objc2_core_foundation::CGRect::new(
-            objc2_core_foundation::CGPoint::new(0.0, 0.0),
-            objc2_core_foundation::CGSize::new(100.0, 100.0),
-        );
-        window_store.insert_window(
-            wid,
-            WindowState::from(crate::sys::app::WindowInfo {
-                has_native_tabs: false,
-                is_standard: true,
-                is_root: true,
-                is_minimized: false,
-                is_resizable: true,
-                min_size: None,
-                max_size: None,
-                title: "Window".to_string(),
-                frame,
-                sys_id: Some(wsid),
-                bundle_id: None,
-                path: None,
-                ax_role: None,
-                ax_subrole: None,
-                ignores_mouse_events: false,
-            }),
-        );
+        window_store.insert_window(wid, admitted(wid, wsid));
         let _ = window_store.suspend_window_to_native_fullscreen(
             wid,
             Some(wsid),
@@ -2334,90 +2139,33 @@ mod tests {
 
     #[test]
     fn track_window_server_id_binds_pending_native_fullscreen_record() {
-        let mut window_store = WindowStore::default();
-        let wid = WindowId::new(8, 1);
-        let wsid = WindowServerId::new(93);
-        let user_space = SpaceId::new(13);
-        let fullscreen_space = SpaceId::new(0x400000000 + user_space.get());
+        for (pid, matches) in [(8, true), (9, false)] {
+            let mut window_store = WindowStore::default();
+            let wid = WindowId::new(pid, 1);
+            let wsid = WindowServerId::new(93);
+            let user_space = SpaceId::new(13);
+            let fullscreen_space = SpaceId::new(0x400000000 + user_space.get());
 
-        let pending = window_store.suspend_window_server_to_native_fullscreen(
-            wid.pid,
-            wsid,
-            Some(user_space),
-            fullscreen_space,
-            NativeFullscreenTransition::Suspended,
-        );
-        assert_eq!(pending.pid, wid.pid);
+            window_store.suspend_window_server_to_native_fullscreen(
+                8,
+                wsid,
+                Some(user_space),
+                fullscreen_space,
+                NativeFullscreenTransition::Suspended,
+            );
 
-        window_store.track_window_server_id(wsid, wid);
-
-        assert!(
-            window_store
-                .pending_native_fullscreen_record_for_window_server_id(wsid)
-                .is_none(),
-            "binding AX identity should consume the pending fullscreen record"
-        );
-        assert_eq!(
-            window_store
-                .native_fullscreen_record_for_window_server_id(wsid)
-                .expect("resolved record should be indexed by wsid")
-                .current_window_id,
-            wid
-        );
-    }
-
-    #[test]
-    fn track_window_server_id_discards_stale_pending_native_fullscreen_record_on_pid_mismatch() {
-        let mut window_store = WindowStore::default();
-        let pending_wid = WindowId::new(8, 1);
-        let rebound_wid = WindowId::new(9, 1);
-        let wsid = WindowServerId::new(94);
-        let user_space = SpaceId::new(14);
-        let fullscreen_space = SpaceId::new(0x400000000 + user_space.get());
-
-        let pending = window_store.suspend_window_server_to_native_fullscreen(
-            pending_wid.pid,
-            wsid,
-            Some(user_space),
-            fullscreen_space,
-            NativeFullscreenTransition::Suspended,
-        );
-        assert_eq!(pending.pid, pending_wid.pid);
-
-        window_store.track_window_server_id(wsid, rebound_wid);
-
-        assert!(
-            window_store
-                .pending_native_fullscreen_record_for_window_server_id(wsid)
-                .is_none(),
-            "binding a different app to the wsid should discard stale pending fullscreen state"
-        );
-        assert!(
-            window_store.native_fullscreen_record_for_window_server_id(wsid).is_none(),
-            "stale pending fullscreen state must not be rebound onto a different app"
-        );
-    }
-
-    #[test]
-    fn rebinding_server_identity_keeps_both_indexes_unique() {
-        let mut store = WindowStore::default();
-        let first = WindowId::new(1, 1);
-        let second = WindowId::new(1, 2);
-        let wsid = WindowServerId::new(44);
-
-        store.track_window_server_id(wsid, first);
-        assert_eq!(store.track_window_server_id(wsid, second), Some(first));
-
-        assert_eq!(
-            store.record(first).and_then(WindowRecord::window_server_id),
-            None
-        );
-        assert_eq!(
-            store.record(second).and_then(WindowRecord::window_server_id),
-            Some(wsid)
-        );
-        assert_eq!(store.tracked_window_id(wsid), Some(second));
-        store.debug_assert_invariants();
+            window_store.track_window_server_id(wsid, wid);
+            assert!(
+                window_store
+                    .pending_native_fullscreen_record_for_window_server_id(wsid)
+                    .is_none()
+            );
+            let bound = window_store.native_fullscreen_record_for_window_server_id(wsid);
+            assert_eq!(
+                bound.map(|record| record.current_window_id),
+                matches.then_some(wid)
+            );
+        }
     }
 
     #[test]

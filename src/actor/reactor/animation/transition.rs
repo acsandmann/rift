@@ -25,7 +25,7 @@ const RESIZE_SETTLE_TOLERANCE: f64 = 3.0;
 
 /// Closed-form critically damped harmonic spring (`damping_ratio = 1.0`).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct SpringStep {
+pub struct SpringStep {
     omega: f64,
     xx: f64,
     xv: f64,
@@ -34,7 +34,7 @@ pub(super) struct SpringStep {
 }
 
 impl SpringStep {
-    pub(super) fn new(dt: Duration, duration: Duration) -> Self {
+    pub fn new(dt: Duration, duration: Duration) -> Self {
         let omega = SPRING_OMEGA_PER_DURATION / duration.as_secs_f64().max(MIN_DURATION_SECS);
         let t = dt.as_secs_f64();
         let wt = omega * t;
@@ -48,7 +48,7 @@ impl SpringStep {
         }
     }
 
-    pub(super) fn advance(
+    pub fn advance(
         self,
         frame: CGRect,
         target: CGRect,
@@ -308,8 +308,6 @@ impl Animation {
         });
     }
 
-    pub(super) fn mark_handled(&mut self, wid: WindowId) { self.handled_windows.push(wid); }
-
     pub(super) fn is_empty(&self) -> bool { self.windows.is_empty() }
 
     pub(super) fn is_complete(&self) -> bool {
@@ -461,7 +459,7 @@ impl Animation {
         self.sample_into(sample, frames);
     }
 
-    pub fn skip_to_end(&self) {
+    pub(super) fn skip_to_end(&self) {
         for window in &self.windows {
             _ = window.handle.send(Request::set_window_frame(
                 window.wid,
@@ -528,12 +526,7 @@ impl Animation {
     }
 }
 
-#[cfg(test)]
-pub(super) fn get_frame(a: CGRect, b: CGRect, t: f64) -> CGRect {
-    interpolate_frame(a, b, ease(AnimationEasing::EaseInOut, t))
-}
-
-fn interpolate_frame(a: CGRect, b: CGRect, s: f64) -> CGRect {
+pub fn interpolate_frame(a: CGRect, b: CGRect, s: f64) -> CGRect {
     let blend = |x: f64, y: f64| if x == y { x } else { x + (y - x) * s };
     CGRect::new(
         CGPoint::new(blend(a.origin.x, b.origin.x), blend(a.origin.y, b.origin.y)),
@@ -544,7 +537,12 @@ fn interpolate_frame(a: CGRect, b: CGRect, s: f64) -> CGRect {
     )
 }
 
-fn ease(easing: AnimationEasing, t: f64) -> f64 {
+pub fn spring_progress(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    1.0 - SpringStep::new(Duration::from_secs_f64(u), Duration::from_secs(1)).xx
+}
+
+pub fn ease(easing: AnimationEasing, t: f64) -> f64 {
     use AnimationEasing::*;
 
     if matches!(easing, Linear | Spring) || t == 0.0 || t == 1.0 {

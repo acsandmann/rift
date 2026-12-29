@@ -41,6 +41,7 @@ impl Reactor {
                 | LayoutCommand::ResizeWindowShrink(_)
                 | LayoutCommand::ResizeWindowBy { .. }
                 | LayoutCommand::SwitchPresetColumnWidth { .. }
+                | LayoutCommand::Balance
         );
         let post_arrange_mouse_warp = (is_move_node && self.config.settings.mouse_follows_focus)
             .then(|| self.main_window())

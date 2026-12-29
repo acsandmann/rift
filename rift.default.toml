@@ -8,10 +8,12 @@
 # - animation_fps: maximum frames per second. 0.0 follows each display’s refresh opportunities.
 # - animation_easing: spring (default) carries momentum through layout changes without overshoot
 #   and minimizes initial resize flash. Fixed-duration options include ease_out_cubic, ease_in_out, and linear.
+# - respect_reduce_motion: keep animations off while macOS Reduce Motion is enabled.
 animate = false
 animation_duration = 0.18
 animation_fps = 0.0
 animation_easing = "spring"
+respect_reduce_motion = true
 
 # Space activation behavior
 # - If true, spaces start inactive (rift does not manage windows there)
@@ -19,6 +21,20 @@ animation_easing = "spring"
 # - If false, spaces are managed by default and you can disable specific ones.
 # Default is true; uncomment to change.
 #default_disable = false
+
+# Save the layout to the master file when Rift quits and restore it on the next start.
+persist_state_between_restarts = false
+
+# Updates
+# - auto_download_updates: check for new versions and fetch them with Homebrew.
+#   Only works when Rift was installed with Homebrew.
+# - auto_install_updates: install downloaded updates in the background, ready for Rift's
+#   next start. Only works with auto_download_updates.
+# - auto_restart_after_updates: restart Rift after an update is installed, once the Mac has
+#   been idle for five minutes. Only works with auto_install_updates and `rift service`.
+auto_download_updates = false
+auto_install_updates = false
+auto_restart_after_updates = false
 
 # Mouse/Focus behavior
 # - focus_follows_mouse: moving the mouse into a window focuses it
@@ -233,6 +249,15 @@ show_empty_workspaces = true
 # Hide the camera and navigation controls in the corner of Overview.
 # hide_toolbar = true
 
+[settings.ui.mission_control.gestures]
+# Requires Overview to be enabled. Swipe up to open and down to dismiss.
+enabled = false
+fingers = 3
+invert_vertical = false
+distance_pct = 0.22  # Fraction of trackpad height for the full transition.
+commit_threshold = 0.25  # Fraction of the transition needed to complete a slow swipe on release.
+horizontal_tolerance = 0.4  # Maximum sideways drift as a fraction of trackpad width.
+
 [settings.ui.menu_bar]
 # enable menu bar workspace indicators
 enabled = false
@@ -282,7 +307,7 @@ spacing = 0.0
 [settings.gestures]
 # Enable horizontal swipes to switch virtual workspaces
 enabled = false
-# If true, Rift consumes horizontal swipes handled by its trackpad gesture handlers
+# If true, Rift consumes horizontal and vertical swipes handled by its trackpad gesture handlers
 # so macOS and the foreground app do not also handle them
 consume_dock_swipe = true
 # Invert horizontal direction (swap next/prev)
@@ -532,10 +557,10 @@ comb1 = "Alt + Shift"
 # - resize_window_shrink = "horizontal"|"vertical"|"smart"
 # - resize_window_by = { amount = 0.05 }
 # - exec = "command" | exec = ["cmd", "arg1", "..."]
-# - focus_display = "left"|"right"|"up"|"down"|N|"<display_uuid>"
-# - move_mouse_to_display = "left"|"right"|"up"|"down"|N|"<display_uuid>"
-# - move_window_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", window_id = 123 }
-# - move_workspace_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", wrap_around = true|false }
+# - focus_display = "left"|"right"|"up"|"down"|"next"|"prev"|N|"<display_uuid>"
+# - move_mouse_to_display = "left"|"right"|"up"|"down"|"next"|"prev"|N|"<display_uuid>"
+# - move_window_to_display = { selector = "left"|"right"|"up"|"down"|"next"|"prev"|N|"<display_uuid>", window_id = 123 }
+# - move_workspace_to_display = { selector = "left"|"right"|"up"|"down"|"next"|"prev"|N|"<display_uuid>", wrap_around = true|false }
 #   (window_id is optional for move_window_to_display; wrap_around defaults to false)
 # - close_window / close_window = { window_server_id = 123 } (optional window id)
 # - focus_window = { window_id = 123, window_server_id = 456 }

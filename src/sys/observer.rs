@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use block2::RcBlock;
 use objc2_application_services::{AXError, AXObserver, AXUIElement as RawAXUIElement};
 use objc2_core_foundation::{
-    CFAbsoluteTimeGetCurrent, CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopTimer, CFString,
+    CFAbsoluteTimeGetCurrent, CFRetained, CFRunLoop, CFRunLoopTimer, CFString,
     kCFRunLoopCommonModes,
 };
 
@@ -26,7 +25,7 @@ pub struct Observer {
 static_assertions::assert_not_impl_any!(Observer: Send);
 
 /// Helper type for building an [`Observer`].
-pub struct ObserverBuilder<F>(CFRetained<AXObserver>, PhantomData<F>);
+pub struct ObserverBuilder(CFRetained<AXObserver>);
 
 type NotificationKey = (AXUIElement, &'static str);
 type Subscriptions = HashMap<NotificationKey, Rc<SubscriptionContext>>;
@@ -80,13 +79,7 @@ enum Callback {
 }
 
 impl Observer {
-    /// Creates a new observer for an app, given its `pid`.
-    ///
-    /// Note that you must call [`ObserverBuilder::install`] on the result of
-    /// this function and supply a callback for the observer to have any effect.
-    pub fn new<F: Fn(AXUIElement, usize) + 'static>(
-        pid: pid_t,
-    ) -> Result<ObserverBuilder<F>, AxError> {
+    pub fn new(pid: pid_t) -> Result<ObserverBuilder, AxError> {
         let mut observer_ptr: *mut AXObserver = ptr::null_mut();
         let status = unsafe {
             AXObserver::create(pid, Some(internal_callback), NonNull::from(&mut observer_ptr))
@@ -95,57 +88,31 @@ impl Observer {
         // SAFETY: AXObserverCreate transfers ownership of a non-null result.
         let observer =
             unsafe { CFRetained::from_raw(NonNull::new(observer_ptr).ok_or(AxError::NotFound)?) };
-        Ok(ObserverBuilder(observer, PhantomData))
-    }
-
-    /// Creates an observer whose callback receives the notification name.
-    ///
-    /// This is useful for APIs such as Dock's expose notifications where the
-    /// notification itself is the event payload rather than an opaque callback
-    /// value supplied at registration time.
-    pub fn new_with_notification<F: Fn(AXUIElement, &'static str) + 'static>(
-        pid: pid_t,
-    ) -> Result<ObserverBuilder<F>, AxError> {
-        let mut observer_ptr: *mut AXObserver = ptr::null_mut();
-        let status = unsafe {
-            AXObserver::create(pid, Some(internal_callback), NonNull::from(&mut observer_ptr))
-        };
-        make_result(status)?;
-        // SAFETY: AXObserverCreate transfers ownership of a non-null result.
-        let observer =
-            unsafe { CFRetained::from_raw(NonNull::new(observer_ptr).ok_or(AxError::NotFound)?) };
-        Ok(ObserverBuilder(observer, PhantomData))
+        Ok(ObserverBuilder(observer))
     }
 }
 
-impl<F: Fn(AXUIElement, usize) + 'static> ObserverBuilder<F> {
-    /// Installs the observer with the supplied callback into the current
-    /// thread's run loop.
-    pub fn install(self, callback: F) -> Observer {
+impl ObserverBuilder {
+    pub fn install(self, callback: impl Fn(AXUIElement, usize) + 'static) -> Option<Observer> {
         self.install_inner(Callback::Data(Rc::new(callback)))
     }
-}
 
-impl<F: Fn(AXUIElement, &'static str) + 'static> ObserverBuilder<F> {
-    /// Installs a callback that receives the registered notification name.
-    pub fn install_with_notification(self, callback: F) -> Observer {
+    pub fn install_with_notification(
+        self,
+        callback: impl Fn(AXUIElement, &'static str) + 'static,
+    ) -> Option<Observer> {
         self.install_inner(Callback::Notification(Rc::new(callback)))
     }
-}
 
-impl<F> ObserverBuilder<F> {
-    fn install_inner(self, callback: Callback) -> Observer {
-        let run_loop_source = unsafe { self.0.run_loop_source() };
-        if let Some(run_loop) = CFRunLoop::current() {
-            let mode: &CFRunLoopMode =
-                unsafe { kCFRunLoopCommonModes.expect("kCFRunLoopCommonModes") };
-            run_loop.add_source(Some(run_loop_source.as_ref()), Some(mode));
-        }
-        Observer {
+    fn install_inner(self, callback: Callback) -> Option<Observer> {
+        let run_loop = CFRunLoop::current()?;
+        let source = unsafe { self.0.run_loop_source() };
+        run_loop.add_source(Some(&source), Some(unsafe { kCFRunLoopCommonModes }?));
+        Some(Observer {
             callback,
             observer: Rc::new(self.0),
             subscriptions: Rc::default(),
-        }
+        })
     }
 }
 

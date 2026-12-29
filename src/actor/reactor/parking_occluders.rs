@@ -1,9 +1,7 @@
 use std::collections::HashSet as StdHashSet;
-use std::time::Duration;
 
 use cgs::screencapture::cover::{CoverPainter, OpaqueCover};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::kCGUtilityWindowLevel;
 
 use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
@@ -11,12 +9,9 @@ use crate::model::WindowStore;
 use crate::model::hidden_window_placement::{HideCorner, ParkingLocation};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
-use crate::sys::skylight::SLSWindowTags;
 use crate::sys::window_server::{self, WindowServerId};
 
-const MAX_COVER_WIDTH: f64 = 3.0;
-const CAPTURE_SETTLE_TIME: Duration = Duration::from_millis(200);
-const COVER_LEVEL: i32 = kCGUtilityWindowLevel - 1;
+const MAX_PARKED_OFFSET: f64 = 3.0;
 
 struct ParkedWindow {
     location: ParkingLocation,
@@ -109,31 +104,30 @@ impl ParkingOccluders {
             })
     }
 
-    pub(super) fn refresh_backgrounds(&self, windows: &WindowStore) {
+    pub(super) fn refresh_backgrounds(&mut self, windows: &WindowStore) {
         if cfg!(test) || self.displays.is_empty() {
             return;
         }
-        let mut strips = Vec::new();
-        let mut excluded = StdHashSet::new();
+        let mut covers = Vec::new();
+        let mut parked = StdHashSet::new();
         for (&(id, _), display) in &self.displays {
-            let Some(physical) = self.physical.get(&id) else {
-                continue;
-            };
-            excluded.extend(
+            parked.extend(
                 display.windows.keys().filter_map(|wid| {
                     windows.window(*wid)?.info.sys_id.map(WindowServerId::as_u32)
                 }),
             );
-            for cover in display.covers.iter().flatten() {
-                let mut rect = cover.frame();
-                rect.origin.x -= physical.origin.x;
-                rect.origin.y -= physical.origin.y;
-                strips.push((id.as_u32(), rect, cover));
-            }
+            covers.extend(display.covers.iter().flatten().map(|cover| (id.as_u32(), cover)));
         }
-        self.painter
-            .schedule(CAPTURE_SETTLE_TIME, strips, excluded, COVER_LEVEL as isize);
+        let managed = windows
+            .iter_windows()
+            .filter_map(|(_, w)| w.info.sys_id.map(WindowServerId::as_u32))
+            .collect();
+        self.painter.schedule(covers, parked, managed);
     }
+
+    pub(super) fn reorder(&mut self, id: WindowServerId) { self.painter.reorder(id.as_u32()); }
+
+    pub(super) fn desktop_changed(&mut self) { self.painter.desktop_changed(); }
 
     pub(super) fn reconcile(
         &mut self,
@@ -144,9 +138,12 @@ impl ParkingOccluders {
     ) {
         let key = (screen.id, space);
         if windows.is_empty() {
-            self.displays.remove(&key);
-            if self.displays.is_empty() {
-                self.painter.cancel();
+            if self.displays.remove(&key).is_some() {
+                if self.displays.is_empty() {
+                    self.painter.cancel();
+                } else {
+                    self.refresh_backgrounds(store);
+                }
             }
             return;
         }
@@ -203,6 +200,10 @@ impl ParkingOccluders {
             if old != window.cover_frame(bottom, physical, scale) {
                 display.update_covers(screen, physical);
                 self.refresh_backgrounds(store);
+            } else {
+                // The planned strip may already have the right size even
+                // though the window only just reached its parking position.
+                self.reorder(server_id);
             }
         }
         accept
@@ -231,27 +232,13 @@ impl DisplayParking {
             return;
         }
         let scale = screen.backing_scale.max(1.0);
-        let tags = (SLSWindowTags::DISABLE_SHADOW
-            | SLSWindowTags::PREVENTS_ACTIVATION
-            | SLSWindowTags::IGNORES_CYCLE
-            | SLSWindowTags::IGNORE_FOR_EXPOSE
-            | SLSWindowTags::ON_ALL_WORKSPACES)
-            .bits();
         let strips = self.cover_frames(screen.frame.max().y, physical, scale);
         for (slot, frame) in self.covers.iter_mut().zip(strips) {
-            let Some(frame) = frame else {
-                *slot = None;
-                continue;
-            };
-            let result = match slot.as_mut() {
-                Some(cover) if cover.scale() == scale => cover.set_frame(frame),
-                _ => OpaqueCover::new(frame, scale, COVER_LEVEL, tags)
-                    .map(|cover| *slot = Some(cover)),
-            };
-            if let Err(error) = result {
-                *slot = None;
-                tracing::warn!(?error, "Could not configure parking cover");
-            }
+            *slot = frame.map(|frame| {
+                slot.take()
+                    .filter(|cover| cover.matches(frame, physical, scale))
+                    .unwrap_or_else(|| OpaqueCover::new(frame, physical, scale))
+            });
         }
     }
 }
@@ -261,9 +248,9 @@ fn at_edge(corner: HideCorner, frame: CGRect, physical: CGRect) -> bool {
         HideCorner::BottomLeft => frame.max().x - physical.min().x,
         HideCorner::BottomRight => physical.max().x - frame.min().x,
     };
-    offset.abs() <= MAX_COVER_WIDTH
+    offset.abs() <= MAX_PARKED_OFFSET
         && frame.max().y > physical.min().y
-        && frame.min().y < physical.max().y + MAX_COVER_WIDTH
+        && frame.min().y < physical.max().y + MAX_PARKED_OFFSET
 }
 
 fn rect_union(a: CGRect, b: CGRect) -> CGRect {

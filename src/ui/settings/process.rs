@@ -26,12 +26,13 @@ use rift_client::{
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use super::{Action, Finish, Request, Settings, updates};
+use super::{Action, Finish, Request, Settings};
 use crate::actor::config::{SourceEdit, SourceSnapshot};
 use crate::common::config::ConfigSource;
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::executor::Executor;
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
+use crate::sys::updates::{Operation, Status, UPDATES};
 
 type Runtime = (Vec<ScreenInfo>, Vec<ApplicationData>);
 
@@ -54,7 +55,7 @@ enum Message {
     RefreshSettings,
     RefreshRuntime,
     Installed(Vec<(String, String)>),
-    Updated(updates::Result),
+    Update(Status),
     Closed,
     /// The daemon is gone.
     Lost(String),
@@ -157,6 +158,7 @@ pub fn run(config_path: PathBuf) -> ! {
     // Settings uses a normal application menu and Dock presence while open.
     // Avoid registering as Accessory only to switch at presentation.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    super::ensure_app_icon(&Ui::new(mtm));
     super::timing::finish(policy, "initial activation policy");
     let launch = super::timing::start();
     app.finishLaunching();
@@ -290,6 +292,7 @@ async fn open(
         runtime: (false, false),
         scan: None,
         update: None,
+        restarting: false,
     };
     session.pump();
     session.refresh_runtime();
@@ -300,6 +303,9 @@ async fn open(
             Some(request) = pending.recv() => session.request(request),
             Some(message) = inbox.recv() => {
                 if let Message::Lost(error) = message {
+                    if session.restarting {
+                        std::process::exit(0);
+                    }
                     if session.settings.is_none() {
                         std::process::exit(1);
                     }
@@ -310,6 +316,7 @@ async fn open(
             }
         }
         // Closing leaves submitted edits to finish; then nothing remains to wait for.
+        // Homebrew finishes a running upgrade without this process.
         if session.settings.is_none() && session.in_flight.is_none() && session.edits.is_empty() {
             std::process::exit(0);
         }
@@ -352,7 +359,9 @@ struct Session {
     runtime: (bool, bool),
     /// Completions awaiting installed-application discovery; `Some` while a scan runs.
     scan: Option<Vec<Finish>>,
-    update: Option<updates::Completion>,
+    update: Option<Box<dyn Fn(Status)>>,
+    /// Rift is quitting because Settings asked it to restart.
+    restarting: bool,
 }
 
 impl Session {
@@ -361,11 +370,12 @@ impl Session {
             Action::Edit(edit) => enqueue(&mut self.edits, control, Some(edit), finish),
             Action::Reload => enqueue(&mut self.edits, None, None, finish),
             Action::RefreshRuntime => return self.discover_applications(finish),
-            Action::CheckUpdates(done) => {
-                self.update = Some(done);
+            Action::Update(operation, report) => {
+                self.update = Some(report);
+                self.restarting = matches!(operation, Operation::Restart);
                 let messages = self.messages.clone();
-                updates::start(move |result| {
-                    let _ = messages.send(Message::Updated(result));
+                UPDATES.start(operation, move |status| {
+                    let _ = messages.send(Message::Update(status));
                 });
                 return finish(Ok(()));
             }
@@ -432,9 +442,10 @@ impl Session {
                 }
                 self.scan.take().into_iter().flatten().for_each(|finish| finish(Ok(())));
             }
-            Message::Updated(result) => {
-                if let Some(done) = self.update.take() {
-                    done(result);
+            Message::Update(status) => {
+                self.restarting &= status.is_busy();
+                if let Some(report) = &self.update {
+                    report(status);
                 }
             }
             // Runs after windowWillClose returns, rather than dropping AppKit's active delegate.
@@ -490,7 +501,9 @@ impl Session {
 
     fn send(&mut self, job: Job, finish: Option<Finish>) {
         self.in_flight = Some(finish);
-        let _ = self.jobs.send(job);
+        if self.jobs.send(job).is_err() {
+            self.handle(Message::Source(Err("Settings worker disconnected".into())));
+        }
     }
 
     fn adopt(&mut self, snapshot: Snapshot) {
@@ -505,8 +518,7 @@ impl Session {
         if self.runtime.0 {
             self.runtime.1 = true;
         } else {
-            self.runtime = (true, false);
-            let _ = self.jobs.send(Job::Runtime);
+            self.runtime = (self.jobs.send(Job::Runtime).is_ok(), false);
         }
     }
 

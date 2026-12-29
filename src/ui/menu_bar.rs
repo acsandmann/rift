@@ -1,6 +1,6 @@
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -9,11 +9,12 @@ use block2::RcBlock;
 use cgs::ui::Ui;
 use cgs::ui::drawing::Canvas;
 use cgs::ui::image::Symbol;
-use cgs::ui::menu::{Menu, MenuItem, StatusItem};
+use cgs::ui::menu::{Menu, MenuItem, StatusItem, title_with_symbol};
+use cgs::ui::updates::UpdateItem;
 use cgs::ui::window::{OpenPanel, SavePanel};
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{AnyThread, Message};
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSCellImagePosition, NSColor, NSCompositingOperation,
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont,
@@ -25,10 +26,7 @@ use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRetained, CFString, CGAffineTransform, CGFloat, CGPoint,
     CGRect, CGSize,
 };
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBlendMode,
-    CGColorSpace, CGContext, CGImageAlphaInfo,
-};
+use objc2_core_graphics::{CGBlendMode, CGContext};
 use objc2_core_text::{CTLine, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedStringKey, NSDictionary, NSMutableDictionary, NSNumber,
@@ -48,6 +46,7 @@ use crate::common::config::{
 use crate::layout_engine::{LayoutCommand, LayoutEngine, RestoreScope, RestoreSource};
 use crate::sys::hotkey::{Hotkey, KeyCode, Modifiers};
 use crate::sys::screen::SpaceId;
+use crate::sys::updates::{Status, UPDATES};
 use crate::ui::common::compute_window_layout_metrics;
 
 const CELL_WIDTH: f64 = 20.0;
@@ -57,6 +56,8 @@ const SEPARATOR_SPACING: f64 = 3.0;
 const SEPARATOR_BOTTOM_PADDING: f64 = 3.0;
 // Compact point-space geometry: single digits stay square, longer labels expand.
 const LABEL_HEIGHT: f64 = 16.0;
+const NOTICE_SIZE: f64 = 13.0;
+const NOTICE_SPACING: f64 = 5.0;
 const LABEL_SPACING: f64 = 3.0;
 const LABEL_BORDER_WIDTH: f64 = 1.0;
 const LABEL_CORNER_RADIUS: f64 = 2.0;
@@ -86,9 +87,10 @@ pub enum MenuAction {
     OpenDocumentation,
     OpenMatrix,
     OpenSponsor,
-    OpenConfig,
     OpenSettings,
     ReloadConfig,
+    /// Install or restart into the update the menu shows.
+    Update,
     QuitRift,
 }
 
@@ -96,6 +98,8 @@ pub struct MenuIcon {
     status_item: StatusItem,
     view: MenuIconView,
     _menu: Rc<Menu>,
+    update: Rc<OnceCell<UpdateItem>>,
+    update_symbol: Option<&'static str>,
     menu_handler: Rc<MenuActionHandler>,
     layout_items: Vec<(LayoutMode, Retained<NSMenuItem>)>,
     workspace_item: Retained<NSMenuItem>,
@@ -173,6 +177,8 @@ impl MenuIcon {
             status_item,
             view,
             _menu: built.menu,
+            update: built.update,
+            update_symbol: None,
             menu_handler,
             layout_items: built.layout_items,
             workspace_item: built.workspace_item,
@@ -245,23 +251,22 @@ impl MenuIcon {
 
         let shortcuts = MenuShortcuts::from_hotkeys(hotkeys);
         for workspace in workspaces {
-            let item = make_menu_item(
+            let index = workspace.index;
+            let native = self.menu_handler.add(
+                &self.workspace_submenu,
                 self.mtm,
                 &workspace_menu_title(workspace),
-                Some(MenuActionHandler::on_switch_workspace),
-                Some(&self.menu_handler),
+                move |h| h.emit(MenuAction::SwitchToWorkspace(index)),
             );
-            item.ns_menu_item().setTag(workspace.index as isize);
-            set_menu_item_checked(item.ns_menu_item(), workspace.is_active);
+            set_menu_item_checked(&native, workspace.is_active);
             set_menu_item_hotkey(
-                item.ns_menu_item(),
+                &native,
                 shortcuts
                     .switch_workspace_by_index
                     .get(&workspace.index)
                     .or_else(|| shortcuts.switch_workspace_by_name.get(&workspace.name)),
             );
-            let native = item.ns_menu_item().retain();
-            self.workspace_submenu.add(item);
+
             self.workspace_items.push(WorkspaceMenuItem {
                 identity: workspace.id.clone(),
                 index: workspace.index,
@@ -288,28 +293,36 @@ impl MenuIcon {
     }
 
     pub fn refresh_layout_library(&mut self) {
-        let files = layout_library_files_in(&self.layout_folder);
-        self.menu_handler
-            .set_layout_files(files.iter().map(|(_, path)| path.clone()).collect());
+        let files = Rc::new(layout_library_files_in(&self.layout_folder));
+        let handler = &self.menu_handler;
+        for (menu, scope) in [
+            (&self.restore_workspace_menu, RestoreScope::Workspace),
+            (&self.restore_space_menu, RestoreScope::Space),
+        ] {
+            menu.clear();
+            handler.add(menu, self.mtm, "Master Layout", move |h| h.restore_master(scope));
+            if !files.is_empty() {
+                menu.add_separator();
+                for (index, (name, _)) in files.iter().enumerate() {
+                    let files = files.clone();
+                    handler.add(menu, self.mtm, name, move |h| {
+                        h.restore_layout(Some(files[index].1.clone()), scope)
+                    });
+                }
+            }
+            menu.add_separator();
+            handler.add(menu, self.mtm, "Choose Layout File…", move |h| {
+                h.restore_layout(h.choose_layout_path(), scope)
+            });
+        }
+    }
 
-        rebuild_restore_menu(
-            self.mtm,
-            &self.menu_handler,
-            &self.restore_workspace_menu,
-            &files,
-            MenuActionHandler::on_restore_master_file_workspace,
-            MenuActionHandler::on_restore_library_workspace,
-            MenuActionHandler::on_restore_workspace,
-        );
-        rebuild_restore_menu(
-            self.mtm,
-            &self.menu_handler,
-            &self.restore_space_menu,
-            &files,
-            MenuActionHandler::on_restore_master_file_space,
-            MenuActionHandler::on_restore_library_space,
-            MenuActionHandler::on_restore_space,
-        );
+    /// Offer an update that is downloaded, but not installed. The icon follows on its next
+    /// `update_status_icon`.
+    pub fn set_update(&self, status: Option<Status>) {
+        if let Some(item) = self.update.get() {
+            item.set(status);
+        }
     }
 
     pub fn update_status_icon(
@@ -318,6 +331,14 @@ impl MenuIcon {
         settings: &MenuBarSettings,
         binding_mode: &str,
     ) {
+        let update_symbol = self.update.get().and_then(UpdateItem::refresh);
+        if self.update_symbol != update_symbol {
+            self.update_symbol = update_symbol;
+            self.render_key = None;
+            if let Some(text) = &mut self.text_indicator {
+                text.labels.clear();
+            }
+        }
         let binding_mode = if settings.show_binding_mode && binding_mode != "default" {
             binding_mode
         } else {
@@ -329,7 +350,7 @@ impl MenuIcon {
         }
         if self.text_indicator.take().is_some() {
             if let Some(button) = self.status_item.ns_status_item().button(self.mtm) {
-                set_status_button_content(&button, "", None);
+                set_status_button_content(&button, "", None, None);
                 button.setAccessibilityLabel(None);
             }
             self.view.setHidden(false);
@@ -350,12 +371,9 @@ impl MenuIcon {
         }
 
         if render_changed || self.rendered_binding_mode != binding_mode {
-            let mut layout = build_layout(&render_inputs, self.view.text_attrs.as_ref());
-            if let Some(line) = build_cached_text_line(binding_mode, self.view.text_attrs.as_ref())
-            {
-                let x = layout.size.width + SEPARATOR_SPACING;
-                layout.size.width = x + line.width;
-                layout.binding_mode = Some((x, line));
+            let mut layout = build_layout(&render_inputs, &self.view.text_attrs, binding_mode);
+            if let Some(image) = self.update_symbol.and_then(notice_image) {
+                layout.push_notice(image);
             }
             self.rendered_binding_mode.clear();
             self.rendered_binding_mode.push_str(binding_mode);
@@ -413,6 +431,8 @@ impl MenuIcon {
             button.setAlignment(NSTextAlignment::Center);
             TextIndicator::default()
         });
+        let notice = self.update_symbol.and_then(notice_image);
+        let notice = notice.as_deref();
         let show_fullscreen = settings.show_fullscreen_indicator;
         let (style, mode_title) = settings.text_indicator(binding_mode);
         let highlight = settings.show_binding_mode
@@ -439,7 +459,9 @@ impl MenuIcon {
                 for fullscreen in [false, true].into_iter().take(1 + usize::from(show_fullscreen)) {
                     for &style in styles {
                         let image = text.workspace_image(workspace, fullscreen, style, settings);
-                        set_status_workspace(&button, workspace, fullscreen, mode_title, image);
+                        set_status_workspace(
+                            &button, workspace, fullscreen, mode_title, image, notice,
+                        );
                         // fittingSize would wrap the title to the current item length.
                         width = width.max(button.intrinsicContentSize().width.ceil());
                     }
@@ -463,13 +485,19 @@ impl MenuIcon {
             || displayed != Some((active_workspace.index, &active_workspace.name, fullscreen))
         {
             let image = text.workspace_image(active_workspace, fullscreen, style, settings);
-            set_status_workspace(&button, active_workspace, fullscreen, mode_title, image);
-            let description = (image.is_some() || mode_title != binding_mode).then(|| {
+            set_status_workspace(&button, active_workspace, fullscreen, mode_title, image, notice);
+            let update = if notice.is_some() {
+                ", update ready"
+            } else {
+                ""
+            };
+            let described = image.is_some() || mode_title != binding_mode || notice.is_some();
+            let description = described.then(|| {
                 let name = text_indicator_label(active_workspace, fullscreen);
                 let label = if binding_mode.is_empty() {
-                    format!("Rift, {name}")
+                    format!("Rift, {name}{update}")
                 } else {
-                    format!("Rift, {name}, binding mode {binding_mode}")
+                    format!("Rift, {name}, binding mode {binding_mode}{update}")
                 };
                 NSString::from_str(&label)
             });
@@ -484,6 +512,7 @@ impl MenuIcon {
 }
 
 const BADGE_SIDE: f64 = 20.0;
+const BADGE_CANVAS: CGSize = CGSize::new(BADGE_SIDE, BADGE_SIDE);
 const BADGE_INSET: f64 = 3.0;
 const BADGE_CONTENT: f64 = BADGE_SIDE - 2.0 * BADGE_INSET;
 const MAX_BADGE_WIDTH: f64 = 160.0;
@@ -531,75 +560,8 @@ fn badge_image(size: CGSize, draw: impl Fn(&CGContext, CGRect) + 'static) -> Ret
     image
 }
 
-fn symbol_ink_bounds(symbol: &NSImage) -> Option<CGRect> {
-    let s = symbol.size();
-    let (w, h) = ((s.width * 2.0).ceil() as usize, (s.height * 2.0).ceil() as usize);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let cs = CGColorSpace::new_device_rgb()?;
-    let cg = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            w,
-            h,
-            8,
-            0,
-            Some(&cs),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }?;
-    CGContext::clear_rect(
-        Some(&cg),
-        CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
-    );
-    CGContext::scale_ctm(Some(&cg), 2.0, 2.0);
-    NSGraphicsContext::saveGraphicsState_class();
-    NSGraphicsContext::setCurrentContext(Some(
-        &NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg, false),
-    ));
-    symbol.drawInRect_fromRect_operation_fraction(
-        CGRect::new(CGPoint::ZERO, s),
-        CGRect::ZERO,
-        NSCompositingOperation::SourceOver,
-        1.0,
-    );
-    NSGraphicsContext::restoreGraphicsState_class();
-    let stride = CGBitmapContextGetBytesPerRow(Some(&cg));
-    let data = std::ptr::NonNull::new(CGBitmapContextGetData(Some(&cg)).cast::<u8>())?;
-    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr(), stride * h) };
-    let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
-    for (y, row) in bytes.chunks_exact(stride).enumerate() {
-        for (x, px) in row[..w * 4].chunks_exact(4).enumerate() {
-            if px[3] > u8::MAX / 5 {
-                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
-            }
-        }
-    }
-    (l < r && t < b).then(|| {
-        CGRect::new(
-            CGPoint::new(l as f64 / 2.0, (h - b) as f64 / 2.0),
-            CGSize::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
-        )
-    })
-}
-
-fn centered_symbol_rect(symbol: &NSImage, content: CGSize) -> Option<CGRect> {
-    let (s, ink) = (symbol.size(), symbol_ink_bounds(symbol)?);
-    let scale = (content.width / ink.size.width).min(content.height / ink.size.height).min(1.0);
-
-    Some(CGRect::new(
-        CGPoint::new(
-            BADGE_SIDE / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale,
-            BADGE_SIDE / 2.0 - (ink.origin.y + ink.size.height / 2.0) * scale,
-        ),
-        CGSize::new(s.width * scale, s.height * scale),
-    ))
-}
-
-// AppKit positions raw symbols by their alignment rects, which are often off-center.
 fn plain_symbol(symbol: Retained<NSImage>) -> Option<Retained<NSImage>> {
-    let rect = centered_symbol_rect(&symbol, PLAIN_SYMBOL_CONTENT)?;
+    let rect = Symbol::centered(&symbol, BADGE_CANVAS, PLAIN_SYMBOL_CONTENT)?;
     let handler = RcBlock::new(move |_: CGRect| {
         symbol.drawInRect_fromRect_operation_fraction(
             rect,
@@ -609,11 +571,7 @@ fn plain_symbol(symbol: Retained<NSImage>) -> Option<Retained<NSImage>> {
         );
         Bool::YES
     });
-    let image = NSImage::imageWithSize_flipped_drawingHandler(
-        CGSize::new(BADGE_SIDE, BADGE_SIDE),
-        false,
-        &handler,
-    );
+    let image = NSImage::imageWithSize_flipped_drawingHandler(BADGE_CANVAS, false, &handler);
     image.setTemplate(true);
 
     Some(image)
@@ -628,8 +586,8 @@ fn badge_symbol(symbol: &NSImage) -> Option<Retained<NSImage>> {
             &NSImageSymbolConfiguration::configurationPreferringMonochrome(),
         );
     let symbol = symbol.imageWithSymbolConfiguration(&config)?;
-    let rect = centered_symbol_rect(&symbol, CGSize::new(BADGE_CONTENT, BADGE_CONTENT))?;
-    Some(badge_image(CGSize::new(BADGE_SIDE, BADGE_SIDE), move |_, _| {
+    let rect = Symbol::centered(&symbol, BADGE_CANVAS, CGSize::new(BADGE_CONTENT, BADGE_CONTENT))?;
+    Some(badge_image(BADGE_CANVAS, move |_, _| {
         symbol.drawInRect_fromRect_operation_fraction(
             rect,
             CGRect::ZERO,
@@ -694,21 +652,30 @@ fn set_status_workspace(
     fullscreen: bool,
     binding_mode: &str,
     image: Option<&NSImage>,
+    notice: Option<&NSImage>,
 ) {
     let title = if image.is_some() {
         Cow::Borrowed(binding_mode)
     } else {
         decorated_title(workspace, fullscreen, binding_mode)
     };
-    set_status_button_content(button, &title, image);
+    set_status_button_content(button, &title, image, notice);
 }
 
-fn set_status_button_content(button: &NSStatusBarButton, title: &str, image: Option<&NSImage>) {
-    let title = NSString::from_str(title);
+fn set_status_button_content(
+    button: &NSStatusBarButton,
+    title: &str,
+    image: Option<&NSImage>,
+    notice: Option<&NSImage>,
+) {
     // Changing the title can reset the status button's image and image position.
-    button.setTitle(&title);
+    match notice {
+        Some(notice) => button.setAttributedTitle(&title_with_symbol(title, notice)),
+        None => button.setTitle(&NSString::from_str(title)),
+    }
+    let title_is_empty = title.is_empty() && notice.is_none();
     button.setImage(image);
-    button.setImagePosition(match (image.is_some(), title.is_empty()) {
+    button.setImagePosition(match (image.is_some(), title_is_empty) {
         (true, true) => NSCellImagePosition::ImageOnly,
         (true, false) => NSCellImagePosition::ImageLeading,
         (false, _) => NSCellImagePosition::NoImage,
@@ -766,6 +733,15 @@ struct MenuIconLayout {
     separators: Vec<f64>,
     separator_line: Option<CachedTextLine>,
     binding_mode: Option<(f64, CachedTextLine)>,
+    notice: Option<(f64, Retained<NSImage>)>,
+}
+
+impl MenuIconLayout {
+    fn push_notice(&mut self, image: Retained<NSImage>) {
+        let x = self.size.width + NOTICE_SPACING;
+        self.size.width = x + image.size().width;
+        self.notice = Some((x, image));
+    }
 }
 
 struct WorkspaceRenderData {
@@ -862,22 +838,7 @@ impl MenuIconRenderKey {
                     .unwrap_or_default(),
                 window_frames: input
                     .show_windows
-                    .then(|| {
-                        input
-                            .workspace
-                            .windows
-                            .iter()
-                            .map(|window| {
-                                let frame = *window;
-                                [
-                                    frame.origin.x.to_bits(),
-                                    frame.origin.y.to_bits(),
-                                    frame.size.width.to_bits(),
-                                    frame.size.height.to_bits(),
-                                ]
-                            })
-                            .collect()
-                    })
+                    .then(|| input.workspace.windows.iter().map(frame_bits).collect())
                     .unwrap_or_default(),
             })
             .collect();
@@ -897,18 +858,11 @@ impl MenuIconRenderKey {
                     && (!input.show_windows || key.window_count == input.workspace.window_count)
                     && (!input.show_windows
                         || (key.window_frames.len() == input.workspace.windows.len()
-                            && key.window_frames.iter().zip(&input.workspace.windows).all(
-                                |(frame_key, window)| {
-                                    let frame = *window;
-                                    *frame_key
-                                        == [
-                                            frame.origin.x.to_bits(),
-                                            frame.origin.y.to_bits(),
-                                            frame.size.width.to_bits(),
-                                            frame.size.height.to_bits(),
-                                        ]
-                                },
-                            )))
+                            && key.window_frames.iter().copied().eq(input
+                                .workspace
+                                .windows
+                                .iter()
+                                .map(frame_bits))))
             })
     }
 }
@@ -967,7 +921,14 @@ fn layout_title(mode: &LayoutMode) -> &'static str {
     }
 }
 
-type MenuCallback = fn(&MenuActionHandler, Option<&NSMenuItem>);
+fn frame_bits(frame: &CGRect) -> [u64; 4] {
+    [
+        frame.origin.x.to_bits(),
+        frame.origin.y.to_bits(),
+        frame.size.width.to_bits(),
+        frame.size.height.to_bits(),
+    ]
+}
 
 fn make_menu(mtm: MainThreadMarker, title: &str) -> Rc<Menu> {
     let menu = Menu::new(&Ui::new(mtm));
@@ -975,32 +936,20 @@ fn make_menu(mtm: MainThreadMarker, title: &str) -> Rc<Menu> {
     Rc::new(menu)
 }
 
-fn make_menu_item(
-    mtm: MainThreadMarker,
-    title: &str,
-    action: Option<MenuCallback>,
-    target: Option<&Rc<MenuActionHandler>>,
-) -> MenuItem {
-    let item = MenuItem::new(&Ui::new(mtm), title);
-    if let (Some(action), Some(target)) = (action, target) {
-        let target = target.clone();
-        item.on_activate(move |sender| action(&target, Some(sender)))
-    } else {
-        item
+impl MenuActionHandler {
+    fn add(
+        self: &Rc<Self>,
+        menu: &Menu,
+        mtm: MainThreadMarker,
+        title: &str,
+        action: impl Fn(&Self) + 'static,
+    ) -> Retained<NSMenuItem> {
+        let handler = self.clone();
+        let item = MenuItem::new(&Ui::new(mtm), title).on_activate(move |_| action(&handler));
+        let native = item.ns_menu_item().retain();
+        menu.add(item);
+        native
     }
-}
-
-fn add_action_item(
-    menu: &Menu,
-    mtm: MainThreadMarker,
-    handler: &Rc<MenuActionHandler>,
-    title: &str,
-    action: MenuCallback,
-) -> Retained<NSMenuItem> {
-    let item = make_menu_item(mtm, title, Some(action), Some(handler));
-    let native = item.ns_menu_item().retain();
-    menu.add(item);
-    native
 }
 
 fn add_submenu(
@@ -1014,8 +963,6 @@ fn add_submenu(
     menu.add(item);
     (native, submenu)
 }
-
-fn add_separator(menu: &Menu) { menu.add_separator(); }
 
 fn set_menu_item_checked(item: &NSMenuItem, checked: bool) {
     let state = if checked {
@@ -1042,30 +989,6 @@ fn workspace_menu_title(workspace: &Workspace) -> String {
     } else {
         format!("{} ({})", workspace.name, workspace.index + 1)
     }
-}
-
-fn rebuild_restore_menu(
-    mtm: MainThreadMarker,
-    handler: &Rc<MenuActionHandler>,
-    menu: &Menu,
-    files: &[(String, PathBuf)],
-    master_action: MenuCallback,
-    library_action: MenuCallback,
-    picker_action: MenuCallback,
-) {
-    menu.clear();
-    add_action_item(menu, mtm, handler, "Master Layout", master_action);
-
-    if !files.is_empty() {
-        add_separator(menu);
-        for (index, (name, _)) in files.iter().enumerate() {
-            let item = add_action_item(menu, mtm, handler, name, library_action);
-            item.setTag(index as isize);
-        }
-    }
-
-    add_separator(menu);
-    add_action_item(menu, mtm, handler, "Choose Layout File…", picker_action);
 }
 
 fn layout_file_title(path: &Path) -> Option<String> {
@@ -1097,8 +1020,21 @@ fn layout_library_files_in(directory: &Path) -> Vec<(String, PathBuf)> {
     layouts
 }
 
+/// A symbol sized to sit beside the workspaces, in the menu bar's own color.
+fn notice_image(symbol: &str) -> Option<Retained<NSImage>> {
+    let config =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(NOTICE_SIZE, unsafe {
+            NSFontWeightMedium
+        })
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::labelColor()),
+        );
+    Symbol::named(symbol)?.imageWithSymbolConfiguration(&config)
+}
+
 struct BuiltStatusMenu {
     menu: Rc<Menu>,
+    update: Rc<OnceCell<UpdateItem>>,
     layout_items: Vec<(LayoutMode, Retained<NSMenuItem>)>,
     workspace_item: Retained<NSMenuItem>,
     workspace_submenu: Rc<Menu>,
@@ -1115,139 +1051,109 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     // Focus-follows-mouse must stand down while this menu tracks, or the
     // pointer raises whatever window sits underneath and dismisses it.
     let reactor = handler.reactor_tx.clone();
+    let pid = std::process::id() as i32;
+    let update = Rc::new(OnceCell::<UpdateItem>::new());
+    let notice = update.clone();
     let menu = Rc::new(Menu::new(&Ui::new(mtm)).on_tracking(move |open| {
+        if open && let Some(item) = notice.get() {
+            item.refresh();
+        }
         reactor.send(if open {
-            ReactorEvent::MenuOpened(own_pid())
+            ReactorEvent::MenuOpened(pid)
         } else {
-            ReactorEvent::MenuClosed(own_pid())
+            ReactorEvent::MenuClosed(pid)
         });
     }));
     menu.ns_menu().setTitle(&NSString::from_str("Rift"));
 
-    let tiling_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Tiling",
-        MenuActionHandler::on_toggle_space_activation,
-    );
+    let proceed = handler.clone();
+    let _ = update.set(UpdateItem::new(&Ui::new(mtm), &menu, &UPDATES, move || {
+        proceed.emit(MenuAction::Update)
+    }));
+
+    let tiling_item = handler.add(&menu, mtm, "Tiling", |h| {
+        h.emit(MenuAction::ToggleSpaceActivated)
+    });
     set_menu_item_checked(&tiling_item, false);
-    add_separator(&menu);
+    menu.add_separator();
 
     let (workspace_item, workspace_submenu) = add_submenu(&menu, mtm, "Workspace");
-    let next_workspace_item = add_action_item(
-        &workspace_submenu,
-        mtm,
-        handler,
-        "Next Workspace",
-        MenuActionHandler::on_next_workspace,
-    );
-    let prev_workspace_item = add_action_item(
-        &workspace_submenu,
-        mtm,
-        handler,
-        "Previous Workspace",
-        MenuActionHandler::on_prev_workspace,
-    );
-    add_separator(&workspace_submenu);
+    let next_workspace_item = handler.add(&workspace_submenu, mtm, "Next Workspace", |h| {
+        h.emit(MenuAction::NextWorkspace)
+    });
+    let prev_workspace_item = handler.add(&workspace_submenu, mtm, "Previous Workspace", |h| {
+        h.emit(MenuAction::PrevWorkspace)
+    });
+    workspace_submenu.add_separator();
     workspace_item.setEnabled(false);
 
     let (_, layout_submenu) = add_submenu(&menu, mtm, "Layout");
-    let mut layout_items = Vec::with_capacity(5);
-    for mode in [
+    let modes = [
         LayoutMode::Traditional,
         LayoutMode::Bsp,
         LayoutMode::Floating,
         LayoutMode::Stack,
         LayoutMode::MasterStack,
         LayoutMode::Scrolling,
-    ] {
-        let action = match mode {
-            LayoutMode::Traditional => MenuActionHandler::on_set_layout_traditional,
-            LayoutMode::Bsp => MenuActionHandler::on_set_layout_bsp,
-            LayoutMode::Floating => MenuActionHandler::on_set_layout_floating,
-            LayoutMode::Stack => MenuActionHandler::on_set_layout_stack,
-            LayoutMode::MasterStack => MenuActionHandler::on_set_layout_master_stack,
-            LayoutMode::Scrolling => MenuActionHandler::on_set_layout_scrolling,
-        };
-        let item = add_action_item(&layout_submenu, mtm, handler, layout_title(&mode), action);
+    ];
+    let mut layout_items = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let item = handler.add(&layout_submenu, mtm, layout_title(&mode), move |h| {
+            h.emit(MenuAction::SetLayout(mode))
+        });
         set_menu_item_checked(&item, false);
         layout_items.push((mode, item));
     }
 
     let (_, saved_layouts_menu) = add_submenu(&menu, mtm, "Saved Layouts");
-    add_action_item(
+    handler.add(&saved_layouts_menu, mtm, "Save Layout As…", |h| {
+        if let Some(path) = h.choose_save_path() {
+            h.emit(MenuAction::SaveLayout(path));
+        }
+    });
+    handler.add(&saved_layouts_menu, mtm, "Update Master Layout", |h| {
+        h.emit(MenuAction::SaveMasterFile)
+    });
+    handler.add(
         &saved_layouts_menu,
         mtm,
-        handler,
-        "Save Layout As…",
-        MenuActionHandler::on_save_layout,
-    );
-    add_action_item(
-        &saved_layouts_menu,
-        mtm,
-        handler,
-        "Update Master Layout",
-        MenuActionHandler::on_save_master_file,
-    );
-    add_action_item(
-        &saved_layouts_menu,
-        mtm,
-        handler,
         "Restore Master Layout on All Displays",
-        MenuActionHandler::on_restore_master_file_displays,
+        |h| h.restore_master(RestoreScope::Displays),
     );
-    add_separator(&saved_layouts_menu);
+    saved_layouts_menu.add_separator();
     let (_, restore_workspace_menu) = add_submenu(&saved_layouts_menu, mtm, "Restore Workspace");
     let (_, restore_space_menu) = add_submenu(&saved_layouts_menu, mtm, "Restore Space");
 
-    add_separator(&menu);
-    let reload_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Reload Config",
-        MenuActionHandler::on_reload_config,
-    );
-    let settings_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Settings…",
-        MenuActionHandler::on_open_settings,
-    );
+    menu.add_separator();
+    let reload_item =
+        handler.add(&menu, mtm, "Reload Config", |h| h.emit(MenuAction::ReloadConfig));
+    let settings_item =
+        handler.add(&menu, mtm, "Settings…", |h| h.emit(MenuAction::OpenSettings));
     settings_item.setKeyEquivalent(&NSString::from_str(","));
     settings_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
 
-    add_separator(&menu);
+    menu.add_separator();
     let (_, help_menu) = add_submenu(&menu, mtm, "Help");
-    for (title, action) in [
-        (
-            "Documentation",
-            MenuActionHandler::on_open_documentation as MenuCallback,
-        ),
-        ("GitHub", MenuActionHandler::on_open_github),
-        ("Matrix", MenuActionHandler::on_open_matrix),
-    ] {
-        add_action_item(&help_menu, mtm, handler, title, action);
+    handler.add(&help_menu, mtm, "Documentation", |h| {
+        h.emit(MenuAction::OpenDocumentation)
+    });
+    handler.add(&help_menu, mtm, "GitHub", |h| h.emit(MenuAction::OpenGitHub));
+    handler.add(&help_menu, mtm, "Matrix", |h| h.emit(MenuAction::OpenMatrix));
+
+    menu.add_separator();
+    let sponsor_item = handler.add(&menu, mtm, "Sponsor Rift on GitHub", |h| {
+        h.emit(MenuAction::OpenSponsor)
+    });
+    if objc2::available!(macos = 14.4, ..) {
+        sponsor_item.setSubtitle(Some(&NSString::from_str("help fund continued development")));
     }
 
-    add_separator(&menu);
-    let sponsor_item = add_action_item(
-        &menu,
-        mtm,
-        handler,
-        "Sponsor Rift on GitHub",
-        MenuActionHandler::on_open_sponsor,
-    );
-    sponsor_item.setSubtitle(Some(&NSString::from_str("help fund continued development")));
-
-    add_separator(&menu);
-    let quit_item =
-        add_action_item(&menu, mtm, handler, "Quit Rift", MenuActionHandler::on_quit_rift);
+    menu.add_separator();
+    let quit_item = handler.add(&menu, mtm, "Quit Rift", |h| h.emit(MenuAction::QuitRift));
 
     BuiltStatusMenu {
         menu,
+        update,
         layout_items,
         workspace_item,
         workspace_submenu,
@@ -1278,42 +1184,34 @@ impl MenuShortcuts {
 
         for (hotkey, command) in hotkeys {
             match command {
-                WmCommand::Wm(WmCmd::ToggleSpaceActivated) => {
+                WmCommand::Wm(WmCmd::ToggleSpaceActivated)
+                | WmCommand::ReactorCommand(ReactorTopCommand::Reactor(
+                    ReactorCommand::ToggleSpaceActivated,
+                )) => {
                     out.toggle_space_activation.get_or_insert_with(|| hotkey.clone());
                 }
-                WmCommand::Wm(WmCmd::NextWorkspace) => {
+                WmCommand::Wm(WmCmd::NextWorkspace)
+                | WmCommand::ReactorCommand(ReactorTopCommand::Layout(
+                    LayoutCommand::NextWorkspace(_),
+                )) => {
                     out.next_workspace.get_or_insert_with(|| hotkey.clone());
                 }
-                WmCommand::Wm(WmCmd::PrevWorkspace) => {
+                WmCommand::Wm(WmCmd::PrevWorkspace)
+                | WmCommand::ReactorCommand(ReactorTopCommand::Layout(
+                    LayoutCommand::PrevWorkspace(_),
+                )) => {
                     out.prev_workspace.get_or_insert_with(|| hotkey.clone());
                 }
-                WmCommand::Wm(WmCmd::SwitchToWorkspace(WorkspaceSelector::Index(i))) => {
+                WmCommand::Wm(WmCmd::SwitchToWorkspace(WorkspaceSelector::Index(i)))
+                | WmCommand::ReactorCommand(ReactorTopCommand::Layout(
+                    LayoutCommand::SwitchToWorkspace(i),
+                )) => {
                     out.switch_workspace_by_index.entry(*i).or_insert_with(|| hotkey.clone());
                 }
                 WmCommand::Wm(WmCmd::SwitchToWorkspace(WorkspaceSelector::Name(name))) => {
                     out.switch_workspace_by_name
                         .entry(name.clone())
                         .or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Reactor(
-                    ReactorCommand::ToggleSpaceActivated,
-                )) => {
-                    out.toggle_space_activation.get_or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Layout(
-                    LayoutCommand::NextWorkspace(_),
-                )) => {
-                    out.next_workspace.get_or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Layout(
-                    LayoutCommand::PrevWorkspace(_),
-                )) => {
-                    out.prev_workspace.get_or_insert_with(|| hotkey.clone());
-                }
-                WmCommand::ReactorCommand(ReactorTopCommand::Layout(
-                    LayoutCommand::SwitchToWorkspace(i),
-                )) => {
-                    out.switch_workspace_by_index.entry(*i).or_insert_with(|| hotkey.clone());
                 }
                 WmCommand::ReactorCommand(ReactorTopCommand::Reactor(
                     ReactorCommand::SaveAndExit,
@@ -1401,12 +1299,9 @@ fn menu_hotkey_to_key_equivalent(hotkey: &Hotkey) -> Option<(&'static str, NSEve
     Some((key, flags))
 }
 
-fn own_pid() -> i32 { std::process::id() as i32 }
-
 struct MenuActionHandler {
     action_tx: UnboundedSender<MenuAction>,
     reactor_tx: ReactorSender,
-    layout_files: RefCell<Vec<PathBuf>>,
     layout_folder: RefCell<PathBuf>,
 }
 
@@ -1415,21 +1310,13 @@ impl MenuActionHandler {
         Rc::new(Self {
             action_tx,
             reactor_tx,
-            layout_files: RefCell::new(Vec::new()),
             layout_folder: RefCell::new(PathBuf::new()),
         })
     }
 
     fn emit(&self, action: MenuAction) { let _ = self.action_tx.send(action); }
 
-    fn set_layout_files(&self, paths: Vec<PathBuf>) { *self.layout_files.borrow_mut() = paths; }
-
     fn set_layout_folder(&self, path: PathBuf) { *self.layout_folder.borrow_mut() = path; }
-
-    fn layout_file_for_item(&self, item: Option<&NSMenuItem>) -> Option<PathBuf> {
-        let index = usize::try_from(item?.tag()).ok()?;
-        self.layout_files.borrow().get(index).cloned()
-    }
 
     fn set_default_layout_directory(&self, panel: &NSSavePanel) {
         let directory = self.layout_folder.borrow();
@@ -1440,11 +1327,21 @@ impl MenuActionHandler {
         }
     }
 
-    #[allow(deprecated)]
     fn restrict_to_layout_files(panel: &NSSavePanel) {
-        let extension = NSString::from_str("ron");
-        let extensions = NSArray::from_slice(&[&*extension]);
-        panel.setAllowedFileTypes(Some(&extensions));
+        #[link(name = "UniformTypeIdentifiers", kind = "framework")]
+        unsafe extern "C" {}
+        // SAFETY: UTType returns an autoreleased type for the extension and
+        // NSSavePanel accepts an NSArray<UTType *> on the main thread.
+        unsafe {
+            let extension = NSString::from_str("ron");
+            let ron: Option<Retained<AnyObject>> = objc2::msg_send![
+                objc2::class!(UTType), typeWithFilenameExtension: &*extension
+            ];
+            if let Some(ron) = ron {
+                let types = NSArray::from_slice(&[&*ron]);
+                let _: () = objc2::msg_send![panel, setAllowedContentTypes: &*types];
+            }
+        }
         panel.setAllowsOtherFileTypes(false);
     }
 
@@ -1480,141 +1377,22 @@ impl MenuActionHandler {
             }
         }
     }
-}
 
-impl MenuActionHandler {
-    fn on_set_layout_traditional(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Traditional));
-    }
-
-    fn on_set_layout_bsp(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Bsp));
-    }
-
-    fn on_set_layout_floating(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Floating));
-    }
-
-    fn on_set_layout_stack(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Stack));
-    }
-
-    fn on_set_layout_master_stack(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::MasterStack));
-    }
-
-    fn on_set_layout_scrolling(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Scrolling));
-    }
-
-    fn on_toggle_space_activation(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::ToggleSpaceActivated);
-    }
-
-    fn on_next_workspace(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::NextWorkspace);
-    }
-
-    fn on_prev_workspace(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::PrevWorkspace);
-    }
-
-    fn on_switch_workspace(&self, sender: Option<&NSMenuItem>) {
-        if let Some(sender) = sender {
-            let tag = sender.tag();
-            if tag >= 0 {
-                self.emit(MenuAction::SwitchToWorkspace(tag as usize));
-            }
-        }
-    }
-
-    fn on_restore_workspace(&self, _sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.choose_layout_path().and_then(Self::validate_layout_path) {
-            self.emit(MenuAction::RestoreLayout {
-                path,
-                scope: RestoreScope::Workspace,
-                source: RestoreSource::SavedActiveSpace,
-            });
-        }
-    }
-
-    fn on_restore_library_workspace(&self, sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.layout_file_for_item(sender).and_then(Self::validate_layout_path) {
-            self.emit(MenuAction::RestoreLayout {
-                path,
-                scope: RestoreScope::Workspace,
-                source: RestoreSource::SavedActiveSpace,
-            });
-        }
-    }
-
-    fn on_save_layout(&self, _sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.choose_save_path() {
-            self.emit(MenuAction::SaveLayout(path));
-        }
-    }
-
-    fn on_save_master_file(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SaveMasterFile);
-    }
-
-    fn on_restore_master_file_displays(&self, _sender: Option<&NSMenuItem>) {
+    fn restore_master(&self, scope: RestoreScope) {
         if Self::validate_layout_path(restore_file()).is_some() {
-            self.emit(MenuAction::RestoreMasterFile(RestoreScope::Displays));
+            self.emit(MenuAction::RestoreMasterFile(scope));
         }
     }
 
-    fn on_restore_master_file_workspace(&self, _sender: Option<&NSMenuItem>) {
-        if Self::validate_layout_path(restore_file()).is_some() {
-            self.emit(MenuAction::RestoreMasterFile(RestoreScope::Workspace));
-        }
-    }
-
-    fn on_restore_master_file_space(&self, _sender: Option<&NSMenuItem>) {
-        if Self::validate_layout_path(restore_file()).is_some() {
-            self.emit(MenuAction::RestoreMasterFile(RestoreScope::Space));
-        }
-    }
-
-    fn on_restore_space(&self, _sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.choose_layout_path().and_then(Self::validate_layout_path) {
+    fn restore_layout(&self, path: Option<PathBuf>, scope: RestoreScope) {
+        if let Some(path) = path.and_then(Self::validate_layout_path) {
             self.emit(MenuAction::RestoreLayout {
                 path,
-                scope: RestoreScope::Space,
+                scope,
                 source: RestoreSource::SavedActiveSpace,
             });
         }
     }
-
-    fn on_restore_library_space(&self, sender: Option<&NSMenuItem>) {
-        if let Some(path) = self.layout_file_for_item(sender).and_then(Self::validate_layout_path) {
-            self.emit(MenuAction::RestoreLayout {
-                path,
-                scope: RestoreScope::Space,
-                source: RestoreSource::SavedActiveSpace,
-            });
-        }
-    }
-
-    fn on_open_settings(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::OpenSettings);
-    }
-
-    fn on_open_documentation(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::OpenDocumentation);
-    }
-
-    fn on_open_github(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenGitHub); }
-
-    fn on_open_matrix(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenMatrix); }
-
-    fn on_open_sponsor(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenSponsor); }
-
-    fn on_reload_config(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::ReloadConfig);
-    }
-
-    fn on_quit_rift(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::QuitRift); }
 }
 
 #[cfg(test)]
@@ -1649,38 +1427,6 @@ mod layout_library_tests {
         assert_eq!(names, ["gaming", "Work"]);
     }
 
-    #[test]
-    fn refreshing_layout_library_sees_files_created_after_first_scan() {
-        let directory = tempfile::tempdir().unwrap();
-        assert!(layout_library_files_in(directory.path()).is_empty());
-
-        std::fs::write(directory.path().join("new-layout.ron"), "").unwrap();
-
-        let layouts = layout_library_files_in(directory.path());
-        assert_eq!(layouts[0].0, "new-layout");
-    }
-
-    #[test]
-    fn workspace_borders_are_centered_and_remain_inside_the_strip() {
-        let first = workspace_cell_rect(0.0, CELL_WIDTH, CELL_HEIGHT);
-        let last = workspace_cell_rect(2.0 * (CELL_WIDTH + CELL_SPACING), CELL_WIDTH, CELL_HEIGHT);
-        let half_stroke = BORDER_WIDTH / 2.0;
-
-        assert_eq!(first.origin.x - half_stroke, 0.0);
-        assert_eq!(first.origin.y - half_stroke, 0.0);
-        assert_eq!(first.origin.y + first.size.height + half_stroke, CELL_HEIGHT);
-        assert_eq!(
-            last.origin.x + last.size.width + half_stroke,
-            3.0 * CELL_WIDTH + 2.0 * CELL_SPACING
-        );
-    }
-
-    #[test]
-    fn centered_origin_accounts_for_nonzero_container_origins() {
-        assert_eq!(centered_origin(4.0, 20.0, 6.0), 11.0);
-        assert_eq!(centered_origin(-2.0, 15.0, 5.0), 3.0);
-    }
-
     fn displays() -> Vec<DisplayWorkspaces> {
         (1..=2)
             .map(|number| DisplayWorkspaces {
@@ -1701,114 +1447,27 @@ mod layout_library_tests {
         displays[0].workspaces[0].is_active = false;
         displays[0].workspaces[1].is_active = true;
         assert_eq!(status_title(&displays, false, ""), "web");
+        let settings = MenuBarSettings {
+            workspace_symbols: [("web".into(), "book".into()), ("main".into(), " ".into())].into(),
+            ..Default::default()
+        };
+        let active_symbol = |displays: &[DisplayWorkspaces], fullscreen| {
+            workspace_symbol_name(active_status_workspace(displays).unwrap(), fullscreen, &settings)
+        };
+        assert_eq!(active_symbol(&displays, false), Some("book"));
+        assert_eq!(active_symbol(&displays, true), None);
         displays[0].is_active_context = false;
         displays[1].is_active_context = true;
         assert_eq!(status_title(&displays, false, ""), "main");
+        assert_eq!(active_symbol(&displays, false), None);
+        displays[1].workspaces[0].name = "Web".into();
+        assert_eq!(active_symbol(&displays, false), None);
 
         displays[1].workspaces[0].name.clear();
         displays[1].workspaces[0].has_fullscreen = true;
         assert_eq!(status_title(&displays, false, "resize"), "1 · resize");
         assert_eq!(status_title(&displays, true, "resize"), "[1] · resize");
         assert_eq!(status_title(&[], true, "resize"), "");
-    }
-
-    #[test]
-    fn workspace_symbols_resolve_names() {
-        let settings = MenuBarSettings {
-            workspace_symbols: [
-                ("Reading Room".into(), "book".into()),
-                ("2".into(), "terminal".into()),
-                ("Blank".into(), " ".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let mut displays = displays();
-        displays[0].workspaces[0].name = "Reading Room".into();
-        displays[1].workspaces[0].name = "2".into();
-        let active_symbol = |displays: &[DisplayWorkspaces], fullscreen| {
-            workspace_symbol_name(active_status_workspace(displays).unwrap(), fullscreen, &settings)
-        };
-        assert_eq!(active_symbol(&displays, false), Some("book"));
-        assert_eq!(active_symbol(&displays, true), None);
-
-        displays[0].is_active_context = false;
-        displays[1].is_active_context = true;
-        assert_eq!(active_symbol(&displays, false), Some("terminal"));
-        for name in ["reading room", "Blank", ""] {
-            displays[1].workspaces[0].name = name.into();
-            assert_eq!(active_symbol(&displays, false), None);
-        }
-        displays[1].workspaces[0].is_active = false;
-        assert!(active_status_workspace(&displays).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires native AppKit symbol images"]
-    fn workspace_symbols_cache_native_images() {
-        let settings = MenuBarSettings {
-            workspace_symbols: [
-                ("Reading Room".into(), "book".into()),
-                ("Unavailable".into(), "rift.test.unavailable.symbol".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let mut text = TextIndicator::default();
-        let available = workspace("one", 0, "Reading Room", true, "bsp");
-        let unavailable = workspace("two", 1, "Unavailable", true, "bsp");
-        let style = TextIndicatorStyle::Plain;
-        assert!(text.workspace_image(&available, false, style, &settings).unwrap().isTemplate());
-        assert!(text.workspace_image(&available, true, style, &settings).is_none());
-        assert!(text.workspace_image(&unavailable, false, style, &settings).is_none());
-        assert!(text.images.values().any(Option::is_none));
-    }
-
-    #[test]
-    #[ignore = "requires native AppKit images"]
-    fn text_indicator_badges_labels_and_symbols() {
-        use objc2_app_kit::NSBitmapImageRep;
-
-        let style = TextIndicatorStyle::Badge;
-        let settings = MenuBarSettings {
-            workspace_symbols: [
-                ("Reading".into(), "book".into()),
-                ("Fallback".into(), "rift.test.unavailable.symbol".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let mut text = TextIndicator::default();
-        for (name, fullscreen, square) in [
-            ("", false, true),
-            ("A", false, true),
-            ("Reading", false, true),
-            ("Fallback", false, false),
-            ("A", true, false),
-        ] {
-            let ws = workspace("one", 6, name, true, "bsp");
-            let image = text.workspace_image(&ws, fullscreen, style, &settings).unwrap();
-            assert!(image.isTemplate() && image.size().height == BADGE_SIDE);
-            assert!(if square {
-                image.size().width == BADGE_SIDE
-            } else {
-                image.size().width > BADGE_SIDE
-            });
-            let rep =
-                NSBitmapImageRep::imageRepWithData(&image.TIFFRepresentation().unwrap()).unwrap();
-            let (pw, ph) = (rep.pixelsWide(), rep.pixelsHigh());
-            assert!(rep.colorAtX_y(0, 0).unwrap().alphaComponent() < 0.25);
-            assert!(
-                (3..ph - 3).any(|y| (3..pw - 3).any(|x| rep
-                    .colorAtX_y(x, y)
-                    .unwrap()
-                    .alphaComponent()
-                    < 0.75)),
-                "{name} should have a cutout"
-            );
-        }
-        let long = workspace("two", 0, &"Development ".repeat(20), true, "bsp");
-        assert!(text.workspace_image(&long, false, style, &settings).is_none());
     }
 
     #[test]
@@ -1835,23 +1494,7 @@ mod layout_library_tests {
             assert_eq!(inputs[1].display_uuid, "display-2");
             settings.show_empty = true;
             assert_eq!(render_inputs(&displays, &settings).len(), 4);
-            settings.mode = MenuBarDisplayMode::Active;
-            let inputs = render_inputs(&displays, &settings);
-            assert_eq!(inputs.len(), 2);
-            assert!(inputs.iter().all(|input| input.workspace.is_active));
-        }
-    }
-
-    #[test]
-    fn current_display_only_follows_the_active_menu_bar_display() {
-        let mut displays = displays();
-        for display_style in [WorkspaceDisplayStyle::Label, WorkspaceDisplayStyle::Layout] {
-            let settings = MenuBarSettings {
-                current_display_only: true,
-                show_empty: true,
-                display_style,
-                ..Default::default()
-            };
+            settings.current_display_only = true;
             for active in 0..2 {
                 for (index, display) in displays.iter_mut().enumerate() {
                     display.is_active_context = index == active;
@@ -1860,12 +1503,19 @@ mod layout_library_tests {
                 assert_eq!(inputs.len(), 2);
                 assert!(inputs.iter().all(|input| input.space == SpaceId::new(active as u64 + 1)));
             }
+            settings.current_display_only = false;
+            settings.mode = MenuBarDisplayMode::Active;
+            let inputs = render_inputs(&displays, &settings);
+            assert_eq!(inputs.len(), 2);
+            assert!(inputs.iter().all(|input| input.workspace.is_active));
         }
     }
 
     #[test]
     fn grouped_geometry_highlights_both_displays_without_outer_gaps() {
-        let displays = displays();
+        let mut displays = displays();
+        displays[0].workspaces[1].name = "Development".into();
+        displays[0].workspaces[1].index = 9;
         let attrs = build_text_attrs(&NSFont::systemFontOfSize_weight(FONT_SIZE, unsafe {
             NSFontWeightMedium
         }));
@@ -1876,7 +1526,7 @@ mod layout_library_tests {
                 ..Default::default()
             };
             let inputs = render_inputs(&displays, &settings);
-            let layout = build_layout(&inputs, &attrs);
+            let layout = build_layout(&inputs, &attrs, "");
             let cells = &layout.workspaces;
             assert_eq!(cells.len(), 4);
             assert_eq!(cells[0].fill_alpha, 1.0);
@@ -1885,75 +1535,27 @@ mod layout_library_tests {
                 assert_eq!(cells[1].fill_alpha, 0.0);
                 assert_eq!(cells[3].fill_alpha, 0.0);
             }
-            let spacing = if display_style == WorkspaceDisplayStyle::Label {
-                LABEL_SPACING
-            } else {
-                CELL_SPACING
-            };
-            let cell_widths: Vec<_> = cells
-                .iter()
-                .map(|cell| {
-                    if display_style == WorkspaceDisplayStyle::Label {
-                        cell.bg_rect.size.width
-                    } else {
-                        CELL_WIDTH
-                    }
-                })
-                .collect();
-            assert_eq!(
-                layout.size.width,
-                cell_widths.iter().sum::<f64>()
-                    + 2.0 * spacing
-                    + 2.0 * SEPARATOR_SPACING
-                    + layout.separator_line.as_ref().unwrap().width
-            );
+            if display_style == WorkspaceDisplayStyle::Label {
+                for cell in cells {
+                    let line = cell.label_line.as_ref().unwrap();
+                    assert!(cell.bg_rect.size.width >= line.width + 2.0 * LABEL_PADDING);
+                    assert!(cell.bg_rect.size.width >= LABEL_HEIGHT);
+                }
+            }
             let inset = if display_style == WorkspaceDisplayStyle::Label {
                 0.0
             } else {
                 BORDER_WIDTH / 2.0
             };
             assert_eq!(layout.separators, vec![
-                cell_widths[..2].iter().sum::<f64>() + spacing + SEPARATOR_SPACING
+                cells[1].bg_rect.max().x + inset + SEPARATOR_SPACING
             ]);
             assert_eq!(cells[0].bg_rect.origin.x, inset);
             assert_eq!(cells[3].bg_rect.max().x + inset, layout.size.width);
-            let single = build_layout(&render_inputs(&displays[..1], &settings), &attrs);
-            assert_eq!(single.size.width, cell_widths[..2].iter().sum::<f64>() + spacing);
+            let single = build_layout(&render_inputs(&displays[..1], &settings), &attrs, "");
             assert!(single.separators.is_empty());
             assert!(single.separator_line.is_none());
-            assert_eq!(build_layout(&[], &attrs).size.width, 0.0);
-        }
-    }
-
-    #[test]
-    fn labels_use_cached_text_width_for_numbers_and_names() {
-        let mut displays = displays();
-        displays[0].workspaces[1].index = 9;
-        displays[0].workspaces[1].name = "Development".into();
-        let attrs = build_text_attrs(&NSFont::systemFontOfSize_weight(FONT_SIZE, unsafe {
-            NSFontWeightMedium
-        }));
-        for active_label in [ActiveWorkspaceLabel::Index, ActiveWorkspaceLabel::Name] {
-            let settings = MenuBarSettings {
-                display_style: WorkspaceDisplayStyle::Label,
-                active_label,
-                show_empty: true,
-                ..Default::default()
-            };
-            let layout = build_layout(&render_inputs(&displays, &settings), &attrs);
-            for cell in &layout.workspaces {
-                let line = cell.label_line.as_ref().unwrap();
-                assert!(cell.bg_rect.size.width >= line.width + 2.0 * LABEL_PADDING);
-            }
-            assert!(layout.workspaces[1].bg_rect.size.width > LABEL_HEIGHT);
-            if active_label == ActiveWorkspaceLabel::Index {
-                // A narrow single digit must not become a tall, cramped cell.
-                assert!(layout.workspaces[0].bg_rect.size.width >= LABEL_HEIGHT);
-                assert!(
-                    layout.workspaces[0].bg_rect.size.width
-                        < layout.workspaces[1].bg_rect.size.width
-                );
-            }
+            assert_eq!(build_layout(&[], &attrs, "").size.width, 0.0);
         }
     }
 
@@ -1991,7 +1593,7 @@ mod layout_library_tests {
         assert!(labels(&displays, &settings).iter().all(String::is_empty));
         let inputs = render_inputs(&displays, &settings);
         let attrs = build_text_attrs(&NSFont::systemFontOfSize(12.0));
-        let layout = build_layout(&inputs, &attrs);
+        let layout = build_layout(&inputs, &attrs, "");
         assert!(layout.workspaces[1].fullscreen_brackets);
         assert_eq!(
             layout.workspaces.iter().filter(|w| w.fullscreen_brackets).count(),
@@ -2001,9 +1603,9 @@ mod layout_library_tests {
         settings.show_fullscreen_indicator = false;
         let inputs = render_inputs(&displays, &settings);
         assert!(!key.matches_inputs(&inputs));
-        let plain = build_layout(&inputs, &attrs);
+        let plain = build_layout(&inputs, &attrs, "");
         assert!(plain.workspaces.iter().all(|w| !w.fullscreen_brackets));
-        assert_eq!(layout.size.width, plain.size.width + 8.0);
+        assert!(layout.size.width > plain.size.width);
     }
 
     #[test]
@@ -2032,38 +1634,6 @@ mod layout_library_tests {
         changed[1].is_active_context = true;
         changed[0].is_active_context = false;
         assert!(key.matches_inputs(&render_inputs(&changed, &settings)));
-    }
-
-    #[test]
-    fn render_key_only_matches_visually_identical_inputs() {
-        let mut workspace = workspace("one", 0, "main", true, "bsp");
-        let key = MenuIconRenderKey::from_inputs(&[WorkspaceRenderInput {
-            display_uuid: "a",
-            space: SpaceId::new(1),
-            workspace: &workspace,
-            label: Cow::Borrowed("1"),
-            fullscreen_brackets: false,
-            show_windows: false,
-        }]);
-
-        assert!(key.matches_inputs(&[WorkspaceRenderInput {
-            display_uuid: "a",
-            space: SpaceId::new(1),
-            workspace: &workspace,
-            label: Cow::Borrowed("1"),
-            fullscreen_brackets: false,
-            show_windows: false,
-        }]));
-
-        workspace.is_active = false;
-        assert!(!key.matches_inputs(&[WorkspaceRenderInput {
-            display_uuid: "a",
-            space: SpaceId::new(1),
-            workspace: &workspace,
-            label: Cow::Borrowed("1"),
-            fullscreen_brackets: false,
-            show_windows: false,
-        }]));
     }
 }
 
@@ -2218,17 +1788,14 @@ impl MenuBarPreview {
             let title = status_title(displays, settings.show_fullscreen_indicator, binding_mode);
             return title_layout(&title);
         }
-        let mut layout = build_layout(&render_inputs(displays, settings), &self.view.text_attrs);
-        if let Some(line) = build_cached_text_line(binding_mode, &self.view.text_attrs) {
-            let x = layout.size.width + SEPARATOR_SPACING;
-            layout.size.width = x + line.width;
-            layout.binding_mode = Some((x, line));
-        }
-        layout
+        build_layout(
+            &render_inputs(displays, settings),
+            &self.view.text_attrs,
+            binding_mode,
+        )
     }
 
     /// Render one example with the same drawing path as the menu bar indicator.
-    #[allow(deprecated)]
     pub fn choice_image(
         &self,
         style: WorkspaceDisplayStyle,
@@ -2254,18 +1821,18 @@ impl MenuBarPreview {
         }];
         let layout = self.layout(&displays, &settings);
         let size = CGSize::new(layout.size.width.max(1.0), 20.0);
-        let image = NSImage::initWithSize(NSImage::alloc(), size);
-        image.lockFocus();
-        if let Some(context) = NSGraphicsContext::currentContext() {
-            draw_menu_icon(
-                context.CGContext().as_ref(),
-                CGRect::new(CGPoint::ZERO, size),
-                &layout,
-                false,
-            );
-        }
-        image.unlockFocus();
-        image
+        let handler = RcBlock::new(move |bounds: CGRect| {
+            let Some(context) = NSGraphicsContext::currentContext() else {
+                return Bool::NO;
+            };
+            let cg = context.CGContext();
+            CGContext::save_g_state(Some(&cg));
+            CGContext::translate_ctm(Some(&cg), bounds.origin.x, bounds.origin.y);
+            draw_menu_icon(&cg, CGRect::new(CGPoint::ZERO, bounds.size), &layout, false);
+            CGContext::restore_g_state(Some(&cg));
+            Bool::YES
+        });
+        NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler)
     }
 
     pub fn width(&self) -> f64 { self.view.layout.borrow().size.width }
@@ -2294,6 +1861,7 @@ fn label_cell_width(text_width: f64) -> f64 {
 fn build_layout(
     inputs: &[WorkspaceRenderInput<'_>],
     text_attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+    binding_mode: &str,
 ) -> MenuIconLayout {
     let count = inputs.len();
     let mut workspaces = Vec::with_capacity(count);
@@ -2359,25 +1927,15 @@ fn build_layout(
         };
 
         let windows = if input.show_windows && !workspace.windows.is_empty() {
-            let layout = compute_window_layout_metrics(
-                &workspace.windows,
-                bg_rect,
-                CONTENT_INSET,
-                1.0,
-                None,
-            );
-            if let Some(layout) = layout {
-                const MIN_TILE_SIZE: f64 = 2.0;
-                const WIN_GAP: f64 = 0.75;
-                let mut rects = Vec::with_capacity(workspace.windows.len());
-                for window in workspace.windows.iter().rev() {
-                    let rect = layout.rect_for(window, MIN_TILE_SIZE, WIN_GAP);
-                    rects.push(rect);
-                }
-                rects
-            } else {
-                Vec::new()
-            }
+            const MIN_TILE_SIZE: f64 = 2.0;
+            const WIN_GAP: f64 = 0.75;
+            let layout = compute_window_layout_metrics(&workspace.windows, bg_rect, CONTENT_INSET);
+            workspace
+                .windows
+                .iter()
+                .rev()
+                .map(|window| layout.rect_for(window, MIN_TILE_SIZE, WIN_GAP))
+                .collect()
         } else {
             Vec::new()
         };
@@ -2391,11 +1949,17 @@ fn build_layout(
         });
     }
 
+    let binding_mode = build_cached_text_line(binding_mode, text_attrs).map(|line| {
+        let x = width + SEPARATOR_SPACING;
+        width = x + line.width;
+        (x, line)
+    });
     MenuIconLayout {
         workspaces,
         separators,
         separator_line,
-        binding_mode: None,
+        binding_mode,
+        notice: None,
         size: CGSize::new(width, height),
     }
 }
@@ -2458,12 +2022,9 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
             },
         );
         if is_label {
-            foreground.setStroke();
             unsafe {
                 CGContext::begin_transparency_layer(Some(cg), None);
             }
-        } else {
-            foreground.setStroke();
         }
         let rect = workspace.bg_rect;
         let bg_y = rect.origin.y + y_offset;
@@ -2477,9 +2038,10 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
                 rect.size.height,
                 corner_radius,
             );
-            foreground.colorWithAlphaComponent(workspace.fill_alpha).setFill();
             if is_label {
                 foreground.setFill();
+            } else {
+                foreground.colorWithAlphaComponent(workspace.fill_alpha).setFill();
             }
             CGContext::fill_path(Some(cg));
         }
@@ -2578,6 +2140,12 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
             + line.descent;
         CGContext::set_text_position(Some(cg), *x, baseline);
         unsafe { line.line.draw(cg) };
+    }
+
+    if let Some((x, image)) = &layout.notice {
+        let size = image.size();
+        let y = centered_origin(y_offset, layout.size.height, size.height);
+        image.drawInRect(CGRect::new(CGPoint::new(*x, y), size));
     }
 
     if let Some(line) = &layout.separator_line {

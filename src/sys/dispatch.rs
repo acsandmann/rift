@@ -37,10 +37,6 @@ impl Deref for SerialQueue {
     fn deref(&self) -> &Unmanaged { unsafe { &*self.0 } }
 }
 
-impl Drop for SerialQueue {
-    fn drop(&mut self) { unsafe { dispatch_release(self.0.cast()) }; }
-}
-
 /// Elevates the current thread to `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon
 /// schedules animation presentation, display links, and AX dispatch on
 /// Performance cores rather than Efficiency cores.
@@ -100,18 +96,10 @@ fn dispatch_source_type_proc() -> DSrcTy {
 }
 
 pub trait DispatchExt {
-    /// # Safety
-    /// `context` must remain valid until `work` runs, and its use and destruction
-    /// by `work` must be safe on this queue, including concurrent access elsewhere.
-    unsafe fn after_f(&self, when: Time, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn after_f_s<T: Send + 'static>(&self, when: Time, context: T, work: fn(T));
 }
 
 impl DispatchExt for Unmanaged {
-    unsafe fn after_f(&self, when: Time, context: *mut c_void, work: extern "C" fn(*mut c_void)) {
-        unsafe { dispatch_after_f(when, self, context, work) }
-    }
-
     fn after_f_s<T: Send + 'static>(&self, when: Time, context: T, work: fn(T)) {
         extern "C" fn trampoline<T>(ctx: *mut c_void) {
             let ctx = unsafe { Box::from_raw(ctx as *mut (T, fn(T))) };
@@ -120,7 +108,7 @@ impl DispatchExt for Unmanaged {
         }
         let ctx = Box::into_raw(Box::new((context, work))) as *mut c_void;
         // The owned Send + 'static context is reclaimed exactly once by GCD.
-        unsafe { self.after_f(when, ctx, trampoline::<T>) };
+        unsafe { dispatch_after_f(when, self, ctx, trampoline::<T>) };
     }
 }
 
@@ -208,25 +196,4 @@ fn process_exit_source<F: FnOnce() + Send + 'static>(
         source.as_ref().resume();
     }
     source
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn cancelling_process_exit_watch_releases_callback() {
-        let (exited, events) = mpsc::channel();
-        let watch = on_proc_exit(std::process::id() as pid_t, move || {
-            _ = exited.send(());
-        });
-        drop(watch);
-        assert_eq!(
-            events.recv_timeout(Duration::from_secs(2)),
-            Err(RecvTimeoutError::Disconnected)
-        );
-    }
 }

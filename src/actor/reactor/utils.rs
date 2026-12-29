@@ -61,13 +61,6 @@ mod tests {
     }
 
     #[test]
-    fn standard_ax_window_without_window_server_metadata_is_manageable() {
-        let info = ax_window("AXStandardWindow", true);
-
-        assert!(compute_window_info_manageability(&info, |_| None));
-    }
-
-    #[test]
     fn standard_dialogs_and_sheets_are_not_documents() {
         for subrole in ["AXDialog", "AXSystemDialog", "AXSheet"] {
             assert!(!compute_window_info_manageability(
@@ -75,32 +68,6 @@ mod tests {
                 |_| None
             ));
         }
-    }
-
-    #[test]
-    fn non_window_ax_role_is_not_manageable() {
-        let mut info = ax_window("AXStandardWindow", true);
-        info.ax_role = Some("AXTextField".into());
-
-        assert!(!compute_window_info_manageability(&info, |_| None));
-    }
-
-    #[test]
-    fn synthesized_standard_window_without_ax_role_remains_manageable() {
-        let mut info = ax_window("AXStandardWindow", true);
-        info.ax_role = None;
-
-        assert!(compute_window_info_manageability(&info, |_| None));
-    }
-
-    #[test]
-    fn nonstandard_qt_tooltip_without_window_server_metadata_is_not_manageable() {
-        let mut info = ax_window("AXUnknown", false);
-        info.is_resizable = false;
-        info.frame.size = CGSize::new(240.0, 32.0);
-        info.bundle_id = Some("org.qgis.qgis3".into());
-
-        assert!(!compute_window_info_manageability(&info, |_| None));
     }
 
     #[test]

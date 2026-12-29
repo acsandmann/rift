@@ -198,9 +198,9 @@ impl Inspector {
             let shared = VStack::new(&ui)
                 .spacing(0.0)
                 .push(View::new(&ui).content(position, Insets {
-                    top: 10.0,
+                    top: 11.0,
                     left: 12.0,
-                    bottom: 10.0,
+                    bottom: 11.0,
                     right: 12.0,
                 }))
                 .push(inset_divider(&ui))

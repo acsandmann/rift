@@ -12,6 +12,10 @@ use crate::ui::mission_control::{
 
 #[derive(Debug)]
 pub enum Event {
+    /// A swipe's session, whether it opens Overview, and its live motion.
+    GestureBegin(u64, bool, super::gesture::Control),
+    /// The final sample and whether the swipe was cancelled.
+    GestureEnd(super::gesture::OverviewMotion, bool),
     Snapshot {
         generation: u64,
         moved: Option<super::app::WindowId>,
@@ -166,16 +170,8 @@ fn merge_motion(event: &mut Event, next: Event) -> Result<(), Event> {
                 point: next_point,
                 delta: next_delta,
             }),
-        ) if *point == next_point
-            && (delta.y.abs() >= delta.x.abs()) == (next_delta.y.abs() >= next_delta.x.abs())
-            && delta.x * next_delta.x >= 0.0
-            && delta.y * next_delta.y >= 0.0 =>
-        {
-            delta.x += next_delta.x;
-            delta.y += next_delta.y;
-            Ok(())
-        }
-        (
+        )
+        | (
             Event::Input(Input::Zoom { point, delta }),
             Event::Input(Input::Zoom {
                 point: next_point,
@@ -206,10 +202,6 @@ fn merge_motion(event: &mut Event, next: Event) -> Result<(), Event> {
 
 pub type Sender = actor::Sender<Event>;
 pub type Receiver = actor::Receiver<Event>;
-
-pub fn channel_if_enabled(settings: &MissionControlSettings) -> Option<(Sender, Receiver)> {
-    settings.enabled.then(actor::channel)
-}
 
 pub struct MissionControlActor {
     settings: MissionControlSettings,
@@ -262,36 +254,29 @@ impl MissionControlActor {
     }
 
     pub async fn run(mut self) {
-        let mut pending_event = None;
-        loop {
-            tokio::select! {
-                event = async {
-                    if pending_event.is_some() { pending_event.take() } else { self.rx.recv().await }
-                } => {
-                    let Some((span, mut event)) = event else { break };
-                    if matches!(event, Event::RefreshCurrentWorkspace | Event::Input(Input::Scroll { .. } | Input::Zoom { .. } | Input::Magnify { .. } | Input::Move(_) | Input::PointerDrag(_) | Input::Pan(_)))
-                        || matches!(&event, Event::Input(input) if input.navigation().is_some())
-                    {
-                        for _ in 0..32 {
-                            let Ok((next_span, next)) = self.rx.try_recv() else { break };
-                            // Tab still wraps when directional movement stops at the edges.
-                            if self.settings.prevent_wrapping
-                                && (matches!(event, Event::Input(Input::Cycle(_)))
-                                    || matches!(next, Event::Input(Input::Cycle(_))))
-                            {
-                                pending_event = Some((next_span, next));
-                                break;
-                            }
-                            if let Err(next) = merge_motion(&mut event, next) {
-                                pending_event = Some((next_span, next));
-                                break;
-                            }
-                        }
-                    }
-                    let _guard = span.enter();
-                    objc2::rc::autoreleasepool(|_| self.handle(event));
-                    if !self.settings.enabled { break; }
+        let mut pending = None;
+        while let Some((span, event)) =
+            actor::recv_coalesced(&mut self.rx, &mut pending, |(_, cur), (ns, next)| {
+                // Tab still wraps when directional movement stops at the edges.
+                if self.settings.prevent_wrapping
+                    && (matches!(cur, Event::Input(Input::Cycle(_)))
+                        || matches!(next, Event::Input(Input::Cycle(_))))
+                {
+                    return Err((ns, next));
                 }
+                merge_motion(cur, next).map_err(|next| (ns, next))
+            })
+            .await
+        {
+            let _guard = span.enter();
+            // Keep input captured while allowing an upward swipe to reverse an exit.
+            let exiting = self.activation_stamp().is_some();
+            objc2::rc::autoreleasepool(|_| self.handle(event));
+            if self.activation_stamp().is_some() != exiting {
+                self.input_tx.send(super::input::Request::SetMissionControlExiting(!exiting));
+            }
+            if !self.settings.enabled {
+                break;
             }
         }
         self.close();
@@ -310,6 +295,42 @@ impl MissionControlActor {
         self.input_tx
             .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
         self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(Vec::new()));
+    }
+
+    fn activation_stamp(&self) -> Option<std::time::Instant> {
+        self.session.as_ref().and_then(OverviewSession::activation_stamp)
+    }
+
+    fn open(&mut self, gesture: Option<(u64, super::gesture::Control)>) {
+        let previews = self.settings.window_previews;
+        if previews && !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess();
+            // Cancel a pending release-to-activate opener when no session was opened.
+            self.input_tx
+                .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
+            return;
+        }
+        if previews {
+            let _ = cgs::screencapture::preview::PreviewCompositor::prepare();
+        }
+        self.backgrounds.sync(self.mtm, &self.tx);
+        self.session = OverviewSession::new(
+            &self.reactor,
+            self.mtm,
+            &self.settings,
+            self.shared,
+            &mut self.backgrounds,
+        );
+        let mut bounds = Vec::new();
+        if let Some(session) = &mut self.session {
+            session.start_previews(previews, self.tx.clone(), self.cache.as_mut(), gesture);
+            bounds = session.input_bounds();
+        }
+        self.input_tx.send(super::input::Request::SetMissionControlActive(
+            self.session.is_some(),
+            bounds.clone(),
+        ));
+        self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(bounds));
     }
 
     fn handle(&mut self, event: Event) {
@@ -333,11 +354,12 @@ impl MissionControlActor {
                 if let Some(session) = &mut self.session {
                     self.backgrounds.sync(self.mtm, &self.tx);
                     session.refresh(&displays, &workspaces, moved, &mut self.backgrounds);
+                    let bounds = session.input_bounds();
                     self.stack_line_tx
-                        .send(super::stack_line::Event::OverviewBounds(session.input_bounds()));
+                        .send(super::stack_line::Event::OverviewBounds(bounds.clone()));
                     self.input_tx.send(super::input::Request::SetMissionControlActive(
                         !session.is_empty(),
-                        session.input_bounds(),
+                        bounds,
                     ));
                 }
                 if self.session.as_ref().is_some_and(OverviewSession::is_empty) {
@@ -386,6 +408,21 @@ impl MissionControlActor {
                 tracing::debug!(?window, changed, "Overview drop completed");
                 self.request_refresh(Some(window));
             }
+            Event::GestureBegin(session, opening, control) => {
+                if let Some(view) = &mut self.session {
+                    view.begin_gesture(session, opening, control);
+                } else if opening && self.settings.enabled {
+                    self.open(Some((session, control)));
+                }
+            }
+            Event::GestureEnd(sample, cancelled) => {
+                let threshold = self.settings.gestures.commit_threshold;
+                if let Some(view) = &mut self.session
+                    && view.end_gesture(sample, cancelled, threshold)
+                {
+                    self.close();
+                }
+            }
             Event::ShowAll => {
                 tracing::debug!(
                     open = self.session.is_some(),
@@ -394,47 +431,14 @@ impl MissionControlActor {
                     permission = CGPreflightScreenCaptureAccess(),
                     "Overview toggle"
                 );
-                if self.session.is_some() {
-                    if self.session.as_ref().is_some_and(OverviewSession::needs_handoff) {
-                        self.session.as_mut().unwrap().toggle();
+                if let Some(session) = &mut self.session {
+                    if session.needs_handoff() {
+                        session.toggle();
                     } else {
                         self.close();
                     }
                 } else if self.settings.enabled {
-                    if self.settings.window_previews && !CGPreflightScreenCaptureAccess() {
-                        CGRequestScreenCaptureAccess();
-                        // Cancel a pending release-to-activate opener when no session was opened.
-                        self.input_tx.send(super::input::Request::SetMissionControlActive(
-                            false,
-                            Vec::new(),
-                        ));
-                        return;
-                    }
-                    if self.settings.window_previews {
-                        let _ = cgs::screencapture::preview::PreviewCompositor::prepare();
-                    }
-                    self.backgrounds.sync(self.mtm, &self.tx);
-                    self.session = OverviewSession::new(
-                        &self.reactor,
-                        self.mtm,
-                        &self.settings,
-                        self.shared,
-                        &mut self.backgrounds,
-                    );
-                    if let Some(session) = &mut self.session {
-                        session.start_previews(
-                            self.settings.window_previews,
-                            self.tx.clone(),
-                            self.cache.as_mut(),
-                        );
-                    }
-                    self.input_tx.send(super::input::Request::SetMissionControlActive(
-                        self.session.is_some(),
-                        self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
-                    ));
-                    self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(
-                        self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
-                    ));
+                    self.open(None);
                 }
             }
             Event::Dismiss => self.handle(Event::Input(Input::Dismiss)),
@@ -469,8 +473,7 @@ impl MissionControlActor {
                 } else if let Some(OverviewAction::Activate { display, workspace, selection }) =
                     action
                 {
-                    let transition =
-                        self.session.as_ref().and_then(OverviewSession::activation_stamp);
+                    let transition = self.activation_stamp();
                     self.reactor.send(reactor::Event::OverviewSelectWorkspace {
                         display,
                         workspace,
@@ -497,16 +500,6 @@ impl MissionControlActor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn disabled_settings_do_not_create_a_channel() {
-        assert!(channel_if_enabled(&MissionControlSettings::default()).is_none());
-        assert!(!MissionControlSettings::default().window_previews);
-        let settings: MissionControlSettings =
-            toml::from_str("enabled = true\nwindow_previews = false").unwrap();
-        assert!(channel_if_enabled(&settings).is_some());
-        assert!(!settings.window_previews);
-    }
 
     #[test]
     fn queued_scroll_preserves_distance_and_input_boundaries() {

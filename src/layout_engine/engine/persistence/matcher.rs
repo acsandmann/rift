@@ -27,7 +27,7 @@ impl LayoutEngine {
 
     /// The closest saved size among same-app, same-title candidates; a tie is rejected rather than
     /// assigning a slot arbitrarily. Size only disambiguates: it is layout output, so it must not
-    /// veto a restarted application's unique title.
+    /// veto a restarted application's unique title. A window that is still open keeps its slot.
     fn fuzzy_saved_window(
         &self,
         live: &WindowFingerprint,
@@ -41,6 +41,7 @@ impl LayoutEngine {
             if !fingerprint.same_known_app(live)
                 || !fingerprint.same_title(live)
                 || !self.saved_window_in_scope(saved, scope)
+                || fingerprint.is_open(window.pid)
             {
                 continue;
             }
@@ -183,6 +184,9 @@ impl LayoutEngine {
                 (window.pid == pid
                     || app_id.is_some_and(|id| saved.fingerprint.app_id.as_deref() == Some(id)))
                     && discovered_spaces.contains(&self.workspaces[saved.workspace].space)
+                    // Accessibility can miss a live window, or another process of the app may own
+                    // it. Its slot waits for a later discovery.
+                    && !saved.fingerprint.is_open(window.pid)
             })
             .map(|(window, _)| *window)
             .collect();
@@ -218,7 +222,6 @@ impl LayoutEngine {
     /// window whose application is not running.
     pub(super) fn discard_unmatchable_startup_candidates(
         &mut self,
-        mut window_server_identity_exists: impl FnMut(WindowId, u32) -> bool,
         mut application_identity_exists: impl FnMut(&str) -> bool,
     ) -> usize {
         let mut running: HashMap<&str, bool> = HashMap::default();
@@ -233,11 +236,7 @@ impl LayoutEngine {
                             .entry(app_id)
                             .or_insert_with(|| application_identity_exists(app_id))
                     });
-                !application_exists
-                    && !saved
-                        .fingerprint
-                        .window_server_id
-                        .is_some_and(|id| window_server_identity_exists(**window, id))
+                !application_exists && !saved.fingerprint.is_open(window.pid)
             })
             .map(|(window, _)| *window)
             .collect();

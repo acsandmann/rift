@@ -87,9 +87,9 @@ pub type Sender = actor::Sender<Event>;
 type Receiver = actor::Receiver<Event>;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct QuarantineStats {
-    pub appeared_dropped: u64,
-    pub destroyed_dropped: u64,
+struct QuarantineStats {
+    appeared_dropped: u64,
+    destroyed_dropped: u64,
 }
 
 /// One observation from the native boundary; settling never rereads half a sample.
@@ -145,22 +145,19 @@ impl ForwardedSpaceState {
     pub fn iter_known_spaces(&self) -> impl Iterator<Item = SpaceId> + '_ {
         self.screens.iter().filter_map(|screen| screen.space)
     }
-
-    pub fn first_known_space(&self) -> Option<SpaceId> { self.iter_known_spaces().next() }
 }
 
-pub struct AuthorityState {
-    pub sleeping: bool,
-    pub session_inactive: bool,
-    pub display_churn_active: bool,
-    pub screens: Vec<ScreenInfo>,
-    pub last_sent_spaces: Option<Vec<Option<SpaceId>>>,
-    pub quarantine_stats: QuarantineStats,
+struct AuthorityState {
+    sleeping: bool,
+    session_inactive: bool,
+    display_churn_active: bool,
+    screens: Vec<ScreenInfo>,
+    last_sent_spaces: Option<Vec<Option<SpaceId>>>,
+    quarantine_stats: QuarantineStats,
     screen_cache: Option<ScreenCache>,
     refresh_pending: bool,
     display_churn_flags: DisplayReconfigFlags,
     display_topology_state: Option<DisplayTopologyState>,
-    last_user_space_by_display: HashMap<String, SpaceId>,
     // Last trustworthy user-Space catalog per display, retained while absent.
     // Classify while IDs are live; querying a destroyed Space's type is unreliable.
     // Forwarded snapshots carry only the current inventory.
@@ -190,7 +187,6 @@ impl Default for AuthorityState {
             refresh_pending: false,
             display_churn_flags: DisplayReconfigFlags::empty(),
             display_topology_state: None,
-            last_user_space_by_display: HashMap::default(),
             last_known_display_space_ids: HashMap::default(),
             active_display_uuid: None,
             awaiting_space_switch_confirmation: false,
@@ -529,22 +525,8 @@ impl SpacesActor {
     fn build_forwarded_state(
         &mut self,
         screens: Vec<ScreenInfo>,
-        inventory: HashMap<String, Vec<SpaceId>>,
+        mut inventory: HashMap<String, Vec<SpaceId>>,
     ) -> ForwardedSpaceState {
-        // Internal WindowServer Spaces must not participate in desktop identity,
-        // remapping, or presentation invalidation.
-        let inventory: HashMap<_, Vec<_>> = inventory
-            .into_iter()
-            .map(|(display, spaces)| {
-                let spaces = spaces
-                    .into_iter()
-                    .filter(|space| {
-                        Self::is_user_space(*space) || Self::is_fullscreen_space(*space)
-                    })
-                    .collect();
-                (display, spaces)
-            })
-            .collect();
         let previous_screens = self.state.screens.clone();
         // Positive presence only: inactive fullscreen enumeration may be incomplete.
         let fullscreen_spaces: HashSet<SpaceId> = screens
@@ -553,6 +535,10 @@ impl SpacesActor {
             .chain(inventory.values().flatten().copied())
             .filter(|space| Self::is_fullscreen_space(*space))
             .collect();
+        // Keep only user desktops; internal and fullscreen Spaces are not owned desktops.
+        for spaces in inventory.values_mut() {
+            spaces.retain(|space| Self::is_user_space(*space));
+        }
         let mut screens = screens;
         // Only user desktops are presentation contexts; fullscreen shows none.
         for screen in &mut screens {
@@ -632,15 +618,6 @@ impl SpacesActor {
                     })
                 })
             });
-        // Fullscreen Spaces come and go with applications. They are not desktops a
-        // display owns, so their destruction is neither identity loss nor churn.
-        let inventory: HashMap<_, Vec<_>> = inventory
-            .into_iter()
-            .map(|(display, spaces)| {
-                let spaces = spaces.into_iter().filter(|space| !fullscreen_spaces.contains(space));
-                (display, spaces.collect())
-            })
-            .collect();
         let (membership, membership_complete) = self.visible_window_spaces_for_screens(&screens);
         self.state.visible_window_spaces = membership;
         self.state.screens = screens.clone();
@@ -805,9 +782,6 @@ impl SpacesActor {
                 }
             }
             accepted.push(display.to_owned());
-            if let Some(space) = screen.space {
-                self.state.last_user_space_by_display.insert(display.to_owned(), space);
-            }
         }
         for display in accepted {
             self.state.last_known_display_space_ids.insert(
@@ -836,13 +810,7 @@ impl SpacesActor {
         #[cfg(not(test))]
         {
             let active_space = crate::sys::screen::get_active_space_number();
-            if let Some(space) =
-                Self::resolve_active_display_space(screens, active_display_uuid, active_space)
-            {
-                return Some(space);
-            }
-
-            screens.iter().find_map(|screen| screen.space)
+            Self::resolve_active_display_space(screens, active_display_uuid, active_space)
         }
     }
 

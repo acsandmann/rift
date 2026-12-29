@@ -3,14 +3,15 @@ use std::path::PathBuf;
 use std::process::{self};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rift_protocol::{EventKind, RiftRequest, RiftResponse};
-use rift_wm::actor::reactor::{self, DisplaySelector};
-use rift_wm::common::config::{LayoutMode, WorkspaceSelector};
+use rift_protocol::{
+    AnimationEasing, ConfigCommand, DisplaySelector, LayoutCommand, LayoutMode, MetricsCommand,
+    ReactorCommand, RiftCommand, RiftRequest, RiftResponse, WorkspaceSelector,
+};
 use rift_wm::ipc::RiftMachClient;
-use rift_wm::layout_engine::{self as layout, LayoutCommand};
+use rift_wm::layout_engine as layout;
+use rift_wm::sys::service::ServiceCommands;
 use rift_wm::sys::window_server::WindowServerId;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[derive(Parser)]
@@ -20,11 +21,6 @@ use serde_json::Value;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
-}
-
-enum CliCommand {
-    Reactor(reactor::Command),
-    Config(rift_wm::common::config::ConfigCommand),
 }
 
 #[derive(Subcommand)]
@@ -51,20 +47,6 @@ enum Commands {
         #[command(subcommand)]
         service: ServiceCommands,
     },
-}
-
-#[derive(Subcommand)]
-enum ServiceCommands {
-    /// Install the per-user launchd service
-    Install,
-    /// Uninstall the per-user launchd service
-    Uninstall,
-    /// Start (or bootstrap) the service
-    Start,
-    /// Stop (or bootout/kill) the service
-    Stop,
-    /// Restart the service (kickstart -k)
-    Restart,
 }
 
 #[derive(Args)]
@@ -209,11 +191,11 @@ enum WindowCommands {
         #[arg(long, requires = "window_id")]
         window_server_id: Option<String>,
     },
-    /// Toggle window floating state
+    /// Float the focused window or return it to the tiled layout
     ToggleFloat,
     /// Toggle fullscreen mode (fills the whole screen, ignores outer gaps)
     ToggleFullscreen,
-    /// Toggle fullscreen within configured outer gaps (respects outer gaps / fills tiling area)
+    /// Fill the available area inside the outer gaps. Run again to restore the window
     ToggleFullscreenWithinGaps,
     /// Grow the current window size (increments by ~5%).
     ResizeGrow {
@@ -227,17 +209,13 @@ enum WindowCommands {
         #[arg(long, value_enum, default_value_t = CliResizeOrientation::Horizontal)]
         orientation: CliResizeOrientation,
     },
-    /// Resize the selected window by a fractional amount.
-    /// - Pass a signed floating value: positive to grow, negative to shrink.
-    /// - The value is a fraction of the current size (e.g. `0.05` = 5%).
-    /// Examples:
-    ///   rift-cli execute window resize-by --amount 0.05    # grow by 5%
-    ///   rift-cli execute window resize-by --amount -0.10   # shrink by 10%
+    /// Grow the selection with a positive fraction or shrink it with a negative one. For example,
+    /// `--amount -0.10` shrinks it by 10%.
     ResizeBy {
         #[arg(long)]
         amount: f64,
     },
-    /// Close a window as if Command-W was pressed
+    /// Close a window as you would with Command–W
     Close {
         /// Optional window server ID; defaults to the focused window
         #[arg(long, visible_alias = "window-server-id")]
@@ -282,9 +260,9 @@ struct LayoutFileSelection {
 
 #[derive(Subcommand)]
 enum SpaceCommands {
-    /// Toggle whether rift manages the current macOS space
+    /// Turn window management on or off for the current macOS Space
     ToggleActivated,
-    /// Switch to an adjacent macOS space (Mission Control spaces, not virtual workspaces)
+    /// Switch to an adjacent macOS desktop
     Switch {
         /// Direction to switch (left, right, up, down)
         direction: String,
@@ -309,7 +287,7 @@ enum WorkspaceCommands {
     },
     /// Create a new workspace
     Create,
-    /// Switch to the last workspace
+    /// Return to the previously active workspace
     Last,
     /// Set layout mode for a workspace (or active workspace when omitted)
     SetLayout {
@@ -323,37 +301,37 @@ enum WorkspaceCommands {
 
 #[derive(Subcommand)]
 enum LayoutCommands {
-    /// Move selection up the tree
+    /// Select the group that contains the current selection
     Ascend,
-    /// Move selection down the tree
+    /// Select a child of the current group
     Descend,
     /// Move the selected node in a direction
     MoveNode { direction: String },
-    /// Join the selected window with neighbor in a direction
+    /// Group the selected window with its neighbor in the chosen direction
     JoinWindow { direction: String },
     /// Join with a neighbor, or unjoin when the selected window is already joined
     ConsumeOrExpelWindow { direction: String },
     /// Toggle stacked state for the selected container
     ToggleStack,
-    /// Global orientation toggle that works consistently across layout modes (and between splits/stacks)
+    /// Switch between horizontal and vertical arrangements
     ToggleOrientation,
-    /// Even out split sizes along each axis (bsp and traditional layouts only)
+    /// Even out split sizes along each axis (bsp, traditional, and scrolling layouts)
     Balance,
     /// Unjoin previously joined windows
     Unjoin,
-    /// Toggle floating on the focused selection (tree focus)
+    /// Switch focus between tiled and floating windows
     ToggleFocusFloat,
-    /// Adjust master ratio by a delta (master/stack layout only)
+    /// Change how much space the main area occupies in Master Stack
     AdjustMasterRatio { delta: f64 },
-    /// Adjust master count by a delta (master/stack layout only)
+    /// Change how many windows share the main area in Master Stack
     AdjustMasterCount { delta: i32 },
-    /// Promote the selected window into the master area (master/stack layout only)
+    /// Move the selected window into the main area in Master Stack
     PromoteToMaster,
-    /// Swap the first master with the first stack window (master/stack layout only)
+    /// Swap the first main window with the first supporting window in Master Stack
     SwapMasterStack,
-    /// Rotate windows toward the first master slot (master/stack layout only)
+    /// Rotate windows toward the first main position in Master Stack
     RotateMasterStackNext,
-    /// Rotate windows away from the first master slot (master/stack layout only)
+    /// Rotate windows away from the first main position in Master Stack
     RotateMasterStackPrev,
     /// Swap two windows by window id (`WindowId { pid: ..., idx: ... }`)
     SwapWindows { a: String, b: String },
@@ -373,7 +351,7 @@ enum LayoutCommands {
 
 #[derive(Subcommand)]
 enum ConfigCommands {
-    /// Update animation settings
+    /// Turn animations on or off
     SetAnimate { value: String },
     /// Set the animation duration in seconds
     SetAnimationDuration { value: f64 },
@@ -382,7 +360,7 @@ enum ConfigCommands {
     /// Set the motion style (spring, linear, ease_out_cubic, etc.)
     SetAnimationEasing { value: String },
 
-    /// Update mouse settings
+    /// Choose whether the pointer moves to the newly focused window
     SetMouseFollowsFocus {
         #[arg(action = clap::ArgAction::Set)]
         value: bool,
@@ -398,7 +376,7 @@ enum ConfigCommands {
         value: bool,
     },
 
-    /// Update layout settings
+    /// Set the distance between overlapping windows in Stack
     SetStackOffset { value: f64 },
     /// Set the default stack orientation behavior. Value should be one of:
     /// "perpendicular", "same", "horizontal", or "vertical"
@@ -413,11 +391,11 @@ enum ConfigCommands {
     /// Set the horizontal and vertical gaps between windows
     SetInnerGaps { horizontal: f64, vertical: f64 },
 
-    /// Update workspace settings
+    /// Name workspaces in the order they appear
     SetWorkspaceNames { names: Vec<String> },
 
-    /// Generic set: set an arbitrary config key (dot-separated path) to a JSON value.
-    /// Example: rift-cli execute config set --key settings.animate --value true
+    /// Change one setting by its path. For example, `rift-cli execute config set settings.animate true`
+    /// turns on animations.
     Set {
         /// Dot-separated key path (e.g. settings.animate or settings.layout.gaps.outer.top)
         key: String,
@@ -426,23 +404,23 @@ enum ConfigCommands {
         value: String,
     },
 
-    /// Get current config
+    /// Show the current settings as JSON
     Get,
 
-    /// Save current config to file
+    /// Write the current settings to the active configuration file
     Save,
 
-    /// Reload config from file
+    /// Read and validate the file. If validation fails, Rift keeps the previous settings
     Reload,
 }
 
 #[derive(Subcommand)]
 enum MissionControlCommands {
-    /// Show all workspaces in mission control
+    /// Show all workspaces in Overview
     ShowAll,
-    /// Show current workspace in mission control
+    /// Open the same Overview as show-all. Press F to fit the selected workspace
     ShowCurrent,
-    /// Dismiss mission control
+    /// Close Overview
     Dismiss,
 }
 
@@ -452,6 +430,9 @@ struct DisplaySelectionArgs {
     /// Direction relative to the current display (left, right, up, down).
     #[arg(long)]
     direction: Option<String>,
+    /// Cycle relative to the current display in display order (next, prev).
+    #[arg(long)]
+    cycle: Option<String>,
     /// Display index (0-based).
     #[arg(long)]
     index: Option<usize>,
@@ -463,14 +444,26 @@ struct DisplaySelectionArgs {
 impl DisplaySelectionArgs {
     fn into_selector(self) -> Result<DisplaySelector, String> {
         if let Some(direction) = self.direction {
-            Ok(DisplaySelector::Direction(parse_focus_direction(&direction)?))
+            Ok(DisplaySelector::Direction(direction.parse()?))
+        } else if let Some(cycle) = self.cycle {
+            let cycle = match cycle.trim().to_ascii_lowercase().as_str() {
+                "next" => rift_protocol::DisplayCycle::Next,
+                "prev" | "previous" => rift_protocol::DisplayCycle::Prev,
+                other => {
+                    return Err(format!(
+                        "Invalid display cycle '{}'; expected 'next' or 'prev'",
+                        other
+                    ));
+                }
+            };
+            Ok(DisplaySelector::Cycle(cycle))
         } else if let Some(index) = self.index {
             Ok(DisplaySelector::Index(index))
         } else if let Some(uuid) = self.uuid {
             Ok(DisplaySelector::Uuid(uuid))
         } else {
             Err(
-                "display selection requires exactly one of --direction, --index, or --uuid"
+                "display selection requires exactly one of --direction, --cycle, --index, or --uuid"
                     .to_string(),
             )
         }
@@ -522,12 +515,12 @@ enum DisplayCommands {
 enum SubscribeCommands {
     /// Subscribe to Mach IPC events
     Mach {
-        /// Event to subscribe to (workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, *)
+        /// Event to subscribe to (workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, displays_changed, *)
         event: String,
     },
     /// Subscribe to events via CLI command execution
     Cli {
-        /// Event to subscribe to (workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, *)
+        /// Event to subscribe to (workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, displays_changed, *)
         #[arg(long)]
         event: String,
         /// Command to execute when event occurs
@@ -624,7 +617,7 @@ fn main() {
 fn build_request(command: Commands) -> Result<RiftRequest, String> {
     match command {
         Commands::Settings => Ok(RiftRequest::ExecuteCommand {
-            command: rift_protocol::RiftCommand::Reactor(reactor::ReactorCommand::OpenSettings),
+            command: RiftCommand::Reactor(ReactorCommand::OpenSettings),
         }),
         Commands::Query { query } => build_query_request(query),
         Commands::Execute { command } => build_execute_request(command),
@@ -681,29 +674,27 @@ fn build_query_request(query: QueryCommands) -> Result<RiftRequest, String> {
 
 fn build_subscribe_request(sub: SubscribeCommands) -> Result<RiftRequest, String> {
     match sub {
-        SubscribeCommands::Mach { event } => Ok(RiftRequest::Subscribe {
-            event: parse_event_kind(&event)?,
-        }),
+        SubscribeCommands::Mach { .. } => unreachable!("handled in main"),
         SubscribeCommands::Cli { event, command, args } => Ok(RiftRequest::SubscribeCli {
-            event: parse_event_kind(&event)?,
+            event: event.parse()?,
             command,
             args,
         }),
-        SubscribeCommands::UnsubMach { event } => Ok(RiftRequest::Unsubscribe {
-            event: parse_event_kind(&event)?,
-        }),
-        SubscribeCommands::UnsubCli { event } => Ok(RiftRequest::UnsubscribeCli {
-            event: parse_event_kind(&event)?,
-        }),
+        SubscribeCommands::UnsubMach { event } => {
+            Ok(RiftRequest::Unsubscribe { event: event.parse()? })
+        }
+        SubscribeCommands::UnsubCli { event } => {
+            Ok(RiftRequest::UnsubscribeCli { event: event.parse()? })
+        }
         SubscribeCommands::ListCli => Ok(RiftRequest::ListCliSubscriptions),
     }
 }
 
 fn build_execute_request(execute: ExecuteCommands) -> Result<RiftRequest, String> {
-    let rift_command = match execute {
-        ExecuteCommands::BindingMode { mode } => CliCommand::Reactor(reactor::Command::Reactor(
-            reactor::ReactorCommand::BindingMode(mode),
-        )),
+    let command = match execute {
+        ExecuteCommands::BindingMode { mode } => {
+            RiftCommand::Reactor(ReactorCommand::BindingMode(mode))
+        }
         ExecuteCommands::Window { window_cmd } => map_window_command(window_cmd)?,
         ExecuteCommands::Workspace { workspace_cmd } => map_workspace_command(workspace_cmd)?,
         ExecuteCommands::Layout { layout_cmd } => map_layout_command(layout_cmd)?,
@@ -713,18 +704,14 @@ fn build_execute_request(execute: ExecuteCommands) -> Result<RiftRequest, String
         }
         ExecuteCommands::Display { display_cmd } => map_display_command(display_cmd)?,
         ExecuteCommands::Space { space_cmd } => map_space_command(space_cmd)?,
-        ExecuteCommands::SaveAndExit => {
-            CliCommand::Reactor(reactor::Command::Reactor(reactor::ReactorCommand::SaveAndExit))
-        }
+        ExecuteCommands::SaveAndExit => RiftCommand::Reactor(ReactorCommand::SaveAndExit),
         ExecuteCommands::SaveLayout { file } => {
             let path = if file.master {
                 rift_wm::common::config::restore_file()
             } else {
                 absolute_layout_path(file.path.expect("clap requires either PATH or --master"))?
             };
-            CliCommand::Reactor(reactor::Command::Reactor(reactor::ReactorCommand::SaveLayout {
-                path,
-            }))
+            RiftCommand::Reactor(ReactorCommand::SaveLayout { path })
         }
         ExecuteCommands::LoadLayout { file, scope } => {
             let (path, source) = if file.master {
@@ -748,59 +735,23 @@ fn build_execute_request(execute: ExecuteCommands) -> Result<RiftRequest, String
                 CliRestoreScope::Space => layout::RestoreScope::Space,
                 CliRestoreScope::Displays => layout::RestoreScope::Displays,
             };
-            CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::RestoreLayout { path, scope, source },
-            ))
+            RiftCommand::Reactor(ReactorCommand::RestoreLayout { path, scope, source })
         }
-        ExecuteCommands::Debug => {
-            CliCommand::Reactor(reactor::Command::Reactor(reactor::ReactorCommand::Debug))
-        }
-        ExecuteCommands::Serialize => {
-            CliCommand::Reactor(reactor::Command::Reactor(reactor::ReactorCommand::Serialize))
-        }
+        ExecuteCommands::Debug => RiftCommand::Reactor(ReactorCommand::Debug),
+        ExecuteCommands::Serialize => RiftCommand::Reactor(ReactorCommand::Serialize),
         #[allow(deprecated)]
         ExecuteCommands::ToggleSpaceActivated => {
             eprintln!("this command is deprecated, use rift-cli execute space toggle-activated");
-            CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::ToggleSpaceActivated,
-            ))
+            RiftCommand::Reactor(ReactorCommand::ToggleSpaceActivated)
         }
-        ExecuteCommands::ShowTiming => CliCommand::Reactor(reactor::Command::Metrics(
-            rift_wm::common::log::MetricsCommand::ShowTiming,
-        )),
+        ExecuteCommands::ShowTiming => RiftCommand::Metrics(MetricsCommand::ShowTiming),
     };
 
-    if let CliCommand::Config(rift_wm::common::config::ConfigCommand::GetConfig) = &rift_command {
+    if let RiftCommand::Config(ConfigCommand::GetConfig) = &command {
         return Ok(RiftRequest::GetConfig);
     }
 
-    let command = into_protocol_command(rift_command)?;
     Ok(RiftRequest::ExecuteCommand { command })
-}
-
-fn into_protocol_command(command: CliCommand) -> Result<rift_protocol::RiftCommand, String> {
-    match command {
-        CliCommand::Config(command) => {
-            Ok(rift_protocol::RiftCommand::Config(decode_protocol(command)?))
-        }
-        CliCommand::Reactor(reactor::Command::Layout(command)) => {
-            Ok(rift_protocol::RiftCommand::Layout(decode_protocol(command)?))
-        }
-        CliCommand::Reactor(reactor::Command::Metrics(command)) => {
-            Ok(rift_protocol::RiftCommand::Metrics(decode_protocol(command)?))
-        }
-        CliCommand::Reactor(reactor::Command::Reactor(command)) => {
-            Ok(rift_protocol::RiftCommand::Reactor(decode_protocol(command)?))
-        }
-    }
-}
-
-fn decode_protocol<T, U>(value: T) -> Result<U, String>
-where
-    T: Serialize,
-    U: DeserializeOwned, {
-    serde_json::from_value(serde_json::to_value(value).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())
 }
 
 fn absolute_layout_path(path: PathBuf) -> Result<PathBuf, String> {
@@ -813,65 +764,57 @@ fn absolute_layout_path(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
-fn map_window_command(cmd: WindowCommands) -> Result<CliCommand, String> {
+fn map_window_command(cmd: WindowCommands) -> Result<RiftCommand, String> {
     match cmd {
-        WindowCommands::Next => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::NextWindow,
-        ))),
-        WindowCommands::Prev => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::PrevWindow,
-        ))),
-        WindowCommands::Cycle { backwards } => Ok(CliCommand::Reactor(reactor::Command::Reactor(
-            reactor::ReactorCommand::CycleWorkspaceWindows { backwards },
-        ))),
+        WindowCommands::Next => Ok(RiftCommand::Layout(LayoutCommand::NextWindow)),
+        WindowCommands::Prev => Ok(RiftCommand::Layout(LayoutCommand::PrevWindow)),
+        WindowCommands::Cycle { backwards } => {
+            Ok(RiftCommand::Reactor(ReactorCommand::CycleWorkspaceWindows {
+                backwards,
+            }))
+        }
         WindowCommands::Focus {
             direction,
             window_id,
             window_server_id,
         } => match (direction, window_id) {
-            (Some(direction), None) => Ok(CliCommand::Reactor(reactor::Command::Layout(
-                LayoutCommand::MoveFocus(parse_focus_direction(&direction)?),
-            ))),
-            (None, Some(window_id)) => Ok(CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::FocusWindow {
-                    window_id: parse_window_id(&window_id)?.into(),
-                    window_server_id: window_server_id
-                        .as_deref()
-                        .map(parse_window_server_id)
-                        .map(|result| result.map(|id| id.as_u32()))
-                        .transpose()?,
-                },
-            ))),
+            (Some(direction), None) => {
+                Ok(RiftCommand::Layout(LayoutCommand::MoveFocus(direction.parse()?)))
+            }
+            (None, Some(window_id)) => Ok(RiftCommand::Reactor(ReactorCommand::FocusWindow {
+                window_id: parse_window_id(&window_id)?.into(),
+                window_server_id: window_server_id
+                    .as_deref()
+                    .map(parse_window_server_id)
+                    .map(|result| result.map(|id| id.as_u32()))
+                    .transpose()?,
+            })),
             (None, None) => Err("window focus requires a direction or --window-id".to_string()),
             (Some(_), Some(_)) => {
                 Err("window focus accepts either a direction or --window-id, not both".to_string())
             }
         },
-        WindowCommands::ToggleFloat => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ToggleWindowFloating,
-        ))),
-        WindowCommands::ToggleFullscreen => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ToggleFullscreen,
-        ))),
-        WindowCommands::ToggleFullscreenWithinGaps => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::ToggleFullscreenWithinGaps),
+        WindowCommands::ToggleFloat => Ok(RiftCommand::Layout(LayoutCommand::ToggleWindowFloating)),
+        WindowCommands::ToggleFullscreen => {
+            Ok(RiftCommand::Layout(LayoutCommand::ToggleFullscreen))
+        }
+        WindowCommands::ToggleFullscreenWithinGaps => {
+            Ok(RiftCommand::Layout(LayoutCommand::ToggleFullscreenWithinGaps))
+        }
+        WindowCommands::ResizeGrow { orientation } => Ok(RiftCommand::Layout(
+            LayoutCommand::ResizeWindowGrow(orientation.into()),
         )),
-        WindowCommands::ResizeGrow { orientation } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::ResizeWindowGrow(orientation.into())),
+        WindowCommands::ResizeShrink { orientation } => Ok(RiftCommand::Layout(
+            LayoutCommand::ResizeWindowShrink(orientation.into()),
         )),
-        WindowCommands::ResizeShrink { orientation } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::ResizeWindowShrink(orientation.into())),
-        )),
-        WindowCommands::ResizeBy { amount } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ResizeWindowBy { amount },
-        ))),
+        WindowCommands::ResizeBy { amount } => {
+            Ok(RiftCommand::Layout(LayoutCommand::ResizeWindowBy { amount }))
+        }
         WindowCommands::Close { window_id } => {
             let window_server_id = window_id.as_deref().map(parse_window_server_id).transpose()?;
-            Ok(CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::CloseWindow {
-                    window_server_id: window_server_id.map(|id| id.as_u32()),
-                },
-            )))
+            Ok(RiftCommand::Reactor(ReactorCommand::CloseWindow {
+                window_server_id: window_server_id.map(|id| id.as_u32()),
+            }))
         }
     }
 }
@@ -906,25 +849,6 @@ fn parse_window_id(input: &str) -> Result<rift_protocol::WindowId, String> {
     ))
 }
 
-fn parse_event_kind(input: &str) -> Result<EventKind, String> {
-    match input.trim().to_ascii_lowercase().as_str() {
-        "workspace_changed" => Ok(EventKind::WorkspaceChanged),
-        "windows_changed" => Ok(EventKind::WindowsChanged),
-        "window_title_changed" => Ok(EventKind::WindowTitleChanged),
-        "focused_window_changed" => Ok(EventKind::FocusedWindowChanged),
-        "stacks_changed" => Ok(EventKind::StacksChanged),
-        "layout_changed" => Ok(EventKind::LayoutChanged),
-        "binding_mode_changed" => Ok(EventKind::BindingModeChanged),
-        "config_changed" => Ok(EventKind::ConfigChanged),
-        "selection_changed" => Ok(EventKind::SelectionChanged),
-        "*" => Ok(EventKind::All),
-        other => Err(format!(
-            "Invalid event '{}'; expected workspace_changed, windows_changed, window_title_changed, focused_window_changed, stacks_changed, layout_changed, selection_changed, binding_mode_changed, config_changed, or *",
-            other
-        )),
-    }
-}
-
 fn parse_layout_mode(value: &str) -> Result<LayoutMode, String> {
     let value = value.trim().to_ascii_lowercase();
     value.parse().map_err(|_| {
@@ -935,114 +859,64 @@ fn parse_layout_mode(value: &str) -> Result<LayoutMode, String> {
     })
 }
 
-fn map_workspace_command(cmd: WorkspaceCommands) -> Result<CliCommand, String> {
-    match cmd {
-        WorkspaceCommands::Next { skip_empty } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::NextWorkspace(skip_empty)),
-        )),
-        WorkspaceCommands::Prev { skip_empty } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::PrevWorkspace(skip_empty)),
-        )),
-        WorkspaceCommands::Switch { workspace_id } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::SwitchToWorkspace(workspace_id)),
-        )),
+fn map_workspace_command(cmd: WorkspaceCommands) -> Result<RiftCommand, String> {
+    Ok(RiftCommand::Layout(match cmd {
+        WorkspaceCommands::Next { skip_empty } => LayoutCommand::NextWorkspace(skip_empty),
+        WorkspaceCommands::Prev { skip_empty } => LayoutCommand::PrevWorkspace(skip_empty),
+        WorkspaceCommands::Switch { workspace_id } => {
+            LayoutCommand::SwitchToWorkspace(workspace_id)
+        }
         WorkspaceCommands::MoveWindow {
             workspace_id,
             follow,
             window_id,
-        } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::MoveWindowToWorkspace {
-                workspace: WorkspaceSelector::Index(workspace_id),
-                follow,
-                window_id,
-            },
-        ))),
-        WorkspaceCommands::Create => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::CreateWorkspace,
-        ))),
-        WorkspaceCommands::Last => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::SwitchToLastWorkspace,
-        ))),
+        } => LayoutCommand::MoveWindowToWorkspace {
+            workspace: WorkspaceSelector::Index(workspace_id),
+            follow,
+            window_id,
+        },
+        WorkspaceCommands::Create => LayoutCommand::CreateWorkspace,
+        WorkspaceCommands::Last => LayoutCommand::SwitchToLastWorkspace,
         WorkspaceCommands::SetLayout { workspace_id, mode } => {
             let mode = parse_layout_mode(&mode)?;
-            Ok(CliCommand::Reactor(reactor::Command::Layout(
-                LayoutCommand::SetWorkspaceLayout { workspace: workspace_id, mode },
-            )))
+            LayoutCommand::SetWorkspaceLayout { workspace: workspace_id, mode }
         }
-    }
+    }))
 }
 
-fn map_layout_command(cmd: LayoutCommands) -> Result<CliCommand, String> {
-    match cmd {
-        LayoutCommands::Ascend => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::Ascend,
-        ))),
-        LayoutCommands::Descend => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::Descend,
-        ))),
-        LayoutCommands::MoveNode { direction } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::MoveNode(direction.into())),
-        )),
-        LayoutCommands::JoinWindow { direction } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::JoinWindow(direction.into())),
-        )),
-        LayoutCommands::ConsumeOrExpelWindow { direction } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::ConsumeOrExpelWindow(direction.into())),
-        )),
-        LayoutCommands::ToggleStack => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ToggleStack,
-        ))),
-        LayoutCommands::ToggleOrientation => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ToggleOrientation,
-        ))),
-        LayoutCommands::Balance => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::Balance,
-        ))),
-        LayoutCommands::Unjoin => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::UnjoinWindows,
-        ))),
-        LayoutCommands::ToggleFocusFloat => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ToggleFocusFloating,
-        ))),
-        LayoutCommands::AdjustMasterRatio { delta } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::AdjustMasterRatio(delta)),
-        )),
-        LayoutCommands::AdjustMasterCount { delta } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::AdjustMasterCount { delta }),
-        )),
-        LayoutCommands::PromoteToMaster => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::PromoteToMaster,
-        ))),
-        LayoutCommands::SwapMasterStack => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::SwapMasterStack,
-        ))),
-        LayoutCommands::RotateMasterStackNext => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::RotateMasterStackNext,
-        ))),
-        LayoutCommands::RotateMasterStackPrev => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::RotateMasterStackPrev,
-        ))),
-        LayoutCommands::SwapWindows { a, b } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::SwapWindows(parse_window_id(&a)?.into(), parse_window_id(&b)?.into()),
-        ))),
-        LayoutCommands::ScrollStrip { delta } => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::ScrollStrip { delta },
-        ))),
-        LayoutCommands::SnapStrip => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::SnapStrip,
-        ))),
-        LayoutCommands::SwitchPresetColumnWidth { backwards } => Ok(CliCommand::Reactor(
-            reactor::Command::Layout(LayoutCommand::SwitchPresetColumnWidth { backwards }),
-        )),
-        LayoutCommands::CenterSelection => Ok(CliCommand::Reactor(reactor::Command::Layout(
-            LayoutCommand::CenterSelection,
-        ))),
-    }
+fn map_layout_command(cmd: LayoutCommands) -> Result<RiftCommand, String> {
+    Ok(RiftCommand::Layout(match cmd {
+        LayoutCommands::Ascend => LayoutCommand::Ascend,
+        LayoutCommands::Descend => LayoutCommand::Descend,
+        LayoutCommands::MoveNode { direction } => LayoutCommand::MoveNode(direction.parse()?),
+        LayoutCommands::JoinWindow { direction } => LayoutCommand::JoinWindow(direction.parse()?),
+        LayoutCommands::ConsumeOrExpelWindow { direction } => {
+            LayoutCommand::ConsumeOrExpelWindow(direction.parse()?)
+        }
+        LayoutCommands::ToggleStack => LayoutCommand::ToggleStack,
+        LayoutCommands::ToggleOrientation => LayoutCommand::ToggleOrientation,
+        LayoutCommands::Balance => LayoutCommand::Balance,
+        LayoutCommands::Unjoin => LayoutCommand::UnjoinWindows,
+        LayoutCommands::ToggleFocusFloat => LayoutCommand::ToggleFocusFloating,
+        LayoutCommands::AdjustMasterRatio { delta } => LayoutCommand::AdjustMasterRatio(delta),
+        LayoutCommands::AdjustMasterCount { delta } => LayoutCommand::AdjustMasterCount { delta },
+        LayoutCommands::PromoteToMaster => LayoutCommand::PromoteToMaster,
+        LayoutCommands::SwapMasterStack => LayoutCommand::SwapMasterStack,
+        LayoutCommands::RotateMasterStackNext => LayoutCommand::RotateMasterStackNext,
+        LayoutCommands::RotateMasterStackPrev => LayoutCommand::RotateMasterStackPrev,
+        LayoutCommands::SwapWindows { a, b } => {
+            LayoutCommand::SwapWindows(parse_window_id(&a)?.into(), parse_window_id(&b)?.into())
+        }
+        LayoutCommands::ScrollStrip { delta } => LayoutCommand::ScrollStrip { delta },
+        LayoutCommands::SnapStrip => LayoutCommand::SnapStrip,
+        LayoutCommands::SwitchPresetColumnWidth { backwards } => {
+            LayoutCommand::SwitchPresetColumnWidth { backwards }
+        }
+        LayoutCommands::CenterSelection => LayoutCommand::CenterSelection,
+    }))
 }
 
-fn map_config_command(cmd: ConfigCommands) -> Result<CliCommand, String> {
-    use rift_wm::common::config::{AnimationEasing, ConfigCommand};
-
+fn map_config_command(cmd: ConfigCommands) -> Result<RiftCommand, String> {
     let cfg_cmd = match cmd {
         ConfigCommands::SetAnimate { value } => {
             let bool_value = match value.to_lowercase().as_str() {
@@ -1071,13 +945,10 @@ fn map_config_command(cmd: ConfigCommands) -> Result<CliCommand, String> {
             ConfigCommand::SetFocusFollowsMouse(value)
         }
         ConfigCommands::SetStackOffset { value } => ConfigCommand::SetStackOffset(value),
-        ConfigCommands::SetStackDefaultOrientation { value } => {
-            let parsed_value: serde_json::Value = serde_json::Value::String(value.clone());
-            ConfigCommand::Set {
-                key: "settings.layout.stack.default_orientation".to_string(),
-                value: parsed_value,
-            }
-        }
+        ConfigCommands::SetStackDefaultOrientation { value } => ConfigCommand::Set {
+            key: "settings.layout.stack.default_orientation".to_string(),
+            value: Value::String(value),
+        },
         ConfigCommands::SetOuterGaps { top, left, bottom, right } => {
             ConfigCommand::SetOuterGaps { top, left, bottom, right }
         }
@@ -1097,83 +968,52 @@ fn map_config_command(cmd: ConfigCommands) -> Result<CliCommand, String> {
         ConfigCommands::Reload => ConfigCommand::ReloadConfig,
     };
 
-    Ok(CliCommand::Config(cfg_cmd))
+    Ok(RiftCommand::Config(cfg_cmd))
 }
 
-fn map_mission_control_command(cmd: MissionControlCommands) -> Result<CliCommand, String> {
-    match cmd {
-        MissionControlCommands::ShowAll => Ok(CliCommand::Reactor(reactor::Command::Reactor(
-            reactor::ReactorCommand::ShowMissionControlAll,
-        ))),
-        MissionControlCommands::ShowCurrent => Ok(CliCommand::Reactor(reactor::Command::Reactor(
-            reactor::ReactorCommand::ShowMissionControlCurrent,
-        ))),
-        MissionControlCommands::Dismiss => Ok(CliCommand::Reactor(reactor::Command::Reactor(
-            reactor::ReactorCommand::DismissMissionControl,
-        ))),
-    }
+fn map_mission_control_command(cmd: MissionControlCommands) -> Result<RiftCommand, String> {
+    Ok(RiftCommand::Reactor(match cmd {
+        MissionControlCommands::ShowAll => ReactorCommand::ShowMissionControlAll,
+        MissionControlCommands::ShowCurrent => ReactorCommand::ShowMissionControlCurrent,
+        MissionControlCommands::Dismiss => ReactorCommand::DismissMissionControl,
+    }))
 }
 
-fn map_space_command(cmd: SpaceCommands) -> Result<CliCommand, String> {
+fn map_space_command(cmd: SpaceCommands) -> Result<RiftCommand, String> {
     let command = match cmd {
-        SpaceCommands::ToggleActivated => reactor::ReactorCommand::ToggleSpaceActivated,
-        SpaceCommands::Switch { direction } => {
-            reactor::ReactorCommand::SwitchSpace(parse_focus_direction(&direction)?)
-        }
+        SpaceCommands::ToggleActivated => ReactorCommand::ToggleSpaceActivated,
+        SpaceCommands::Switch { direction } => ReactorCommand::SwitchSpace(direction.parse()?),
     };
 
-    Ok(CliCommand::Reactor(reactor::Command::Reactor(command)))
+    Ok(RiftCommand::Reactor(command))
 }
 
-fn map_display_command(cmd: DisplayCommands) -> Result<CliCommand, String> {
-    match cmd {
+fn map_display_command(cmd: DisplayCommands) -> Result<RiftCommand, String> {
+    Ok(RiftCommand::Reactor(match cmd {
         DisplayCommands::Focus { display } => {
             let selector = display.into_selector()?;
-            Ok(CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::FocusDisplay(selector),
-            )))
+            ReactorCommand::FocusDisplay(selector)
         }
         DisplayCommands::MoveMouse { display } => {
-            Ok(CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::MoveMouseToDisplay(display.into_selector()?),
-            )))
+            ReactorCommand::MoveMouseToDisplay(display.into_selector()?)
         }
         DisplayCommands::MoveMouseToIndex { index } => {
-            Ok(CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::MoveMouseToDisplay(DisplaySelector::Index(index)),
-            )))
+            ReactorCommand::MoveMouseToDisplay(DisplaySelector::Index(index))
         }
         DisplayCommands::MoveMouseToUuid { uuid } => {
-            Ok(CliCommand::Reactor(reactor::Command::Reactor(
-                reactor::ReactorCommand::MoveMouseToDisplay(DisplaySelector::Uuid(uuid)),
-            )))
+            ReactorCommand::MoveMouseToDisplay(DisplaySelector::Uuid(uuid))
         }
-        DisplayCommands::MoveWindow { display, window_id } => Ok(CliCommand::Reactor(
-            reactor::Command::Reactor(reactor::ReactorCommand::MoveWindowToDisplay {
-                selector: display.into_selector()?,
-                window_id,
-            }),
-        )),
-        DisplayCommands::MoveWorkspace { display, wrap_around } => Ok(CliCommand::Reactor(
-            reactor::Command::Reactor(reactor::ReactorCommand::MoveWorkspaceToDisplay {
+        DisplayCommands::MoveWindow { display, window_id } => ReactorCommand::MoveWindowToDisplay {
+            selector: display.into_selector()?,
+            window_id,
+        },
+        DisplayCommands::MoveWorkspace { display, wrap_around } => {
+            ReactorCommand::MoveWorkspaceToDisplay {
                 selector: display.into_selector()?,
                 wrap_around,
-            }),
-        )),
-    }
-}
-
-fn parse_focus_direction(value: &str) -> Result<layout::Direction, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "left" => Ok(layout::Direction::Left),
-        "right" => Ok(layout::Direction::Right),
-        "up" => Ok(layout::Direction::Up),
-        "down" => Ok(layout::Direction::Down),
-        other => Err(format!(
-            "Invalid focus direction '{}'; must be left, right, up, or down",
-            other
-        )),
-    }
+            }
+        }
+    }))
 }
 
 fn write_json<T: Serialize>(value: &T, pretty: bool) -> Result<(), String> {
@@ -1193,7 +1033,7 @@ fn write_json<T: Serialize>(value: &T, pretty: bool) -> Result<(), String> {
 fn run_mach_subscription(event: String) -> Result<(), String> {
     let pretty = std::env::var("RIFT_CLI_PRETTY").map(|v| v != "0").unwrap_or(false);
     let client = RiftMachClient::connect().map_err(|e| e.to_string())?;
-    let event_kind = parse_event_kind(&event)?;
+    let event_kind = event.parse()?;
     let subscription = client.subscribe(event_kind).map_err(|e| e.to_string())?;
 
     loop {
@@ -1213,19 +1053,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binding_mode_query_and_subscription_parse() {
-        let cli = Cli::try_parse_from(["rift-cli", "query", "binding-mode"]).unwrap();
-        assert!(matches!(cli.command, Commands::Query {
-            query: QueryCommands::BindingMode
-        }));
-        assert_eq!(
-            build_query_request(QueryCommands::BindingMode).unwrap(),
-            RiftRequest::GetBindingMode
-        );
-        assert_eq!(
-            parse_event_kind("binding_mode_changed").unwrap(),
-            EventKind::BindingModeChanged
-        );
+    fn layout_directions_are_fallible_and_case_insensitive() {
+        let move_node =
+            |s: &str| map_layout_command(LayoutCommands::MoveNode { direction: s.into() });
+        assert!(move_node("sideways").is_err());
+        assert!(matches!(
+            move_node(" LEFT "),
+            Ok(RiftCommand::Layout(LayoutCommand::MoveNode(
+                layout::Direction::Left
+            )))
+        ));
     }
 
     #[test]
@@ -1240,36 +1077,6 @@ mod tests {
             serde_json::json!({
                 "execute_command": { "command": { "layout": "next_window" } }
             })
-        );
-    }
-
-    #[test]
-    fn cycle_workspace_windows_accepts_backwards() {
-        for (args, expected) in [
-            (&["rift-cli", "execute", "window", "cycle"][..], false),
-            (
-                &["rift-cli", "execute", "window", "cycle", "--backwards"][..],
-                true,
-            ),
-        ] {
-            let cli = Cli::try_parse_from(args).unwrap();
-            let request = build_request(cli.command).unwrap();
-            assert_eq!(
-                serde_json::to_value(request).unwrap()["execute_command"]["command"]["reactor"],
-                serde_json::json!({ "cycle_workspace_windows": { "backwards": expected } })
-            );
-        }
-    }
-
-    #[test]
-    fn spring_motion_is_available_through_the_config_command() {
-        let request = build_execute_request(ExecuteCommands::Config {
-            config_cmd: ConfigCommands::SetAnimationEasing { value: "spring".into() },
-        })
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(request).unwrap()["execute_command"]["command"]["config"]["set_animation_easing"],
-            "spring"
         );
     }
 

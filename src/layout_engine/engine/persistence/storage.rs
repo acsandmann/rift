@@ -50,15 +50,8 @@ impl LayoutEngine {
         let schema_version = snapshot.schema_version;
         let mut engine = snapshot.into_engine();
         engine.await_topology();
-        let unavailable_windows = engine.discard_unmatchable_startup_candidates(
-            |window, id| {
-                crate::sys::window_server::get_window(
-                    crate::sys::window_server::WindowServerId::new(id),
-                )
-                .is_some_and(|info| info.pid == window.pid)
-            },
-            crate::sys::app::is_bundle_running,
-        );
+        let unavailable_windows =
+            engine.discard_unmatchable_startup_candidates(crate::sys::app::is_bundle_running);
         tracing::info!(
             path = %path.display(),
             schema_version,

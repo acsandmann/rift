@@ -1,5 +1,3 @@
-use std::convert::TryFrom;
-
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDisplayHideCursor, CGDisplayShowCursor, CGError,
@@ -26,40 +24,23 @@ pub enum MouseState {
 const RIFT_SYNTHETIC_EVENT_MARKER: i64 = 0x5249_4654;
 const KEYCODE_W: u16 = 0x0d;
 
-impl From<MouseState> for u8 {
-    fn from(state: MouseState) -> u8 { state as u8 }
-}
-
-impl TryFrom<u8> for MouseState {
-    type Error = ();
-
-    fn try_from(val: u8) -> Result<Self, Self::Error> {
-        match val {
-            x if x == MouseState::Up as u8 => Ok(MouseState::Up),
-            x if x == MouseState::Down as u8 => Ok(MouseState::Down),
-            _ => Err(()),
-        }
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_MOUSE_STATE: std::cell::Cell<Option<MouseState>> = const { std::cell::Cell::new(None) };
 }
 
-pub fn get_mouse_state() -> Option<MouseState> { Some(mouse_button_state(CGMouseButton::Left)) }
+pub fn get_mouse_state() -> MouseState { mouse_button_state(CGMouseButton::Left) }
 
 pub(crate) fn is_right_mouse_down() -> bool {
     mouse_button_state(CGMouseButton::Right) == MouseState::Down
 }
 
+#[cfg_attr(test, allow(unused_variables, unreachable_code))]
 fn mouse_button_state(button: CGMouseButton) -> MouseState {
     #[cfg(test)]
-    if let Some(state) = TEST_MOUSE_STATE.with(|state| state.get()) {
-        return state;
-    }
+    return TEST_MOUSE_STATE.with(|state| state.get()).unwrap_or(MouseState::Up);
 
-    if CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, button) {
+    if CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, button) {
         MouseState::Down
     } else {
         MouseState::Up
@@ -85,8 +66,7 @@ pub fn show_mouse() -> Result<(), CGError> { cg_ok(CGDisplayShowCursor(kCGNullDi
 
 /// Ask an application to handle its standard Command-W action.
 ///
-/// Posting to the owning process preserves application-specific close behavior (for example,
-/// closing a tab or prompting to save) instead of pressing the window's AX close button.
+/// Fallback for windows without an AX close button. Tabbed applications may close only a tab.
 pub fn post_command_w(pid: crate::sys::app::pid_t) -> bool {
     let Some(key_down) = CGEvent::new_keyboard_event(None, KEYCODE_W, true) else {
         return false;

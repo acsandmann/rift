@@ -14,13 +14,6 @@ use crate::sys::hotkey::{Hotkey, HotkeySpec, Modifiers, modifiers_from_str};
 
 pub const MAX_WORKSPACES: usize = 128;
 
-// TODO: when to remove these?
-pub(super) const DEPRECATED_MAP: &[(&str, &str)] = &[
-    ("stack_windows", "toggle_stack"),
-    ("unstack_windows", "toggle_stack"),
-    ("toggle_tile_orientation", "toggle_orientation"),
-];
-
 pub fn data_dir() -> PathBuf { dirs::home_dir().unwrap().join(".rift") }
 pub fn restore_file() -> PathBuf { data_dir().join("layout.ron") }
 pub fn config_file() -> PathBuf {
@@ -63,10 +56,6 @@ pub struct VirtualWorkspaceSettings {
     pub default_workspace_count: usize,
     #[serde(default = "yes")]
     /// Automatically assign new windows to a workspace.
-    // #[setting(
-    //     label = "Auto-assign windows",
-    //     aliases = "automatically assign apps workspaces"
-    // )]
     #[setting(ignore)]
     pub auto_assign_windows: bool,
     #[serde(default = "yes")]
@@ -142,8 +131,6 @@ pub struct WorkspaceLayoutRule {
     pub display: Option<Vec<String>>,
 }
 
-// Allow specifying a workspace by numeric index or by name in the config.
-// This supports both `workspace = 2` and `workspace = "coding"` in app rules.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppWorkspaceRule {
@@ -496,7 +483,7 @@ impl VirtualWorkspaceSettings {
             ));
         }
 
-        let mut names = crate::common::collections::HashMap::default();
+        let mut names = HashMap::default();
         for index in 0..self.default_workspace_count.min(MAX_WORKSPACES) {
             let name = self.workspace_name(index);
             if let Some(first) = names.get(&name) {
@@ -524,7 +511,7 @@ impl VirtualWorkspaceSettings {
         // Rules for different apps can share a title or AX role. A rule is only a duplicate
         // when it matches exactly the same windows as an earlier one, and since the earlier
         // rule wins a tie, the later one would never apply.
-        let mut seen_matchers: crate::common::collections::HashMap<_, usize> = Default::default();
+        let mut seen_matchers: HashMap<_, usize> = Default::default();
 
         for (index, rule) in self.app_rules.iter().enumerate() {
             let size = rule.size.unwrap_or_default();
@@ -682,16 +669,15 @@ impl VirtualWorkspaceSettings {
 #[serde(deny_unknown_fields)]
 pub struct ConfigSource {
     pub settings: Settings,
-    pub keys: std::collections::BTreeMap<String, WmCommand>,
+    pub keys: BTreeMap<String, WmCommand>,
     #[serde(default)]
-    pub binding_modes:
-        std::collections::BTreeMap<String, std::collections::BTreeMap<String, WmCommand>>,
+    pub binding_modes: BTreeMap<String, BTreeMap<String, WmCommand>>,
     #[serde(default)]
     pub virtual_workspaces: VirtualWorkspaceSettings,
     /// Modifier combinations that can be reused in key bindings
     /// e.g., "comb1" = "Alt + Shift" allows using "comb1 + C" in keys
     #[serde(default)]
-    pub modifier_combinations: std::collections::BTreeMap<String, String>,
+    pub modifier_combinations: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -705,9 +691,6 @@ pub struct Config {
 
 pub type BindingModeSpecs = Vec<(String, Vec<(String, WmCommand)>)>;
 
-unsafe impl Send for Config {}
-unsafe impl Sync for Config {}
-
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 #[setting(group = "general")]
@@ -716,7 +699,7 @@ pub struct Settings {
     /// Animate windows when their layout changes.
     #[setting(
         label = "Animate window changes",
-        group = "general",
+        group = "animations",
         aliases = "animation transitions motion"
     )]
     pub animate: bool,
@@ -726,30 +709,39 @@ pub struct Settings {
         label = "Animation duration",
         scale = 1000.0,
         unit = "ms",
-        group = "general",
+        group = "animations",
         enabled_by = "animate",
         aliases = "animation speed seconds spring"
     )]
     pub animation_duration: f64,
-    #[serde(default = "default_animation_fps")]
+    #[serde(default)]
     /// Maximum window animation frame rate. Zero follows the display.
     #[setting(
-        label = "Frame rate limit (0 = automatic)",
-        group = "general",
+        label = "Frame rate limit",
+        unit = "fps",
+        group = "animations",
         enabled_by = "animate",
-        aliases = "animation fps performance"
+        aliases = "animation fps performance automatic 0"
     )]
     pub animation_fps: f64,
     #[serde(default)]
     /// Easing curve for layout transitions (`spring` default; fixed curves include `ease_out_cubic`).
     #[setting(
         label = "Animation easing",
-        group = "general",
+        group = "animations",
         choices,
         enabled_by = "animate",
         aliases = "transition curve spring motion easing"
     )]
     pub animation_easing: AnimationEasing,
+    #[serde(default = "yes")]
+    /// Keep layout animations off while macOS Reduce Motion is enabled, even when `animate` is on.
+    #[setting(
+        label = "Respect system Reduce Motion",
+        group = "animations",
+        aliases = "accessibility motion animation reduce motion"
+    )]
+    pub respect_reduce_motion: bool,
     #[serde(default = "yes")]
     /// Start Rift with automatic tiling turned off.
     #[setting(
@@ -758,6 +750,40 @@ pub struct Settings {
         aliases = "floating startup automatic tiling"
     )]
     pub default_disable: bool,
+    #[serde(default)]
+    /// Save the layout when Rift quits and restore it on the next start.
+    #[setting(
+        label = "Persist state between restarts",
+        group = "general",
+        aliases = "save restore layout quit startup master file"
+    )]
+    pub persist_state_between_restarts: bool,
+    #[serde(default)]
+    /// Check for new versions and fetch them with Homebrew. Requires a Homebrew install.
+    #[setting(
+        label = "Automatically download updates",
+        group = "updates",
+        aliases = "autoupdate auto update upgrade homebrew brew release version"
+    )]
+    pub auto_download_updates: bool,
+    #[serde(default)]
+    /// Install downloaded updates in the background, ready for Rift's next start. Requires
+    /// `auto_download_updates`.
+    #[setting(
+        label = "Automatically install updates",
+        group = "updates",
+        aliases = "autoupdate auto update upgrade version"
+    )]
+    pub auto_install_updates: bool,
+    #[serde(default)]
+    /// Restart Rift after an update is installed, once the Mac is idle. Requires
+    /// `auto_install_updates` and `rift service`.
+    #[setting(
+        label = "Automatically restart after updates",
+        group = "updates",
+        aliases = "autoupdate auto update upgrade relaunch service version"
+    )]
+    pub auto_restart_after_updates: bool,
     #[serde(default = "yes")]
     /// Move the pointer into the window when focus changes.
     #[setting(
@@ -838,7 +864,6 @@ pub struct Settings {
     )]
     pub run_on_start: Vec<String>,
 
-    /// Enable hot-reloading of the config file when it changes
     #[serde(default = "yes")]
     /// Reload the configuration automatically when the file changes.
     #[setting(
@@ -875,12 +900,12 @@ pub struct GestureSettings {
     #[serde(default)]
     #[setting(label = "Enabled", group = "main")]
     pub enabled: bool,
-    /// If true, consume horizontal swipe events owned by Rift so macOS and the
+    /// If true, consume horizontal and vertical swipe events owned by Rift so macOS and the
     /// foreground app do not also handle them.
     #[serde(default = "yes")]
-    #[setting(label = "Consume macOS workspace swipe", group = "main")]
+    #[setting(label = "Consume macOS gestures", group = "main")]
     pub consume_dock_swipe: bool,
-    /// Invert horizontal direction (swap next/prev)
+    /// Reverse the meaning of left and right swipes.
     #[serde(default)]
     #[setting(label = "Invert direction", group = "main")]
     pub invert_horizontal_swipe: bool,
@@ -888,11 +913,11 @@ pub struct GestureSettings {
     #[serde(default = "default_swipe_vertical_tolerance")]
     #[setting(label = "Vertical tolerance", group = "advanced")]
     pub swipe_vertical_tolerance: f64,
-    /// If true, attempt to skip empty workspaces on swipe (if supported)
+    /// Skip workspaces with no windows when swiping.
     #[serde(default)]
     #[setting(label = "Skip empty workspaces", group = "main")]
     pub skip_empty: bool,
-    /// Number of fingers required for swipe (default = 3)
+    /// Number of fingers required for a workspace swipe.
     #[serde(default = "default_swipe_fingers")]
     #[setting(label = "Fingers", group = "main")]
     pub fingers: usize,
@@ -900,11 +925,11 @@ pub struct GestureSettings {
     #[serde(default = "default_distance_pct")]
     #[setting(label = "Distance (%)", group = "advanced", scale = 100.0)]
     pub distance_pct: f64,
-    /// Enable haptic feedback when a swipe commits
+    /// Provide a tactile pulse when a workspace swipe is recognized.
     #[serde(default = "yes")]
     #[setting(label = "Haptic feedback", group = "main")]
     pub haptics_enabled: bool,
-    /// Haptic feedback pattern (generic | alignment | level_change)
+    /// Pattern of tactile feedback used for workspace swipes.
     #[serde(default)]
     #[setting(label = "Haptic pattern", group = "advanced", choices)]
     pub haptic_pattern: HapticPattern,
@@ -926,7 +951,6 @@ impl Default for GestureSettings {
     }
 }
 
-///
 /// Serialized values are `cmd`, `alt`, `shift`, `ctrl`, `fn`, or a combination in
 /// key-binding syntax such as `Ctrl + Alt + Shift + Meta`.
 #[derive(Debug, PartialEq, Clone, Copy, Default, Eq, SerializeDisplay, DeserializeFromStr)]
@@ -1145,7 +1169,8 @@ pub struct MenuBarSettings {
     #[setting(label = "Show fullscreen indicator", enabled_by = "enabled")]
     pub show_fullscreen_indicator: bool,
     #[serde(default = "default_layout_folder")]
-    /// Folder containing custom layout indicator images.
+    /// Folder containing saved .ron layouts shown in the menu bar’s restore menus. ~ expands to
+    /// your home directory.
     #[setting(label = "Layout folder", custom, enabled_by = "enabled")]
     pub layout_folder: PathBuf,
 }
@@ -1371,6 +1396,9 @@ impl StackLineReserve {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MissionControlSettings {
+    #[serde(default)]
+    #[setting(ignore)]
+    pub gestures: MissionControlGestureSettings,
     /// Overview-only shortcuts. An omitted map uses the built-in bindings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(ignore)]
@@ -1421,6 +1449,42 @@ pub enum OverviewCommand {
     ActualSize,
     FitWorkspace,
     FitAllWorkspaces,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, ConfigSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissionControlGestureSettings {
+    /// Swipe up to open Overview and down to dismiss it.
+    #[setting(label = "Enabled", order = 0)]
+    pub enabled: bool,
+    /// Number of fingers required for a vertical swipe.
+    #[setting(label = "Fingers", order = 1)]
+    pub fingers: usize,
+    /// Swipe down to open Overview and up to dismiss it.
+    #[setting(label = "Invert vertical direction", order = 2)]
+    pub invert_vertical: bool,
+    /// Fraction of trackpad height needed to travel all the way into Overview.
+    #[setting(label = "Swipe travel (%)", scale = 100.0, order = 3)]
+    pub distance_pct: f64,
+    /// Fraction of the transition needed to finish a slow swipe on release.
+    #[setting(label = "Commit threshold (%)", scale = 100.0, order = 4)]
+    pub commit_threshold: f64,
+    /// Maximum sideways drift as a fraction of trackpad width or a percentage above 1.
+    #[setting(label = "Horizontal tolerance", order = 5)]
+    pub horizontal_tolerance: f64,
+}
+
+impl Default for MissionControlGestureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fingers: default_swipe_fingers(),
+            invert_vertical: false,
+            distance_pct: 0.22,
+            commit_threshold: 0.25,
+            horizontal_tolerance: default_swipe_vertical_tolerance(),
+        }
+    }
 }
 
 impl MissionControlSettings {
@@ -1551,19 +1615,15 @@ pub struct LayoutSettings {
     #[serde(default)]
     #[setting(ignore)]
     pub exit_fullscreen_on_move_focus: bool,
-    /// Traditional layout configuration
     #[serde(default)]
     #[setting(ignore)]
     pub traditional: TraditionalLayoutSettings,
-    /// BSP layout configuration
     #[serde(default)]
     #[setting(ignore)]
     pub bsp: BspLayoutSettings,
-    /// Stack system configuration
     #[serde(default)]
     #[setting(ignore)]
     pub stack: StackSettings,
-    /// Master/stack layout configuration
     #[serde(default)]
     #[setting(ignore)]
     pub master_stack: MasterStackSettings,
@@ -1717,11 +1777,11 @@ pub struct MasterStackSettings {
     #[serde(flatten)]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
-    /// Fraction of space reserved for the master area (0.05..0.95)
+    /// Fraction of the tiling area reserved for the master side, from 0.05 through 0.95.
     #[serde(default = "default_master_stack_ratio")]
     #[setting(label = "Master width", custom)]
     pub master_ratio: f64,
-    /// Number of windows kept in the master area (>= 1)
+    /// Number of windows kept on the master side. Must be at least 1.
     #[serde(default = "default_master_stack_count")]
     #[setting(label = "Master windows")]
     pub master_count: usize,
@@ -1729,7 +1789,7 @@ pub struct MasterStackSettings {
     #[setting(label = "Master side", choices)]
     pub master_side: MasterStackSide,
     /// Where new windows are inserted when the master area is already full
-    #[serde(default = "default_master_stack_new_window_placement")]
+    #[serde(default)]
     #[setting(label = "New windows", choices)]
     pub new_window_placement: MasterStackNewWindowPlacement,
     /// Orientation arrangement for the master area (override default derived from master_side)
@@ -1742,26 +1802,22 @@ pub struct MasterStackSettings {
     pub stack_arrangement: Option<crate::layout_engine::Orientation>,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, ConfigEnum)]
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone, Copy, ConfigEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum MasterStackNewWindowPlacement {
+    #[default]
     Master,
     Stack,
     Focused,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, ConfigSchema)]
-#[serde(rename_all = "snake_case")]
 pub struct ScrollingGestureSettings {
     /// Enable continuous horizontal viewport gestures
     #[serde(default)]
     #[setting(order = 0)]
     pub enabled: bool,
-    /// Legacy value accepted for compatibility; scrolling animation controls gesture release.
-    #[serde(default, skip_serializing)]
-    #[setting(ignore)]
-    pub animate: Option<bool>,
-    /// Invert horizontal direction (swap left/right)
+    /// Reverse the meaning of left and right column swipes.
     #[serde(default)]
     #[setting(label = "Invert horizontal direction", order = 1)]
     pub invert_horizontal: bool,
@@ -1769,15 +1825,10 @@ pub struct ScrollingGestureSettings {
     #[serde(default = "default_swipe_vertical_tolerance")]
     #[setting(order = 5)]
     pub vertical_tolerance: f64,
-    /// Number of fingers required for scroll gesture
+    /// Number of fingers required for a column swipe.
     #[serde(default = "default_swipe_fingers")]
     #[setting(order = 2)]
     pub fingers: usize,
-    /// Retained for config compatibility; continuous scrolling uses a small intent dead zone
-    #[deprecated(since = "0.6.3")]
-    #[serde(default = "default_distance_pct")]
-    #[setting(ignore)]
-    pub distance_pct: f64,
     /// If true, scrolling past the end of the strip will trigger a workspace switch
     #[serde(default)]
     #[setting(label = "Continue into workspace swipe", order = 3)]
@@ -1790,24 +1841,22 @@ pub struct ScrollingGestureSettings {
 }
 
 impl Default for ScrollingGestureSettings {
-    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             enabled: false,
-            animate: None,
             invert_horizontal: false,
             vertical_tolerance: default_swipe_vertical_tolerance(),
             fingers: default_swipe_fingers(),
-            distance_pct: default_distance_pct(),
             propagate_to_workspace_swipe: false,
             workspace_switch_threshold: default_overscroll_threshold(),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, ConfigEnum)]
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone, Copy, ConfigEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum StackDefaultOrientation {
+    #[default]
     Perpendicular,
     Same,
     Horizontal,
@@ -1833,7 +1882,7 @@ pub struct StackSettings {
     /// - "perpendicular" (default): choose the perpendicular orientation to the parent layout
     /// - "same": use the same orientation as the parent layout
     /// - "horizontal"/"vertical": explicitly use a specific orientation
-    #[serde(default = "default_stack_orientation")]
+    #[serde(default)]
     #[setting(label = "Orientation", choices)]
     pub default_orientation: StackDefaultOrientation,
 
@@ -1899,7 +1948,7 @@ impl Default for StackSettings {
         Self {
             base: BaseLayoutSettings::default(),
             stack_offset: default_stack_offset(),
-            default_orientation: default_stack_orientation(),
+            default_orientation: StackDefaultOrientation::default(),
             prevent_focus_escape: false,
         }
     }
@@ -1912,7 +1961,7 @@ impl Default for MasterStackSettings {
             master_ratio: default_master_stack_ratio(),
             master_count: default_master_stack_count(),
             master_side: MasterStackSide::Left,
-            new_window_placement: default_master_stack_new_window_placement(),
+            new_window_placement: MasterStackNewWindowPlacement::default(),
             master_arrangement: None,
             stack_arrangement: None,
         }
@@ -1923,6 +1972,20 @@ impl Settings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
+        let swipe = &self.ui.mission_control.gestures;
+        let distance = swipe.distance_pct > 0. && swipe.distance_pct <= 1.;
+        let threshold = (0.0..=1.0).contains(&swipe.commit_threshold);
+        let drift = (0.0..=f64::MAX).contains(&swipe.horizontal_tolerance);
+        for (valid, issue) in [
+            (swipe.fingers > 0, "fingers must be at least 1"),
+            (distance, "distance_pct must be in (0, 1]"),
+            (threshold, "commit_threshold must be in [0, 1]"),
+            (drift, "horizontal_tolerance must be finite and non-negative"),
+        ] {
+            if !valid {
+                issues.push(format!("settings.ui.mission_control.gestures.{issue}"));
+            }
+        }
         if !valid_presentation_duration(self.animation_duration) {
             issues.push(format!(
                 "animation_duration must be finite, non-negative and representable, got {}",
@@ -2001,9 +2064,29 @@ impl LayoutSettings {
     }
 }
 
+pub const BUILTIN_DISPLAY_ALIAS: &str = "builtin";
+
+fn per_display_override<'a, T>(
+    map: &'a HashMap<String, T>,
+    display_uuid: Option<&str>,
+    is_builtin: bool,
+) -> Option<&'a T> {
+    display_uuid
+        .and_then(|uuid| map.get(uuid))
+        .or_else(|| is_builtin.then(|| map.get(BUILTIN_DISPLAY_ALIAS)).flatten())
+}
+
 impl ScrollingLayoutSettings {
     pub fn widths_for_display(&self, display_uuid: Option<&str>) -> (f64, f64, f64) {
-        let override_ = display_uuid.and_then(|uuid| self.per_display.get(uuid));
+        self.widths_for_screen(display_uuid, false)
+    }
+
+    pub fn widths_for_screen(
+        &self,
+        display_uuid: Option<&str>,
+        is_builtin: bool,
+    ) -> (f64, f64, f64) {
+        let override_ = per_display_override(&self.per_display, display_uuid, is_builtin);
         (
             override_.and_then(|o| o.column_width_ratio).unwrap_or(self.column_width_ratio),
             override_
@@ -2016,12 +2099,16 @@ impl ScrollingLayoutSettings {
     }
 
     pub fn effective_for_display(&self, display_uuid: Option<&str>) -> Self {
+        self.effective_for_screen(display_uuid, false)
+    }
+
+    pub fn effective_for_screen(&self, display_uuid: Option<&str>, is_builtin: bool) -> Self {
         let mut resolved = self.clone();
         (
             resolved.column_width_ratio,
             resolved.min_column_width_ratio,
             resolved.max_column_width_ratio,
-        ) = self.widths_for_display(display_uuid);
+        ) = self.widths_for_screen(display_uuid, is_builtin);
         resolved.per_display.clear();
         resolved
     }
@@ -2135,19 +2222,25 @@ impl GapSettings {
     }
 
     pub fn effective_for_display(&self, display_uuid: Option<&str>) -> GapSettings {
+        self.effective_for_screen(display_uuid, false)
+    }
+
+    pub fn effective_for_screen(
+        &self,
+        display_uuid: Option<&str>,
+        is_builtin: bool,
+    ) -> GapSettings {
         let mut resolved = GapSettings {
             outer: self.outer.clone(),
             inner: self.inner.clone(),
             per_display: HashMap::default(),
         };
-        if let Some(uuid) = display_uuid {
-            if let Some(overrides) = self.per_display.get(uuid) {
-                if let Some(outer_override) = &overrides.outer {
-                    resolved.outer = outer_override.clone();
-                }
-                if let Some(inner_override) = &overrides.inner {
-                    resolved.inner = inner_override.clone();
-                }
+        if let Some(overrides) = per_display_override(&self.per_display, display_uuid, is_builtin) {
+            if let Some(outer_override) = &overrides.outer {
+                resolved.outer = outer_override.clone();
+            }
+            if let Some(inner_override) = &overrides.inner {
+                resolved.inner = inner_override.clone();
             }
         }
         resolved
@@ -2183,14 +2276,6 @@ fn yes() -> bool { true }
 
 fn default_stack_offset() -> f64 { 40.0 }
 
-pub fn default_stack_orientation() -> StackDefaultOrientation {
-    StackDefaultOrientation::Perpendicular
-}
-
-fn default_master_stack_new_window_placement() -> MasterStackNewWindowPlacement {
-    MasterStackNewWindowPlacement::Master
-}
-
 fn default_animation_duration() -> f64 { 0.18 }
 
 fn valid_presentation_duration(seconds: f64) -> bool {
@@ -2200,8 +2285,6 @@ fn valid_presentation_duration(seconds: f64) -> bool {
         .and_then(|duration| std::time::Instant::now().checked_add(duration))
         .is_some()
 }
-
-fn default_animation_fps() -> f64 { 0.0 }
 
 fn default_layout_folder() -> PathBuf { PathBuf::from("~/.config/rift/layouts") }
 

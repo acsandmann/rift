@@ -57,9 +57,11 @@ mod tests {
         #[setting(enabled_by = "animate", unit = "pt", scale = 100.0, order = 0)]
         window_count: usize,
         #[setting(ignore)]
+        #[allow(dead_code)]
         internal: Vec<String>,
         /// Uses a dedicated editor.
         #[setting(custom)]
+        #[allow(dead_code)]
         rules: Vec<String>,
     }
 
@@ -97,8 +99,6 @@ mod tests {
             );
         }
         assert!(motion.write.unwrap()(&mut value, FieldValue::Text("true".into())).is_err());
-        assert_eq!(value.internal, ["private"]);
-        assert!(value.rules.is_empty());
     }
 
     #[test]

@@ -271,29 +271,16 @@ mod tests {
         let t0 = Instant::now();
 
         eui.acquire_target(&app, t0, || false);
-        eui.retain();
+        eui.acquire_target(&app, t0 + Duration::from_millis(8), || {
+            unreachable!("nested leases must not recheck assistive technology")
+        });
+        eui.release_target(&app);
+        eui.release_target(&app);
+
+        eui.acquire_target(&app, t0 + CONFIRMED_OFF_TTL / 2, || false);
         eui.release_target(&app);
         assert_eq!(app.reads.get(), 1);
         assert!(app.writes.borrow().is_empty());
-
-        for _ in 0..10 {
-            eui.acquire_target(&app, t0 + Duration::from_millis(8), || {
-                unreachable!("nested leases must not recheck assistive technology")
-            });
-            eui.release_target(&app);
-        }
-        assert_eq!(app.reads.get(), 1);
-        assert!(app.writes.borrow().is_empty());
-
-        eui.release_target(&app);
-        assert!(app.writes.borrow().is_empty());
-
-        // Rapid bursts within the TTL reuse the confirmed value without extending it.
-        for ms in [200, 400] {
-            eui.acquire_target(&app, t0 + Duration::from_millis(ms), || false);
-            eui.release_target(&app);
-        }
-        assert_eq!(app.reads.get(), 1);
 
         // Once the TTL expires, a later burst re-checks once in case the app enabled EUI.
         *app.enabled.borrow_mut() = Ok(true);

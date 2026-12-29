@@ -3,8 +3,6 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-#[cfg(test)]
-use tempfile::NamedTempFile;
 use tracing::Span;
 
 use super::{Event, Reactor};
@@ -24,42 +22,24 @@ pub(super) fn deserialize_app_thread_handle() -> AppThreadHandle {
 
 pub struct Record {
     file: Option<File>,
-    #[cfg(test)]
-    temp: Option<NamedTempFile>,
 }
 
 impl Record {
     pub fn new(path: Option<&Path>) -> Self {
         Self {
             file: path.map(|path| File::create(path).unwrap()),
-            #[cfg(test)]
-            temp: None,
         }
     }
 
-    #[cfg(test)]
-    pub fn new_for_test(temp: NamedTempFile) -> Self { Self { file: None, temp: Some(temp) } }
-
-    #[cfg(test)]
-    #[allow(unused)]
-    pub(super) fn temp(&mut self) -> Option<&mut NamedTempFile> { self.temp.as_mut() }
-
-    fn file(&mut self) -> Option<&mut File> {
-        #[cfg(test)]
-        return self.file.as_mut().or(self.temp.as_mut().map(|temp| temp.as_file_mut()));
-        #[cfg(not(test))]
-        self.file.as_mut()
-    }
-
     pub(super) fn start(&mut self, config: &Config, layout: &LayoutEngine) {
-        let Some(file) = self.file() else { return };
+        let Some(file) = self.file.as_mut() else { return };
         let config = ron::ser::to_string(&config).unwrap();
         let layout = layout.serialize_to_string(&Default::default());
         write!(file, "{config}\n{layout}\n").unwrap();
     }
 
     pub(super) fn on_event(&mut self, event: &Event) {
-        let Some(file) = self.file() else { return };
+        let Some(file) = self.file.as_mut() else { return };
         let Ok(line) = ron::ser::to_string(&event) else {
             return;
         };

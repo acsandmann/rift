@@ -286,7 +286,6 @@ pub fn command_catalog(input: TokenStream) -> TokenStream {
         let mut arguments = Vec::new();
         let mut argument_updates = Vec::new();
         let mut identities = Vec::new();
-        let mut schemas = Vec::new();
         for (index, variant) in data.variants.iter().enumerate() {
             let mut title = label(&variant.ident.to_string()).to_lowercase();
             if let Some(first) = title.get_mut(..1) {
@@ -324,17 +323,6 @@ pub fn command_catalog(input: TokenStream) -> TokenStream {
                 Fields::Unnamed(_) => quote!(Self::#name(..)),
             };
             identities.push(quote!(#identity => #alias));
-            let fields = variant.fields.iter().enumerate().map(|(index, field)| {
-                let name = field
-                    .ident
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| index.to_string());
-                let ty = &field.ty;
-                let ty = quote!(#ty).to_string();
-                quote!((#name, #ty))
-            });
-            schemas.push(quote!(#identity => &[#(#fields),*]));
             let kinds = [
                 ("Direction", "Direction"),
                 ("ResizeOrientation", "Orientation"),
@@ -408,9 +396,6 @@ pub fn command_catalog(input: TokenStream) -> TokenStream {
             impl #name {
                 pub fn command_kind(&self) -> &'static str {
                     match self { #(#identities),* }
-                }
-                pub fn command_fields(&self) -> &'static [(&'static str, &'static str)] {
-                    match self { #(#schemas),* }
                 }
                 pub fn command_argument(&self) -> Option<(::rift_protocol::CommandArgument, bool)> {
                     match self { #(#arguments,)* _ => None }

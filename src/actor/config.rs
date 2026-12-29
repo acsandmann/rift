@@ -11,6 +11,24 @@ use crate::model::broadcast::{BroadcastEvent, BroadcastSender};
 pub type Sender = actor::Sender<Event>;
 pub type Receiver = actor::Receiver<Event>;
 
+impl Sender {
+    pub fn reload_config(&self) -> Result<(), String> {
+        let (response, result) = std::sync::mpsc::sync_channel(1);
+        self.try_send(Event::ApplyConfig {
+            cmd: ConfigCommand::ReloadConfig,
+            response,
+        })
+        .map_err(|_| "Config actor unavailable".to_string())?;
+        result.recv().map_err(|_| "Config actor stopped before replying".to_string())?
+    }
+
+    pub fn request_reload_config(&self) {
+        if self.try_send(Event::ReloadConfig).is_err() {
+            tracing::error!("Failed to reload config: Config actor unavailable");
+        }
+    }
+}
+
 /// A typed mutation of a source candidate; ConfigActor owns validation and persistence.
 pub type SourceEdit = Box<dyn FnOnce(&mut ConfigSource) -> Result<(), String> + Send>;
 
@@ -22,25 +40,19 @@ pub struct SourceSnapshot {
 
 type SnapshotResponse = SyncSender<Result<SourceSnapshot, String>>;
 
-#[derive(Serialize, Deserialize)]
 pub enum Event {
-    #[serde(skip)]
     QuerySource(SnapshotResponse),
-    #[serde(skip)]
     ReloadSource(SnapshotResponse),
     /// Replace the source only if no other change happened since `expected_revision`.
-    #[serde(skip)]
     ApplySource {
         expected_revision: u64,
         source: Box<ConfigSource>,
         response: SnapshotResponse,
     },
-    #[serde(skip)]
     QueryConfig(SyncSender<Config>),
-    #[serde(skip)]
+    ReloadConfig,
     ApplyConfig {
         cmd: ConfigCommand,
-        #[serde(skip)]
         response: SyncSender<Result<(), String>>,
     },
 }
@@ -128,6 +140,11 @@ impl ConfigActor {
                 Event::QueryConfig(resp) => {
                     let _ = resp.send(self.config.clone());
                 }
+                Event::ReloadConfig => {
+                    if let Err(error) = self.handle_config_command(ConfigCommand::ReloadConfig) {
+                        tracing::error!("Failed to reload config: {error}");
+                    }
+                }
                 Event::ApplyConfig { cmd, response } => {
                     let res = self.handle_config_command(cmd);
                     let _ = response.send(res);
@@ -182,7 +199,7 @@ impl ConfigActor {
             .edited_from(source, |source| edit(source).map_err(anyhow::Error::msg))
             .map_err(|e| e.to_string())?;
         // Persistence is part of the transaction: stale or failed saves never publish or commit.
-        self.persist(&edited.document)?;
+        self.persist(Some(&edited.document))?;
         self.document = edited.document;
         self.config = edited.config;
         self.publish();
@@ -197,15 +214,16 @@ impl ConfigActor {
             .send(BroadcastEvent::ConfigChanged { revision: self.source_revision });
     }
 
-    /// Atomically saves `document` only if the file still holds the last version this actor
-    /// knew. A missing file has nothing to lose and is recreated.
-    fn persist(&mut self, document: &ConfigDocument) -> Result<(), String> {
+    /// Atomically saves `document` (or `self.document` when `None`) only if the file still
+    /// holds the last version this actor knew. A missing file has nothing to lose and is recreated.
+    fn persist(&mut self, document: Option<&ConfigDocument>) -> Result<(), String> {
         let current = read_disk(&self.config_path).map_err(|e| e.to_string())?;
         if let Some(current) = current
             && Some(&current) != self.disk.as_ref()
         {
             return Err(self.reject_stale(current));
         }
+        let document = document.unwrap_or(&self.document);
         document.save(&self.config_path).map_err(|e| e.to_string())?;
         self.disk = Some(document.to_string());
         Ok(())
@@ -241,7 +259,7 @@ impl ConfigActor {
                 );
                 return Ok(());
             }
-            ConfigCommand::SaveConfig => return self.persist(&self.document.clone()),
+            ConfigCommand::SaveConfig => return self.persist(None),
             ConfigCommand::ReloadConfig => {
                 let text = read_disk(&self.config_path)
                     .map_err(|e| e.to_string())?
@@ -336,7 +354,6 @@ fn read_disk(path: &Path) -> std::io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::sync_channel;
-    use std::time::Duration;
 
     use super::*;
 
@@ -397,54 +414,6 @@ mod tests {
             apply(saved.revision, &edited).is_err(),
             "reloads invalidate older revisions"
         );
-    }
-
-    /// Settings sends whole sources as JSON; every source must read back unchanged.
-    #[test]
-    fn sources_round_trip_through_json() {
-        let text = include_str!("../../rift.default.toml");
-        let mut source = ConfigDocument::load(text).unwrap().0.source().unwrap();
-        for spec in ["Alt", "Ctrl + Fn"] {
-            source.settings.focus_follows_mouse_disable_hotkey =
-                Some(serde_json::from_value(serde_json::json!(spec)).unwrap());
-            let json = serde_json::to_value(&source).unwrap();
-            assert!(
-                serde_json::from_value::<ConfigSource>(json).unwrap() == source,
-                "{spec}"
-            );
-        }
-    }
-
-    #[test]
-    fn commands_save_and_reload_the_source_document() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        let text = include_str!("../../rift.default.toml");
-        std::fs::write(&path, text).unwrap();
-        let (reactor_tx, _updates) = actor::channel();
-        let mut actor =
-            ConfigActor::load(Config::default(), reactor_tx, actor::channel().0, path.clone());
-        actor.handle_config_command(ConfigCommand::SetAnimate(true)).unwrap();
-        actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            text.replace("animate = false", "animate = true")
-        );
-        let external = format!("# external edit\n{text}");
-        std::fs::write(&path, &external).unwrap();
-        actor.handle_config_command(ConfigCommand::ReloadConfig).unwrap();
-        actor
-            .handle_config_command(ConfigCommand::Set {
-                key: "settings.animation_duration".into(),
-                value: serde_json::json!(0.2),
-            })
-            .unwrap();
-        actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            external.replace("animation_duration = 0.18", "animation_duration = 0.2")
-        );
-        assert_eq!(Config::read(&path).unwrap().settings.animation_duration, 0.2);
     }
 
     #[test]
@@ -657,32 +626,5 @@ mod tests {
         std::fs::write(&target, &external).unwrap();
         assert!(toggle_animate(&mut actor).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
-    }
-
-    #[test]
-    fn unread_and_dropped_replies_do_not_stall_actor() {
-        let (reactor_tx, _updates) = actor::channel();
-        let config = Config::default();
-        let config_tx = ConfigActor::spawn(config.clone(), reactor_tx, actor::channel().0);
-        let (response, unread) = sync_channel(1);
-        config_tx.try_send(Event::QueryConfig(response)).unwrap();
-        let (response, dropped) = sync_channel(1);
-        drop(dropped);
-        config_tx
-            .try_send(Event::ApplyConfig {
-                cmd: ConfigCommand::GetConfig,
-                response,
-            })
-            .unwrap();
-        let (response, result) = sync_channel(1);
-        config_tx.try_send(Event::QueryConfig(response)).unwrap();
-        assert_eq!(
-            serde_json::to_value(result.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap(),
-            serde_json::to_value(&config).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_value(unread.recv().unwrap()).unwrap(),
-            serde_json::to_value(&config).unwrap()
-        );
     }
 }

@@ -15,7 +15,7 @@ pub fn installed() -> Vec<(String, String)> {
             scan(&Path::new(&home).join("Applications"), 4, &mut apps);
         }
     });
-    apps.sort_by_key(|(name, _)| name.to_lowercase());
+    apps.sort_by_cached_key(|(name, _)| name.to_lowercase());
     let mut seen = std::collections::BTreeSet::new();
     apps.retain(|(_, id)| seen.insert(id.clone()));
     apps

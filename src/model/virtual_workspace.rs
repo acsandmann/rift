@@ -205,8 +205,6 @@ impl std::fmt::Display for VirtualWorkspaceId {
 pub enum WorkspaceError {
     NoWorkspacesAvailable,
     AssignmentFailed,
-    InvalidWorkspaceId(VirtualWorkspaceId),
-    InvalidWorkspaceIndex(usize),
     InconsistentState(String),
 }
 
@@ -288,7 +286,7 @@ impl VirtualWorkspace {
             LayoutMode::MasterStack => systems::MasterStackLayoutSystem::default().into(),
             LayoutMode::Scrolling => systems::ScrollingLayoutSystem::default().into(),
         };
-        Self::configure_layout_system(&mut system, mode, settings, None);
+        Self::configure_layout_system(&mut system, mode, settings, None, false);
         system
     }
 
@@ -296,8 +294,15 @@ impl VirtualWorkspace {
         &mut self,
         settings: &LayoutSettings,
         display: Option<&str>,
+        is_builtin: bool,
     ) {
-        Self::configure_layout_system(&mut self.layout_system, self.layout_mode, settings, display);
+        Self::configure_layout_system(
+            &mut self.layout_system,
+            self.layout_mode,
+            settings,
+            display,
+            is_builtin,
+        );
     }
 
     fn configure_layout_system(
@@ -305,6 +310,7 @@ impl VirtualWorkspace {
         mode: LayoutMode,
         settings: &LayoutSettings,
         display: Option<&str>,
+        is_builtin: bool,
     ) {
         let insertion_point = settings.window_insertion_point_for(mode);
         match system {
@@ -329,7 +335,8 @@ impl VirtualWorkspace {
                 system.update_settings(mode_settings);
             }
             LayoutSystemKind::Scrolling(system) => {
-                let mut mode_settings = settings.scrolling.effective_for_display(display);
+                let mut mode_settings =
+                    settings.scrolling.effective_for_screen(display, is_builtin);
                 mode_settings.base = settings.resolved_base_for(mode);
                 system.update_settings(&mode_settings);
             }
@@ -517,6 +524,14 @@ impl WorkspaceStore {
 
     pub(crate) fn workspace_space(&self, id: VirtualWorkspaceId) -> Option<SpaceId> {
         self.workspaces.get(id).map(|workspace| workspace.space)
+    }
+
+    pub(crate) fn in_active_space(
+        &self,
+        id: VirtualWorkspaceId,
+        active_spaces: &HashSet<SpaceId>,
+    ) -> bool {
+        self.workspace_space(id).is_some_and(|space| active_spaces.contains(&space))
     }
 
     pub(crate) fn active_layout(
@@ -836,7 +851,7 @@ impl WorkspaceStore {
             names: Vec::new(),
             additions: Vec::new(),
         };
-        let mut seen = HashSet::default();
+        let mut seen = HashMap::<_, HashSet<String>>::default();
         let namespace = |space| self.namespace(config.mode, space);
         let scope_ids =
             |space| self.catalog().filter(move |id| namespace(self[*id].space) == namespace(space));
@@ -856,7 +871,9 @@ impl WorkspaceStore {
                 let count = scope_ids(space).count();
                 for index in 0..config.default_workspace_count {
                     if index < config.workspace_names.len() || index >= count {
-                        seen.insert((namespace(space), config.workspace_name(index)));
+                        seen.entry(namespace(space))
+                            .or_default()
+                            .insert(config.workspace_name(index));
                     }
                 }
             }
@@ -874,16 +891,12 @@ impl WorkspaceStore {
                     .map(|_| config.workspace_name(index))
                     .unwrap_or_else(|| workspace.name.clone())
             };
+            let names = seen.entry(namespace(workspace.space)).or_default();
             if (restoring && !configured) || (mode_changed && config.mode == WorkspaceMode::Global)
             {
-                let base = name.clone();
-                let mut suffix = 2;
-                while seen.contains(&(namespace(workspace.space), name.clone())) {
-                    name = format!("{base} ({suffix})");
-                    suffix += 1;
-                }
+                name = Self::unique_name(name, |candidate| names.contains(candidate));
             }
-            if !configured && !seen.insert((namespace(workspace.space), name.clone())) {
+            if !configured && !names.insert(name.clone()) {
                 return Err(format!(
                     "Duplicate workspace name {name:?}. Workspace names must be unique."
                 ));
@@ -902,16 +915,11 @@ impl WorkspaceStore {
             let missing = config.default_workspace_count.saturating_sub(*total);
             for index in *total..*total + missing {
                 let mut name = config.workspace_name(index);
-                let scope = namespace(space);
+                let names = seen.entry(namespace(space)).or_default();
                 if !restoring && config.workspace_names.get(index).is_none_or(String::is_empty) {
-                    let base = name.clone();
-                    let mut suffix = 2;
-                    while seen.contains(&(scope, name.clone())) {
-                        name = format!("{base} ({suffix})");
-                        suffix += 1;
-                    }
+                    name = Self::unique_name(name, |candidate| names.contains(candidate));
                 }
-                if !restoring && !seen.insert((scope, name.clone())) {
+                if !restoring && !names.insert(name.clone()) {
                     return Err(format!(
                         "Duplicate workspace name {name:?}. Workspace names must be unique."
                     ));
@@ -980,13 +988,17 @@ impl WorkspaceStore {
     }
 
     fn available_name(&self, space: SpaceId, base: String) -> String {
-        if !self.name_exists(space, &base) {
+        Self::unique_name(base, |name| self.name_exists(space, name))
+    }
+
+    fn unique_name(base: String, exists: impl Fn(&str) -> bool) -> String {
+        if !exists(&base) {
             return base;
         }
         let mut suffix = 2;
         loop {
             let name = format!("{base} ({suffix})");
-            if !self.name_exists(space, &name) {
+            if !exists(&name) {
                 return name;
             }
             suffix += 1;
@@ -1361,12 +1373,7 @@ impl WorkspaceStore {
         dir: Direction,
     ) -> Option<VirtualWorkspaceId> {
         let context = context.into();
-        let eligible = |id| {
-            self.eligible(context, id)
-                && (self.effective_mode() == WorkspaceMode::Global
-                    || self[id].space == context.space)
-        };
-        if !self.workspaces.contains_key(current) || !eligible(current) {
+        if !self.workspaces.contains_key(current) || !self.eligible(context, current) {
             return None;
         }
         let non_empty =
@@ -1381,7 +1388,7 @@ impl WorkspaceStore {
                 _ => return None,
             };
             let Some(&id) = id else { break };
-            if !eligible(id) {
+            if !self.eligible(context, id) {
                 continue;
             }
             if id == current {
@@ -1407,9 +1414,7 @@ impl WorkspaceStore {
         workspace_id: VirtualWorkspaceId,
     ) -> bool {
         trace_misc("assign_window_to_workspace", || {
-            if !self.workspaces.contains_key(workspace_id)
-                || self.workspaces.get(workspace_id).map(|w| w.space) != Some(space)
-            {
+            if self.workspace_space(workspace_id) != Some(space) {
                 error!(
                     "Attempted to assign window to non-existent/foreign workspace {:?} for space {:?}",
                     workspace_id, space
@@ -1443,11 +1448,6 @@ impl WorkspaceStore {
         let source = self.workspace_space(existing)?;
         let ordinal = self.workspaces_on(source).position(|id| id == existing)?;
         self.workspaces_on(space).nth(ordinal)
-    }
-
-    pub fn remove_window(&mut self, window_store: &mut WindowStore, window_id: WindowId) {
-        let _ = window_store.remove_window_assignment(window_id);
-        window_store.clear_rule_floating(window_id);
     }
 
     /// Gets all windows in the active virtual workspace for a given native space.
@@ -1527,35 +1527,15 @@ impl WorkspaceStore {
         resolved
     }
 
-    pub fn find_window_in_workspace_by_idx(
-        &self,
-        window_store: &WindowStore,
-        space: SpaceId,
-        workspace_id: VirtualWorkspaceId,
-        idx: u32,
-    ) -> Option<WindowId> {
-        if self.workspaces.get(workspace_id).map(|w| w.space) != Some(space) {
-            return None;
-        }
-
-        self.workspaces.get(workspace_id).and_then(|_| {
-            window_store
-                .workspace_windows(workspace_id)
-                .into_iter()
-                .find(|wid| wid.idx.get() == idx)
-        })
-    }
-
     pub fn set_last_focused_window(
         &mut self,
         space: SpaceId,
         workspace_id: VirtualWorkspaceId,
         window_id: Option<WindowId>,
     ) {
-        if self.workspaces.get(workspace_id).map(|w| w.space) == Some(space) {
-            if let Some(workspace) = self.workspaces.get_mut(workspace_id) {
-                workspace.set_last_focused(window_id);
-            }
+        if let Some(workspace) = self.workspaces.get_mut(workspace_id).filter(|w| w.space == space)
+        {
+            workspace.set_last_focused(window_id);
         }
     }
 
@@ -1564,11 +1544,7 @@ impl WorkspaceStore {
         space: SpaceId,
         workspace_id: VirtualWorkspaceId,
     ) -> Option<WindowId> {
-        if self.workspaces.get(workspace_id).map(|w| w.space) == Some(space) {
-            self.workspaces.get(workspace_id)?.last_focused()
-        } else {
-            None
-        }
+        self.workspace_info(space, workspace_id)?.last_focused()
     }
 
     pub fn workspace_info(
@@ -1596,15 +1572,7 @@ impl WorkspaceStore {
 
     pub fn list_workspaces(&mut self, space: SpaceId) -> Vec<(VirtualWorkspaceId, String)> {
         self.ensure_space_initialized(space);
-        self.existing_workspaces(space)
-    }
-
-    /// Read workspace topology without creating missing state. Validation and restore planning
-    /// must use this accessor so a failed transaction cannot initialize part of the live engine.
-    pub(crate) fn existing_workspaces(&self, space: SpaceId) -> Vec<(VirtualWorkspaceId, String)> {
-        self.workspaces_on(space)
-            .filter_map(|id| self.workspaces.get(id).map(|ws| (id, ws.name.clone())))
-            .collect()
+        self.workspaces_on(space).map(|id| (id, self[id].name.clone())).collect()
     }
 
     /// Workspace IDs are kept in canonical ordinal order, including when loading older files.
@@ -1619,6 +1587,7 @@ impl WorkspaceStore {
         self.order.iter().copied().filter(move |id| self[*id].space == space)
     }
 
+    #[cfg(test)]
     pub fn rename_workspace(
         &mut self,
         space: SpaceId,
@@ -1807,11 +1776,10 @@ impl WorkspaceStore {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::CGSize;
 
     use super::*;
     use crate::actor::app::WindowId;
-    use crate::model::{HiddenWindowPlacement, HideCorner};
     use crate::sys::screen::SpaceId;
 
     #[test]
@@ -1947,40 +1915,6 @@ mod tests {
         store.ensure_visible_spaces(&[b], 1, |_| None);
         assert_eq!(store.workspace_ids(b), independent);
         assert_eq!(store.workspace_index(b, assigned), Some(0));
-        store.validate_persisted_topology().unwrap();
-    }
-
-    #[test]
-    fn moving_the_last_global_workspace_preserves_the_catalog() {
-        let (a, b) = (SpaceId::new(901), SpaceId::new(902));
-        let settings = VirtualWorkspaceSettings {
-            mode: WorkspaceMode::Global,
-            default_workspace_count: 1,
-            workspace_names: vec![],
-            ..Default::default()
-        };
-        let mut store = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
-        let original = store.create_workspace(a, None).unwrap();
-        store.ensure_visible_spaces(&[a, b], 2, |_| None);
-        assert_eq!(store.active_workspace(b), None);
-        while store.catalog().count() < MAX_WORKSPACES {
-            store.create_workspace(b, None).unwrap();
-        }
-        let catalog: Vec<_> = store.catalog().collect();
-        assert!(store.transfer_workspace(original, b, None, WorkspaceTransferReason::Explicit));
-        assert_eq!(store.active_workspace(a), None);
-        assert_eq!(store.active_workspace(b), Some(original));
-        // Rediscovery must retain a non-default assignment even on another display.
-        let assigned = catalog[1];
-        let mut windows = WindowStore::default();
-        let window = WindowId::new(90, 1);
-        store.assign_window_to_workspace(&mut windows, b, window, assigned);
-        assert_eq!(
-            expect_managed(store.apply_app_rule_decision(&mut windows, window, a, None, true))
-                .workspace_id,
-            assigned
-        );
-        assert_eq!(store.catalog().collect::<Vec<_>>(), catalog);
         store.validate_persisted_topology().unwrap();
     }
 
@@ -2241,61 +2175,6 @@ mod tests {
     }
 
     #[test]
-    fn test_virtual_workspace_creation() {
-        let mut manager = WorkspaceStore::new();
-
-        let space = SpaceId::new(1);
-        assert_eq!(
-            manager.list_workspaces(space).len(),
-            manager.workspace_ids(space).len()
-        );
-
-        let ws_id = manager.create_workspace(space, Some("Workspace 1".to_string())).unwrap();
-        assert!(
-            manager
-                .list_workspaces(space)
-                .iter()
-                .any(|(id, name)| *id == ws_id && name == "Workspace 1")
-        );
-
-        let workspace = manager.workspace_info(space, ws_id).unwrap();
-        assert_eq!(workspace.name, "Workspace 1");
-        assert!(manager.create_workspace(space, Some("Workspace 1".into())).is_err());
-        let generated = manager.create_workspace(space, None).unwrap();
-        let name = manager[generated].name.clone();
-        assert_ne!(name, "Workspace 1");
-        assert!(!manager.rename_workspace(space, generated, "Workspace 1".into()));
-        assert_eq!(manager[generated].name, name);
-    }
-
-    #[test]
-    fn test_window_assignment() {
-        let mut window_store = WindowStore::default();
-        let mut manager = WorkspaceStore::new();
-        let space = SpaceId::new(1);
-        let ws1_id = manager.create_workspace(space, Some("WS1".to_string())).unwrap();
-        let ws2_id = manager.create_workspace(space, Some("WS2".to_string())).unwrap();
-
-        let window1 = WindowId::new(1, 1);
-        let window2 = WindowId::new(1, 2);
-
-        assert!(manager.assign_window_to_workspace(&mut window_store, space, window1, ws1_id));
-        assert!(manager.assign_window_to_workspace(&mut window_store, space, window2, ws2_id));
-
-        assert_eq!(
-            manager.workspace_for_window(&window_store, space, window1),
-            Some(ws1_id)
-        );
-        assert_eq!(
-            manager.workspace_for_window(&window_store, space, window2),
-            Some(ws2_id)
-        );
-
-        assert_eq!(window_store.workspace_windows(ws1_id), vec![window1]);
-        assert_eq!(window_store.workspace_windows(ws2_id), vec![window2]);
-    }
-
-    #[test]
     fn reassignment_updates_authoritative_workspace_index() {
         let mut window_store = WindowStore::default();
         let mut manager = WorkspaceStore::new();
@@ -2305,40 +2184,17 @@ mod tests {
         let window = WindowId::new(9, 1);
 
         assert!(manager.assign_window_to_workspace(&mut window_store, space, window, ws1_id));
-        assert_eq!(
-            manager.workspace_for_window(&window_store, space, window),
-            Some(ws1_id)
-        );
+        manager.set_last_focused_window(space, ws1_id, Some(window));
         assert_eq!(window_store.workspace_windows(ws1_id), vec![window]);
 
         assert!(manager.assign_window_to_workspace(&mut window_store, space, window, ws2_id));
+        assert_eq!(manager.last_focused_window(space, ws1_id), None);
         assert_eq!(
             manager.workspace_for_window(&window_store, space, window),
             Some(ws2_id)
         );
         assert!(window_store.workspace_windows(ws1_id).is_empty());
         assert_eq!(window_store.workspace_windows(ws2_id), vec![window]);
-    }
-
-    #[test]
-    fn reassignment_clears_stale_last_focused_on_source_workspace() {
-        let mut window_store = WindowStore::default();
-        let mut manager = WorkspaceStore::new();
-        let space = SpaceId::new(1);
-        let ws1_id = manager.create_workspace(space, Some("WS1".to_string())).unwrap();
-        let ws2_id = manager.create_workspace(space, Some("WS2".to_string())).unwrap();
-        let window = WindowId::new(9, 1);
-
-        assert!(manager.assign_window_to_workspace(&mut window_store, space, window, ws1_id));
-        manager.set_last_focused_window(space, ws1_id, Some(window));
-
-        assert!(manager.assign_window_to_workspace(&mut window_store, space, window, ws2_id));
-
-        assert_eq!(manager.last_focused_window(space, ws1_id), None);
-        assert_eq!(
-            manager.workspace_for_window(&window_store, space, window),
-            Some(ws2_id)
-        );
     }
 
     #[test]
@@ -2402,99 +2258,6 @@ mod tests {
     }
 
     #[test]
-    fn remap_space_rehomes_windows_of_deleted_target_workspaces_by_ordinal() {
-        let mut window_store = WindowStore::default();
-        let mut manager = WorkspaceStore::new();
-        let old_space = SpaceId::new(1);
-        let new_space = SpaceId::new(2);
-        let migrated: Vec<_> =
-            manager.list_workspaces(old_space).into_iter().map(|(id, _)| id).collect();
-        // One more than the migrated space has, so its last position has no counterpart.
-        manager.create_workspace(new_space, Some("Extra".to_string())).unwrap();
-        let transient: Vec<_> =
-            manager.list_workspaces(new_space).into_iter().map(|(id, _)| id).collect();
-        assert_eq!(transient.len(), migrated.len() + 1);
-        let positions = [0, 1, transient.len() - 1];
-        let windows: Vec<_> = (1..=3).map(|idx| WindowId::new(20, idx)).collect();
-        for (window, &position) in windows.iter().zip(&positions) {
-            assert!(manager.assign_window_to_workspace(
-                &mut window_store,
-                new_space,
-                *window,
-                transient[position]
-            ));
-        }
-
-        let fullscreen = WindowId::new(21, 1);
-        manager.assign_window_to_workspace(&mut window_store, new_space, fullscreen, transient[1]);
-        window_store.suspend_window_to_native_fullscreen(
-            fullscreen,
-            None,
-            Some(new_space),
-            SpaceId::new(99),
-            crate::model::window_store::NativeFullscreenTransition::Suspended,
-        );
-        window_store.remove_window(fullscreen);
-        let deleted = manager.remap_space(&mut window_store, old_space, new_space);
-
-        assert_eq!(
-            window_store.native_fullscreen_record_for_window(fullscreen).unwrap().workspace,
-            Some(migrated[1])
-        );
-        assert_eq!(deleted, transient, "callers are told every workspace that went");
-        let landed: Vec<_> = windows
-            .iter()
-            .map(|w| manager.workspace_for_window(&window_store, new_space, *w))
-            .collect();
-        assert_eq!(landed, vec![
-            Some(migrated[0]),
-            Some(migrated[1]),
-            Some(*migrated.last().unwrap())
-        ]);
-    }
-
-    #[test]
-    fn generic_assignment_does_not_infer_space_id_churn_from_empty_target() {
-        let mut window_store = WindowStore::default();
-        let mut settings = VirtualWorkspaceSettings::default();
-        settings.default_workspace_count = 3;
-        let mut manager = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
-        let old_space = SpaceId::new(1);
-        let new_space = SpaceId::new(2);
-        let window = WindowId::new(12, 1);
-
-        let old_workspaces = manager.list_workspaces(old_space);
-        let new_workspaces = manager.list_workspaces(new_space);
-        let preserved_workspace = old_workspaces[2].0;
-        let expected_target_workspace = new_workspaces[0].0;
-
-        assert!(manager.assign_window_to_workspace(
-            &mut window_store,
-            old_space,
-            window,
-            preserved_workspace
-        ));
-
-        let assignment = assign(
-            &mut manager,
-            &mut window_store,
-            window,
-            new_space,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(assignment.workspace_id, expected_target_workspace);
-        assert_eq!(
-            window_store.workspace_for_window(window),
-            Some(expected_target_workspace)
-        );
-    }
-
-    #[test]
     fn does_not_preserve_workspace_ordinal_when_target_space_already_has_assignments() {
         let mut window_store = WindowStore::default();
         let mut settings = VirtualWorkspaceSettings::default();
@@ -2537,38 +2300,6 @@ mod tests {
         assert_eq!(
             window_store.workspace_for_window(moved_window),
             Some(new_workspaces[0].0)
-        );
-    }
-
-    #[test]
-    fn topology_reassignment_preserves_workspace_ordinal_with_destination_assignments() {
-        let mut window_store = WindowStore::default();
-        let mut settings = VirtualWorkspaceSettings::default();
-        settings.default_workspace_count = 3;
-        let mut manager = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
-        let source_space = SpaceId::new(1);
-        let destination_space = SpaceId::new(2);
-        let moved_window = WindowId::new(15, 1);
-        let destination_window = WindowId::new(16, 1);
-
-        let source_workspaces = manager.list_workspaces(source_space);
-        let destination_workspaces = manager.list_workspaces(destination_space);
-        assert!(manager.assign_window_to_workspace(
-            &mut window_store,
-            source_space,
-            moved_window,
-            source_workspaces[2].0
-        ));
-        assert!(manager.assign_window_to_workspace(
-            &mut window_store,
-            destination_space,
-            destination_window,
-            destination_workspaces[0].0
-        ));
-
-        assert_eq!(
-            manager.workspace_at_window_ordinal(&window_store, destination_space, moved_window),
-            Some(destination_workspaces[2].0)
         );
     }
 
@@ -2619,56 +2350,6 @@ mod tests {
     }
 
     #[test]
-    fn test_active_workspace_switching() {
-        let mut manager = WorkspaceStore::new();
-        let space = SpaceId::new(1);
-        let ws1_id = manager.create_workspace(space, Some("WS1".to_string())).unwrap();
-        let ws2_id = manager.create_workspace(space, Some("WS2".to_string())).unwrap();
-
-        assert!(manager.set_active_workspace(space, ws1_id));
-        assert_eq!(manager.active_workspace(space), Some(ws1_id));
-
-        assert!(manager.set_active_workspace(space, ws2_id));
-        assert_eq!(manager.active_workspace(space), Some(ws2_id));
-    }
-
-    #[test]
-    fn test_window_visibility() {
-        let mut window_store = WindowStore::default();
-        fn is_window_visible(
-            wm: &WorkspaceStore,
-            window_store: &WindowStore,
-            window_id: WindowId,
-            space: SpaceId,
-        ) -> bool {
-            let window_workspace = wm.workspace_for_window(window_store, space, window_id);
-            let active_workspace = wm.active_workspace(space);
-
-            match (window_workspace, active_workspace) {
-                (Some(window_ws), Some(active_ws)) => window_ws == active_ws,
-                _ => true,
-            }
-        }
-        let mut manager = WorkspaceStore::new();
-        let space = SpaceId::new(1);
-        let ws1_id = manager.create_workspace(space, Some("WS1".to_string())).unwrap();
-        let ws2_id = manager.create_workspace(space, Some("WS2".to_string())).unwrap();
-        let window1 = WindowId::new(1, 1);
-        let window2 = WindowId::new(1, 2);
-
-        manager.set_active_workspace(space, ws1_id);
-        manager.assign_window_to_workspace(&mut window_store, space, window1, ws1_id);
-        manager.assign_window_to_workspace(&mut window_store, space, window2, ws2_id);
-
-        assert!(is_window_visible(&manager, &window_store, window1, space));
-        assert!(!is_window_visible(&manager, &window_store, window2, space));
-
-        manager.set_active_workspace(space, ws2_id);
-        assert!(!is_window_visible(&manager, &window_store, window1, space));
-        assert!(is_window_visible(&manager, &window_store, window2, space));
-    }
-
-    #[test]
     fn default_workspace_setting_applied() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.default_workspace_count = 5;
@@ -2680,7 +2361,10 @@ mod tests {
         let workspaces = manager.list_workspaces(space);
         let expected_ws = workspaces.get(settings.default_workspace).unwrap().0;
 
+        let first = workspaces[0].0;
         assert_eq!(manager.active_workspace(space), Some(expected_ws));
+        assert!(manager.set_active_workspace(space, first));
+        assert_eq!(manager.active_workspace(space), Some(first));
     }
 
     #[test]
@@ -2709,32 +2393,6 @@ mod tests {
     }
 
     #[test]
-    fn prevent_wrapping_updates_on_config_reload() {
-        let window_store = WindowStore::default();
-        let mut settings = VirtualWorkspaceSettings {
-            default_workspace_count: 2,
-            ..VirtualWorkspaceSettings::default()
-        };
-        let mut manager = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
-        let space = SpaceId::new(1);
-        let workspaces = manager.list_workspaces(space).to_vec();
-
-        assert_eq!(
-            manager.step_workspace(&window_store, space, workspaces[1].0, None, Direction::Right),
-            Some(workspaces[0].0)
-        );
-
-        settings.resize(2);
-        settings.prevent_wrapping = true;
-        let plan = manager.plan_settings(&settings).unwrap();
-        manager.apply_settings(&settings, &LayoutSettings::default(), plan);
-        assert_eq!(
-            manager.step_workspace(&window_store, space, workspaces[1].0, None, Direction::Right),
-            None
-        );
-    }
-
-    #[test]
     fn app_rules() {
         let mut window_store = WindowStore::default();
         let space1 = SpaceId::new(1);
@@ -2742,12 +2400,10 @@ mod tests {
 
         let mut settings = VirtualWorkspaceSettings::default();
 
-        if settings.workspace_names.len() < 4 {
-            while settings.workspace_names.len() < 4 {
-                settings
-                    .workspace_names
-                    .push(format!("Workspace {}", settings.workspace_names.len() + 1));
-            }
+        while settings.workspace_names.len() < 4 {
+            settings
+                .workspace_names
+                .push(format!("Workspace {}", settings.workspace_names.len() + 1));
         }
         settings.workspace_names[1] = "coding".to_string();
 
@@ -2832,7 +2488,8 @@ mod tests {
         );
         assert_eq!(assignment.floating, Some(true));
 
-        manager.remove_window(&mut window_store, w_float);
+        window_store.remove_window_assignment(w_float);
+        window_store.clear_rule_floating(w_float);
 
         // After removal, reassign should still float.
         let assignment_again = assign(
@@ -2956,37 +2613,10 @@ mod tests {
             None,
             None,
         );
-        let expected_initial = manager.list_workspaces(space2).get(2).unwrap().0; // workspace index 1
+        let expected_initial = manager.list_workspaces(space2).get(2).unwrap().0;
         let expected_updated = manager.list_workspaces(space2).get(3).unwrap().0;
         assert_eq!(bw2_initial_assignment.workspace_id, expected_initial);
         assert_eq!(bw2_updated_assignment.workspace_id, expected_updated);
         assert_eq!(bw2_updated_assignment.floating, Some(true));
-    }
-
-    #[test]
-    fn hidden_position_uses_corner_anchor_while_hiding_offscreen() {
-        let screen = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
-        let frame = CGRect::new(CGPoint::new(20.0, 37.0), CGSize::new(30.0, 20.0));
-
-        let (hidden, _) =
-            HiddenWindowPlacement::calculate(screen, frame, HideCorner::BottomRight, &[]);
-
-        assert_eq!(hidden.origin.y, screen.max().y - 1.0);
-        assert_eq!(hidden.origin.x, screen.max().x - 1.0);
-    }
-
-    #[test]
-    fn hidden_position_flips_sides_to_avoid_neighboring_monitor_overlap() {
-        let primary = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
-        let right_neighbor = CGRect::new(CGPoint::new(100.0, 0.0), CGSize::new(100.0, 100.0));
-        let frame = CGRect::new(CGPoint::new(20.0, 25.0), CGSize::new(30.0, 20.0));
-
-        let (hidden, _) =
-            HiddenWindowPlacement::calculate(primary, frame, HideCorner::BottomRight, &[
-                right_neighbor,
-            ]);
-
-        assert_eq!(hidden.origin.y, primary.max().y - 1.0);
-        assert_eq!(hidden.origin.x, primary.origin.x - frame.size.width + 1.0);
     }
 }

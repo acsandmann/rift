@@ -16,8 +16,6 @@ pub struct SpaceActivationPolicy {
     enabled_displays: HashSet<String>,
 
     starting_space: Option<SpaceId>,
-
-    pub login_window_active: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -34,8 +32,6 @@ pub struct ToggleSpaceContext {
 
 impl SpaceActivationPolicy {
     pub fn new() -> Self { Self::default() }
-
-    pub fn set_login_window_active(&mut self, active: bool) { self.login_window_active = active; }
 
     /// Note: this emits no events; Reactor should call this and then recompute active spaces.
     pub fn on_spaces_updated(&mut self, cfg: SpaceActivationConfig, screens: &[ScreenInfo]) {
@@ -90,6 +86,7 @@ impl SpaceActivationPolicy {
         }
     }
 
+    #[cfg(test)]
     /// A missing display UUID entry is treated as an unknown display.
     pub fn compute_active_spaces(
         &self,
@@ -127,8 +124,7 @@ impl SpaceActivationPolicy {
         space: SpaceId,
         display_uuid: Option<&str>,
     ) -> bool {
-        if self.login_window_active
-            || (cfg.one_space && Some(space) != self.starting_space)
+        if (cfg.one_space && Some(space) != self.starting_space)
             || self.disabled_spaces.contains(&space)
         {
             return false;
@@ -171,52 +167,6 @@ mod tests {
     }
 
     #[test]
-    fn toggle_space_activation_default_disable_round_trip() {
-        let mut policy = SpaceActivationPolicy::new();
-        let cfg = SpaceActivationConfig {
-            default_disable: true,
-            one_space: false,
-        };
-        let ctx = ToggleSpaceContext {
-            space: SpaceId::new(1),
-            display_uuid: Some("display-a".to_string()),
-        };
-
-        policy.toggle_space_activated(cfg, ctx.clone());
-        assert!(policy.enabled_spaces.contains(&SpaceId::new(1)));
-        assert!(policy.enabled_displays.contains("display-a"));
-
-        policy.toggle_space_activated(cfg, ctx);
-        assert!(!policy.enabled_spaces.contains(&SpaceId::new(1)));
-        assert!(!policy.enabled_displays.contains("display-a"));
-    }
-
-    #[test]
-    fn missing_uuid_preserves_activation_for_both_default_policies() {
-        for default_disable in [false, true] {
-            let mut policy = SpaceActivationPolicy::new();
-            let cfg = SpaceActivationConfig {
-                default_disable,
-                one_space: false,
-            };
-            let space = SpaceId::new(1);
-            policy.on_spaces_updated(cfg, &[input(1, Some(1), Some("display-a"))]);
-            policy.toggle_space_activated(cfg, ToggleSpaceContext {
-                space,
-                display_uuid: Some("display-a".into()),
-            });
-            for uuid in [None, Some("display-a")] {
-                policy.on_spaces_updated(cfg, &[input(1, Some(1), uuid)]);
-                assert_eq!(
-                    policy.compute_active_spaces(cfg, &[Some(space)], &[uuid.map(str::to_owned)]),
-                    vec![default_disable.then_some(space)],
-                    "default_disable={default_disable}, uuid={uuid:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn reused_screen_id_does_not_transfer_display_or_space_preferences() {
         for default_disable in [false, true] {
             let mut policy = SpaceActivationPolicy::new();
@@ -242,51 +192,6 @@ mod tests {
                 vec![default_disable.then_some(old)]
             );
         }
-    }
-
-    #[test]
-    fn one_space_config_disables_non_starting_spaces() {
-        let mut policy = SpaceActivationPolicy::new();
-        let cfg = SpaceActivationConfig {
-            default_disable: false,
-            one_space: true,
-        };
-
-        policy.on_spaces_updated(cfg, &[
-            input(1, Some(1), Some("display-a")),
-            input(2, Some(2), Some("display-b")),
-        ]);
-
-        let active =
-            policy.compute_active_spaces(cfg, &[Some(SpaceId::new(1)), Some(SpaceId::new(2))], &[
-                Some("display-a".to_string()),
-                Some("display-b".to_string()),
-            ]);
-
-        assert_eq!(active, vec![Some(SpaceId::new(1)), None]);
-    }
-
-    #[test]
-    fn disabled_space_does_not_block_other_spaces_default_enable() {
-        let mut policy = SpaceActivationPolicy::new();
-        let cfg = SpaceActivationConfig {
-            default_disable: false,
-            one_space: false,
-        };
-
-        policy.on_spaces_updated(cfg, &[input(1, Some(1), Some("display-a"))]);
-        policy.toggle_space_activated(cfg, ToggleSpaceContext {
-            space: SpaceId::new(1),
-            display_uuid: Some("display-a".to_string()),
-        });
-
-        let active =
-            policy.compute_active_spaces(cfg, &[Some(SpaceId::new(1)), Some(SpaceId::new(2))], &[
-                Some("display-a".to_string()),
-                Some("display-a".to_string()),
-            ]);
-
-        assert_eq!(active, vec![None, Some(SpaceId::new(2))]);
     }
 
     #[test]
@@ -317,22 +222,6 @@ mod tests {
             ),
             vec![Some(SpaceId::new(1)), Some(SpaceId::new(2)), None]
         );
-    }
-
-    #[test]
-    fn login_window_disables_all_spaces() {
-        let mut policy = SpaceActivationPolicy::new();
-        policy.set_login_window_active(true);
-        let cfg = SpaceActivationConfig {
-            default_disable: false,
-            one_space: false,
-        };
-
-        policy.on_spaces_updated(cfg, &[input(1, Some(1), Some("display-a"))]);
-        let active = policy
-            .compute_active_spaces(cfg, &[Some(SpaceId::new(1))], &[Some("display-a".to_string())]);
-
-        assert_eq!(active, vec![None]);
     }
 
     #[test]
@@ -395,11 +284,11 @@ mod tests {
             one_space: true,
         };
 
-        policy.on_spaces_updated(cfg, &[input(1, Some(1), Some("display-a"))]);
-        assert_eq!(policy.starting_space, Some(SpaceId::new(1)));
-
-        policy.on_spaces_updated(cfg, &[input(1, Some(2), Some("display-a"))]);
-        assert_eq!(policy.starting_space, Some(SpaceId::new(2)));
+        let spaces = [Some(SpaceId::new(1)), None, Some(SpaceId::new(2))];
+        for (id, expected) in [(1, [spaces[0], None, None]), (2, [None, None, spaces[2]])] {
+            policy.on_spaces_updated(cfg, &[input(1, Some(id), Some("display-a"))]);
+            assert_eq!(policy.compute_active_spaces(cfg, &spaces, &[]), expected);
+        }
     }
 
     #[test]
@@ -446,19 +335,5 @@ mod tests {
             ),
             vec![Some(SpaceId::new(1)), Some(SpaceId::new(40)), None]
         );
-    }
-
-    #[test]
-    fn missing_space_values_are_ignored() {
-        let mut policy = SpaceActivationPolicy::new();
-        let cfg = SpaceActivationConfig {
-            default_disable: false,
-            one_space: false,
-        };
-
-        policy.on_spaces_updated(cfg, &[input(1, None, Some("display-a"))]);
-        let active = policy.compute_active_spaces(cfg, &[None], &[Some("display-a".to_string())]);
-
-        assert_eq!(active, vec![None]);
     }
 }

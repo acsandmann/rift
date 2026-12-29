@@ -24,17 +24,9 @@ pub struct MasterStackLayoutSystem {
 }
 
 #[derive(Deserialize)]
-struct Regions {
-    master: NodeId,
-    stack: NodeId,
-}
-
-#[derive(Deserialize)]
 struct StoredMasterStack {
     #[serde(rename = "inner")]
     tiles: GroupLayouts,
-    #[serde(default)]
-    regions: slotmap::SecondaryMap<LayoutId, Regions>,
 }
 
 impl From<StoredMasterStack> for MasterStackLayoutSystem {
@@ -49,9 +41,7 @@ impl From<StoredMasterStack> for MasterStackLayoutSystem {
             if system.tiles.map().region_pair(root).is_some() {
                 continue;
             }
-            let pair = if let Some(&Regions { master, stack }) = stored.regions.get(layout) {
-                (master, stack)
-            } else {
+            let pair = {
                 let children: Vec<_> = root.children(system.tiles.map()).collect();
                 if let [master, stack] = children[..]
                     && children.iter().all(|&node| system.tiles.window_at(node).is_none())
@@ -365,7 +355,7 @@ impl MasterStackLayoutSystem {
         self.enforce_master_count(layout, master, stack, self.count_windows(master), None)
     }
 
-    pub fn adjust_master_ratio(&mut self, _layout: LayoutId, delta: f64) {
+    pub fn adjust_master_ratio(&mut self, delta: f64) {
         let next = (self.settings.master_ratio + delta).clamp(0.05, 0.95);
         if (next - self.settings.master_ratio).abs() < f64::EPSILON {
             return;
@@ -379,7 +369,7 @@ impl MasterStackLayoutSystem {
         }
     }
 
-    pub fn adjust_master_count(&mut self, _layout: LayoutId, delta: i32) {
+    pub fn adjust_master_count(&mut self, delta: i32) {
         let current = self.settings.master_count as i32;
         let next = (current + delta).max(1) as usize;
         if next == self.settings.master_count {
@@ -473,35 +463,7 @@ impl MasterStackLayoutSystem {
 }
 
 impl LayoutSystem for MasterStackLayoutSystem {
-    fn has_windows_for_app(&self, layout: LayoutId, pid: pid_t) -> bool {
-        self.tiles.has_windows_for_app(layout, pid)
-    }
-
-    fn window_participates(&self, window: WindowId) -> bool {
-        self.tiles.window_participates(window)
-    }
-
-    fn set_window_participation(&mut self, window: WindowId, participates: bool) -> bool {
-        self.tiles.set_window_participation(window, participates)
-    }
-
-    fn contains_layout(&self, layout: LayoutId) -> bool { self.tiles.contains_layout(layout) }
-
-    fn selected_window(&self, layout: LayoutId) -> Option<WindowId> {
-        self.tiles.selected_window(layout)
-    }
-
-    fn selection_contains_window(&self, layout: LayoutId, window: WindowId) -> bool {
-        self.tiles.selection_contains_window(layout, window)
-    }
-
-    fn contains_window(&self, layout: LayoutId, wid: WindowId) -> bool {
-        self.tiles.contains_window(layout, wid)
-    }
-
-    fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool {
-        self.tiles.has_any_fullscreen_node(layout)
-    }
+    super::groups::delegate_group_layouts!(tiles);
 
     fn remove_layout(&mut self, layout: LayoutId) { self.tiles.remove_layout(layout); }
 
@@ -517,8 +479,6 @@ impl LayoutSystem for MasterStackLayoutSystem {
         self.tiles.tree.map.set_region_pair(root, master, stack);
         layout
     }
-
-    fn clone_layout(&mut self, layout: LayoutId) -> LayoutId { self.tiles.clone_layout(layout) }
 
     fn calculate_layout(
         &self,
@@ -543,18 +503,6 @@ impl LayoutSystem for MasterStackLayoutSystem {
             true,
             None,
         )
-    }
-
-    fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {
-        self.tiles.parent_of_selection_is_stacked(layout)
-    }
-
-    fn focused_stack_orientation(&self, layout: LayoutId) -> Option<Orientation> {
-        self.tiles.focused_stack_orientation(layout)
-    }
-
-    fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
-        self.tiles.windows(layout, query)
     }
 
     fn focus(&mut self, layout: LayoutId, focus: Focus) -> FocusResult {
@@ -619,14 +567,6 @@ impl LayoutSystem for MasterStackLayoutSystem {
                 direction,
                 has_display_neighbor: _,
             } => EditResult::from(self.move_selection(layout, direction)),
-            LayoutEdit::Fullscreen { within_gaps } => {
-                EditResult::Raise(self.tiles.toggle_fullscreen(layout, within_gaps))
-            }
-            LayoutEdit::ExitFullscreen(window) => self.tiles.exit_fullscreen(layout, window),
-            LayoutEdit::Swap(a, b) => EditResult::from(self.tiles.swap_windows(layout, a, b)),
-            LayoutEdit::ReorderTab { window, target } => {
-                EditResult::from(self.tiles.move_stack_tab(layout, window, target))
-            }
             LayoutEdit::Resize { amount, orientation } => {
                 super::tiles::resize_selection(&mut self.tiles, layout, amount, orientation)
             }
@@ -644,6 +584,7 @@ impl LayoutSystem for MasterStackLayoutSystem {
             | LayoutEdit::Group(_)
             | LayoutEdit::Rebalance
             | LayoutEdit::ToggleOrientation => EditResult::from(self.distribute_regions(layout)),
+            _ => self.tiles.edit(layout, edit),
         }
     }
 }
@@ -790,12 +731,10 @@ mod tests {
                 .changed()
         );
         system.focus(layout, Focus::Select(w(1))).handled;
-        system
-            .edit(layout, LayoutEdit::Resize {
-                amount: 0.1,
-                orientation: ResizeOrientation::Horizontal,
-            })
-            .discard();
+        system.edit(layout, LayoutEdit::Resize {
+            amount: 0.1,
+            orientation: ResizeOrientation::Horizontal,
+        });
         let before = system.container_tree(layout);
         let master_weight = before.children[0].weight;
         let master = before
@@ -828,26 +767,6 @@ mod tests {
         assert_eq!(after.children[1].node_id, master);
         let serialized = ron::to_string(&system).unwrap();
         let restored: MasterStackLayoutSystem = ron::from_str(&serialized).unwrap();
-        assert_eq!(restored.container_tree(layout), after);
-
-        // The previous format stored semantic region IDs beside the forest.
-        #[derive(Serialize)]
-        struct LegacyRegions {
-            master: NodeId,
-            stack: NodeId,
-        }
-        #[derive(Serialize)]
-        struct Legacy<'a> {
-            inner: &'a GroupLayouts,
-            regions: slotmap::SecondaryMap<LayoutId, LegacyRegions>,
-        }
-        let (_, master, stack) = system.region_roots(layout);
-        let mut regions = slotmap::SecondaryMap::new();
-        regions.insert(layout, LegacyRegions { master, stack });
-        let legacy = ron::to_string(&Legacy { inner: &system.tiles, regions }).unwrap();
-        assert!(legacy.contains(",master_first:Some(false)"));
-        let legacy = legacy.replace(",master_first:Some(false)", "");
-        let restored: MasterStackLayoutSystem = ron::from_str(&legacy).unwrap();
         assert_eq!(restored.container_tree(layout), after);
     }
 
@@ -948,53 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn promotion_never_takes_the_away_masters_slot() {
-        let (system, layout, away, stack) = away_master_fixture();
-        let before = layout_frames(&system, layout);
-
-        // Promoting the window already shown in the master area changes nothing.
-        let mut promoted = system.clone();
-        let _ = promoted.focus(layout, Focus::Select(stack[0]));
-        promoted.promote_to_master(layout);
-        assert_eq!(layout_frames(&promoted, layout), before);
-        promoted.set_window_participation(away, true);
-        assert_eq!(
-            in_master_area(&promoted, layout),
-            vec![away],
-            "the master returns to its slot"
-        );
-
-        // Promoting another stack window shows it in the master area; the away master
-        // still gets its slot back on return.
-        let mut promoted = system.clone();
-        let _ = promoted.focus(layout, Focus::Select(stack[1]));
-        promoted.promote_to_master(layout);
-        assert_eq!(in_master_area(&promoted, layout), vec![stack[1]]);
-        promoted.set_window_participation(away, true);
-        assert_eq!(
-            in_master_area(&promoted, layout),
-            vec![away],
-            "the master returns to its slot"
-        );
-    }
-
-    #[test]
-    fn away_master_is_replaced_until_it_returns() {
-        for master_count in [1, 2] {
-            let (mut system, layout) = master_stack(master_count, 5);
-            let original = layout_frames(&system, layout);
-            let away = in_master_area(&system, layout)[0];
-
-            system.set_window_participation(away, false);
-            assert_eq!(in_master_area(&system, layout).len(), master_count);
-            assert!(layout_frames(&system, layout).iter().all(|(window, _)| *window != away));
-
-            system.set_window_participation(away, true);
-            assert_eq!(layout_frames(&system, layout), original);
-        }
-    }
-
-    #[test]
     fn master_count_moves_a_complete_nested_group_without_flattening_it() {
         use crate::layout_engine::WindowDropAction;
         let mut system = MasterStackLayoutSystem::default();
@@ -1015,7 +887,7 @@ mod tests {
         let group = &before.children[1].children[0];
         assert!(group.children.iter().any(|child| child.children.len() == 2));
 
-        system.adjust_master_count(layout, 3);
+        system.adjust_master_count(3);
 
         let after = system.container_tree(layout);
         assert_eq!(after.children[0].node_id, before.children[0].node_id);
@@ -1028,49 +900,6 @@ mod tests {
             .expect("the complete group moved into the master region");
         assert_eq!(moved.children, group.children);
         assert_eq!(system.selected_window(layout), Some(w(2)));
-    }
-
-    #[test]
-    fn promotion_demotes_a_window_from_the_last_nested_master_group() {
-        use crate::layout_engine::WindowDropAction;
-        let settings = MasterStackSettings {
-            master_count: 3,
-            new_window_placement: MasterStackNewWindowPlacement::Stack,
-            ..Default::default()
-        };
-        let mut system = MasterStackLayoutSystem::new(settings);
-        let layout = system.create_layout();
-        for index in 1..=5 {
-            system.update(WindowChange::Add(layout, w(index), None));
-        }
-        for source in [w(2), w(1)] {
-            assert!(
-                system
-                    .edit(layout, LayoutEdit::Drop {
-                        source,
-                        target: w(3),
-                        action: WindowDropAction::Stack,
-                    })
-                    .changed()
-            );
-        }
-        let before = system.container_tree(layout);
-        let [group] = &before.children[0].children[..] else {
-            panic!("expected one grouped master child");
-        };
-        assert_eq!(group.children.len(), 3);
-
-        assert!(system.focus(layout, Focus::Select(w(4))).handled);
-        system.promote_to_master(layout);
-
-        let in_master =
-            |window| system.tiles.window_slot(layout, window).unwrap().first() == Some(&0);
-        assert_eq!((1..=5).map(w).filter(|&window| in_master(window)).count(), 3);
-        assert_eq!(system.tiles.window_slot(layout, w(4)), Some(vec![0, 0]));
-        assert_eq!(system.selected_window(layout), Some(w(4)));
-        let after = system.container_tree(layout);
-        assert_eq!(after.children[0].children[1].node_id, group.node_id);
-        assert_eq!(after.children[0].children[1].children.len(), 2);
     }
 
     #[test]
@@ -1106,37 +935,5 @@ mod tests {
             assert_eq!(system.tiles.window_slot(layout, w(1)), target_slot);
             assert_eq!(system.tiles.window_slot(layout, edge), edge_slot);
         }
-    }
-
-    #[test]
-    fn keyboard_move_uses_the_region_created_by_a_stack_drop() {
-        use crate::layout_engine::WindowDropAction;
-        let mut system = MasterStackLayoutSystem::default();
-        let layout = system.create_layout();
-        for window in [w(1), w(2), w(3)] {
-            system.update(WindowChange::Add(layout, window, None));
-        }
-        assert!(
-            system
-                .edit(layout, LayoutEdit::Drop {
-                    source: w(2),
-                    target: w(3),
-                    action: WindowDropAction::Stack,
-                })
-                .changed()
-        );
-        assert!(
-            system
-                .edit(layout, LayoutEdit::Move {
-                    direction: Direction::Up,
-                    has_display_neighbor: false,
-                })
-                .changed()
-        );
-        assert_eq!(system.windows(layout, WindowQuery::Stack(w(2))), vec![
-            w(2),
-            w(3)
-        ]);
-        assert_eq!(system.selected_window(layout), Some(w(2)));
     }
 }

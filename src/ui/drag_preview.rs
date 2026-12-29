@@ -188,8 +188,12 @@ impl DragPreview {
         if self.visible {
             with_disabled_actions(|| self.root.setOpacity(0.0));
             self.surface.flush();
-            let _ = self.window.set_alpha(0.0);
-            let _ = self.window.order_out();
+            if let Err(error) = self.window.set_alpha(0.0) {
+                tracing::warn!(?error, "Failed to set drag preview alpha");
+            }
+            if let Err(error) = self.window.order_out() {
+                tracing::warn!(?error, "Failed to order out drag preview");
+            }
             self.visible = false;
         }
     }

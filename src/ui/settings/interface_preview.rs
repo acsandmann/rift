@@ -1,5 +1,6 @@
 //! Embed the shipping cgs tab component; only the example window chrome is drawn here.
 use cgs::ui::image::Image;
+use cgs::ui::style::Color;
 use cgs::ui::tabs::{TabBar, TabBarAction, TabBarEdge, TabBarItem};
 use cgs::ui::view::NativeView;
 use cgs::ui::{CGPoint, CGRect, CGSize, Ui};
@@ -222,7 +223,11 @@ impl StackPreviewView {
     }
 
     fn draw_windows(&self) {
-        round(self.bounds(), 10.0, &NSColor::underPageBackgroundColor());
+        let paper = if Color::is_dark(self) {
+            Color::settings_card(true)
+        } else {
+            NSColor::controlBackgroundColor()
+        };
         let state = self.ivars();
         for (i, stack) in state.stacks.borrow().iter().enumerate() {
             let window = self.reserve().inset(self.group(i == 0), i == 0);
@@ -240,7 +245,7 @@ impl StackPreviewView {
                     7.0,
                     &NSColor::shadowColor().colorWithAlphaComponent(0.12),
                 );
-                round(r, 7.0, &NSColor::windowBackgroundColor());
+                round(r, 7.0, &paper);
                 if r.size.width < 28.0 || r.size.height < 28.0 {
                     continue;
                 }
@@ -288,10 +293,10 @@ impl StackPreviewView {
         }
     }
 }
-pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0)))
 }
-pub(super) fn round(r: CGRect, radius: f64, color: &NSColor) {
+fn round(r: CGRect, radius: f64, color: &NSColor) {
     color.setFill();
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius).fill();
 }

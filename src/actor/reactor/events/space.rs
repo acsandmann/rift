@@ -201,26 +201,43 @@ impl Reactor {
                 return;
             }
             self.windows.mark_window_server_observed(wsid);
+            if !matches!(kind, SpaceEventKind::Fullscreen) {
+                self.update_partial_window_server_info(changes, [info]);
+                let pid = info.pid;
+                if self.apps.contains_key(&pid) {
+                    changes.inventory(pid);
+                } else if let Some(wm) = &self.channels.wm_sender
+                    && let Some(app) =
+                        objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
+                            pid,
+                        )
+                {
+                    wm.send(WmEvent::AppLaunch(
+                        pid,
+                        AppInfo::from(&*app),
+                        crate::actor::wm_controller::AppDiscoverySource::WindowServer,
+                    ));
+                }
+                return;
+            }
         }
 
         if matches!(kind, SpaceEventKind::Fullscreen) {
-            let pid = tracked.map(|wid| wid.pid).or_else(|| {
+            let Some(pid) = tracked.map(|wid| wid.pid).or_else(|| {
                 self.windows
                     .get_window_server_info(wsid)
                     .or(window_server_info)
                     .map(|info| info.pid)
-            });
-            if pid.is_none() {
+            }) else {
                 return;
-            }
+            };
             if let Some(wid) =
-                self.windows.observe_native_fullscreen(wsid, sid, last_known_user_space, pid)
+                self.windows
+                    .observe_native_fullscreen(wsid, sid, last_known_user_space, Some(pid))
             {
                 self.reconcile_window_membership(changes, wid, None);
             }
-            if tracked.is_none()
-                && let Some(pid) = pid
-            {
+            if tracked.is_none() {
                 changes.inventory(pid);
             }
             return;
@@ -230,28 +247,10 @@ impl Reactor {
                 changes.inventory(wid.pid);
             }
             self.reconcile_native_presence(changes, wsid, sid, wid);
-        } else if known {
-            if let Some(pid) = self.windows.pending_native_fullscreen_pid_for_window_server_id(wsid)
-            {
-                changes.inventory(pid);
-            }
-        } else if let Some(window_server_info) = window_server_info {
-            self.update_partial_window_server_info(changes, [window_server_info]);
-            let pid = window_server_info.pid;
-            if self.apps.contains_key(&pid) {
-                changes.inventory(pid);
-            } else if let Some(wm) = &self.channels.wm_sender
-                && let Some(app) =
-                    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
-                        pid,
-                    )
-            {
-                wm.send(WmEvent::AppLaunch(
-                    pid,
-                    AppInfo::from(&*app),
-                    crate::actor::wm_controller::AppDiscoverySource::WindowServer,
-                ));
-            }
+        } else if let Some(pid) =
+            self.windows.pending_native_fullscreen_pid_for_window_server_id(wsid)
+        {
+            changes.inventory(pid);
         }
     }
 }

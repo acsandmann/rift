@@ -9,9 +9,9 @@ use bitflags::bitflags;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{
-    CFArray, CFData, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFArray, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::{CGError, CGEventSourceStateID, CGImage, CGWindowID};
+use objc2_core_graphics::{CGError, CGEventSourceStateID, CGWindowID};
 use objc2_foundation::NSArray;
 
 use super::process::ProcessSerialNumber;
@@ -159,22 +159,13 @@ bitflags! {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IntoPrimitive, TryFromPrimitive)]
 pub enum KnownCGSEvent {
-    DisplayWillSleep = 102,
-    DisplayDidWake = 103,
-    WindowUpdated = 723,
-    // maybe loginwindow active? kCGSEventNotificationSystemDefined = 724,
     WindowClosed = 804,
-    WindowDisplayChanged = 805,
     WindowMoved = 806,
     WindowResized = 807,
     WindowReordered = 808,
     WindowLevelChanged = 811,
     WindowUnhidden = 815,
     WindowHidden = 816,
-    MissionControlEntered = 1204,
-    /// Named in `_WSLogStringForNotifyType`; observed when the active display /
-    /// status-bar space changes, including current-space and capability updates.
-    PackagesStatusBarSpaceChanged = 1308,
     WindowTitleChanged = 1322,
     SpaceWindowCreated = 1325,
     SpaceWindowDestroyed = 1326,
@@ -195,9 +186,6 @@ pub enum KnownCGSEvent {
     WindowManagerGlobalFrontConnectionChanged = 1335,
     /// Posted from `finish_order_windows`; observed payload is 3 x u32.
     WindowOrderingGroupChanged = 1336,
-    /// Posted by `-[PKGSpaceWindowManager_commitTransaction]`; useful as a
-    /// transaction boundary even when per-window membership notifications race.
-    SpaceWindowTransactionCommitted = 1338,
     /// Posted from `finishBatchReassociateWindows`; observed payload starts with
     /// a u64 key/space followed by a u32 count and repeated window ids.
     SpaceWindowBatchReassociated = 1339,
@@ -209,20 +197,7 @@ pub enum KnownCGSEvent {
     /// Local notification from `managed_space_update_membership`; likely marks
     /// a completed space-membership mutation and may carry space/window ids.
     ManagedSpaceMembershipUpdated = 1342,
-    WorkspaceWillChange = 1400,
     WorkspaceDidChange = 1401,
-    WorkspaceWindowIsViewable = 1402,
-    WorkspaceWindowIsNotViewable = 1403,
-    WorkspaceWindowDidMove = 1404,
-    WorkspacePrefsDidChange = 1405,
-    WorkspacesWindowDragDidStart = 1411,
-    WorkspacesWindowDragDidEnd = 1412,
-    WorkspacesWindowDragWillEnd = 1413,
-    WorkspacesShowSpaceForProcess = 1414,
-    WorkspacesWindowDidOrderInOnNonCurrentManagedSpacesOnly = 1415,
-    WorkspacesWindowDidOrderOutOnNonCurrentManagedSpaces = 1416,
-    FrontmostApplicationChanged = 1508,
-    TransitionDidFinish = 1700,
     All = 0xFFFF_FFFF,
 }
 
@@ -317,18 +292,11 @@ bitflags! {
 unsafe extern "C" {
     #[allow(clashing_extern_declarations)]
     pub fn CFRelease(cf: *mut CFType);
-    pub fn CGRectMakeWithDictionaryRepresentation(
-        dict: *mut CFDictionary,
-        rect: *mut CGRect,
-    ) -> bool;
 
     pub fn _AXUIElementGetWindow(elem: *mut AXUIElement, wid: *mut CGWindowID) -> AXError;
-    pub fn _AXUIElementCreateWithRemoteToken(data: *mut CFData) -> *mut AXUIElement;
 
     pub fn CGEventCreate(source: *mut CFType) -> *mut CFType;
     pub fn CGEventSourceCreate(state: CGEventSourceStateID) -> *mut CFType;
-    pub fn CGEventSetIntegerValueField(event: *mut CFType, field: u32, value: i64);
-    pub fn CGEventSetDoubleValueField(event: *mut CFType, field: u32, value: f64);
     pub fn CGEventPost(tapLocation: CGEventTapLocation, event: *mut CFType);
     pub fn CGWarpMouseCursorPosition(point: CGPoint) -> CGError;
     pub fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut CFType, interval: f64);
@@ -358,18 +326,12 @@ unsafe extern "C" {
         callback: Option<unsafe extern "C" fn(u32, u32, *mut c_void)>,
         user_info: *mut c_void,
     );
-    pub fn CGDisplayRemoveReconfigurationCallback(
-        callback: Option<unsafe extern "C" fn(u32, u32, *mut c_void)>,
-        user_info: *mut c_void,
-    );
 
     pub safe fn CGSetLocalEventsSuppressionInterval(int: f32);
     pub safe fn CGEnableEventStateCombining(enable: bool);
 
     pub fn SLSServerPort(zero: *mut c_void) -> u32;
     pub fn SLSWindowManagementBridgeSetDelegate(delegate: *mut c_void) -> CGError;
-    pub safe fn SLSDisableUpdate(cid: cid_t) -> i32;
-    pub safe fn SLSReenableUpdate(cid: cid_t) -> i32;
     pub fn _SLPSSetFrontProcessWithOptions(
         psn: *const ProcessSerialNumber,
         wid: u32,
@@ -421,8 +383,6 @@ unsafe extern "C" {
         display_uuids: *mut CFArray<CFString>,
         role: u64,
     ) -> *mut CFArray<CFNumber>;
-    pub fn SLSCopyAssociatedWindows(cid: cid_t, wid: u32) -> *mut CFArray<CFNumber>;
-    pub fn SLSManagedDisplayGetCurrentSpace(cid: cid_t, uuid: *mut CFString) -> u64;
     pub fn SLSCopyActiveMenuBarDisplayIdentifier(cid: cid_t) -> *mut CFString;
     pub fn SLSSetActiveMenuBarDisplayIdentifier(
         cid: cid_t,
@@ -447,16 +407,13 @@ unsafe extern "C" {
     pub fn SLSWindowQuerySetValue(query: *mut CFType, key: *mut CFString, value: *mut CFType);
     pub fn SLSWindowQueryRun(cid: c_int, query: *mut CFType, flags: c_int) -> *mut CFType;
     pub fn SLSWindowQueryResultCopyWindows(query: *mut CFType) -> *mut CFType;
-    pub fn SLSGetWindowLevel(cid: cid_t, wid: u32, level: *mut i32) -> CGError;
 
     pub fn SLSWindowIteratorAdvance(iterator: *mut CFType) -> bool;
     pub fn SLSWindowIteratorGetParentID(iterator: *mut CFType) -> u32;
     pub fn SLSWindowIteratorGetWindowID(iterator: *mut CFType) -> u32;
     pub fn SLSWindowIteratorGetTags(iterator: *mut CFType) -> u64;
-    pub fn SLSWindowIteratorGetAttributes(iterator: *mut CFType) -> u64;
     pub fn SLSWindowIteratorGetLevel(iterator: *mut CFType) -> c_int;
     pub fn SLSWindowIteratorGetCount(iterator: *mut CFType) -> c_int;
-    pub fn SLSWindowIteratorGetAttachedWindowCount(iterator: *mut CFType) -> c_int;
     pub fn SLSWindowIteratorGetPID(iterator: *mut CFType) -> c_int;
     pub fn SLSWindowIteratorGetBounds(iterator: *mut CFType) -> CGRect;
     pub fn SLSWindowIteratorCopyTitle(iterator: *mut CFType) -> *mut CFString;
@@ -486,20 +443,4 @@ unsafe extern "C" {
         psn: *const ProcessSerialNumber,
         out_cid: *mut c_int,
     ) -> c_int;
-
-    pub fn SLSHWCaptureWindowList(
-        cid: cid_t,
-        window_list: *const u32,
-        window_count: c_int,
-        options: u32,
-    ) -> *mut CFArray<CGImage>;
-
-    pub fn SLSSetWindowShadowParameters(
-        cid: cid_t,
-        wid: u32,
-        std: f64,
-        density: f64,
-        x_offset: u32,
-        y_offset: u32,
-    ) -> CGError;
 }

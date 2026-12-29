@@ -9,7 +9,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tracing::{debug, info, warn};
 
 use crate::actor::config::{self as config_actor, Event as ConfigEvent};
-use crate::common::config::{self, ConfigCommand};
+use crate::common::config;
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -161,24 +161,13 @@ impl ConfigWatcher {
                 }
             }
         }
-        if let Err(error) = self.request_reload() {
+        info!("requesting config reload");
+        if let Err(error) = self.config_tx.reload_config() {
             self.last_text = None;
             warn!("Failed to reload config: {error}");
         } else {
             debug!("config reloaded successfully");
         }
-    }
-
-    fn request_reload(&self) -> Result<(), String> {
-        info!("requesting config reload");
-        let (response, result) = std::sync::mpsc::sync_channel(1);
-        self.config_tx
-            .try_send(ConfigEvent::ApplyConfig {
-                cmd: ConfigCommand::ReloadConfig,
-                response,
-            })
-            .map_err(|_| "Config actor unavailable".to_string())?;
-        result.recv().map_err(|_| "Config actor stopped before replying".to_string())?
     }
 
     fn query_config(&self) -> Result<config::Config, ()> {

@@ -22,7 +22,8 @@ impl Reactor {
         if !info.is_standard || info.is_minimized {
             return;
         }
-        if self.layout_manager.layout_engine.space_with_window(incoming).is_some() {
+        let engine = &self.layout_manager.layout_engine;
+        if engine.space_with_window(&self.windows, incoming).is_some() {
             return;
         }
         let native_frame = std::cell::OnceCell::<Option<CGRect>>::new();
@@ -33,8 +34,8 @@ impl Reactor {
             .filter_map(|old| {
                 let window = self.windows.window(old)?;
                 let wsid = window.info.sys_id?;
-                let space = self.layout_manager.layout_engine.space_with_window(old)?;
-                if Some(wsid) == info.sys_id
+                let space = engine.space_with_window(&self.windows, old)?;
+                if wsid == incoming_wsid
                     || !self.is_space_active(space)
                     || self.window_in_non_active_workspace(space, old)
                     || !(info.has_native_tabs || window.info.has_native_tabs)
@@ -43,8 +44,7 @@ impl Reactor {
                             .get_or_init(|| {
                                 #[cfg(not(test))]
                                 {
-                                    info.sys_id
-                                        .and_then(window_server::get_window)
+                                    window_server::get_window(incoming_wsid)
                                         .map(|window| window.frame)
                                 }
                                 #[cfg(test)]
@@ -87,7 +87,8 @@ impl Reactor {
         let Some(window) = self.windows.window(old) else {
             return false;
         };
-        let Some(space) = self.layout_manager.layout_engine.space_with_window(old) else {
+        let Some(space) = self.layout_manager.layout_engine.space_with_window(&self.windows, old)
+        else {
             return false;
         };
         if self.windows.is_claimed(old)

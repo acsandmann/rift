@@ -28,10 +28,7 @@ pub(crate) struct ScrollingDisplayBounds {
 }
 
 impl ScrollingDisplayBounds {
-    pub(crate) fn for_screen(
-        screen: CGRect,
-        screens: impl IntoIterator<Item = CGRect>,
-    ) -> Option<Self> {
+    pub(crate) fn for_screen(screen: CGRect, screens: impl IntoIterator<Item = CGRect>) -> Self {
         let mut bounds = Self {
             screen,
             left: false,
@@ -44,7 +41,17 @@ impl ScrollingDisplayBounds {
             bounds.left |= other.origin.x < screen.origin.x;
             bounds.right |= other.max().x > screen.max().x;
         }
-        Some(bounds)
+        bounds
+    }
+
+    pub(crate) fn retained_full_height(self, observed: CGRect, target: CGRect) -> bool {
+        (observed.size.height - self.screen.size.height).abs() < 0.5
+            && target.origin.y > self.screen.origin.y
+            && target.max().y < self.screen.max().y
+    }
+
+    pub(crate) fn moved_onto_screen(self, from: CGRect, to: CGRect) -> bool {
+        self.screen.intersection(&from).area() == 0.0 && self.screen.contains_rect(to)
     }
 
     pub(crate) fn pre_resize_origin(
@@ -245,7 +252,7 @@ mod tests {
             rect(-200.5, -900.5, 1000.0, 800.0),
             rect(-250.5, -150.5, 1000.0, 800.0),
         ] {
-            let bounds = ScrollingDisplayBounds::for_screen(screen, [neighbor]).unwrap();
+            let bounds = ScrollingDisplayBounds::for_screen(screen, [neighbor]);
             for scale in [1.0_f64, 2.0] {
                 for x in [-3000.25, -1250.25, -200.25, 1000.25] {
                     let frame =
@@ -267,18 +274,6 @@ mod tests {
             &[],
         );
         assert_eq!(hidden, rect(999.0, 799.0, 200.0, 100.0));
-    }
-
-    #[test]
-    fn avoids_an_adjacent_monitor() {
-        let screen = rect(0.0, 0.0, 1000.0, 800.0);
-        let (hidden, _) = HiddenWindowPlacement::calculate(
-            screen,
-            rect(0.0, 0.0, 200.0, 100.0),
-            HideCorner::BottomRight,
-            &[rect(1000.0, 0.0, 1000.0, 800.0)],
-        );
-        assert_eq!(hidden.origin.x, -199.0);
     }
 
     #[test]

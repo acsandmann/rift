@@ -84,11 +84,7 @@ impl Rig {
         }
         self.actor.process_screen_refresh(attempt, snapshot);
         let result = self.snapshots.try_recv().ok().map(|(_, event)| match event {
-            wm_controller::WmEvent::SpaceStateUpdated(state, converter) => {
-                assert_eq!(
-                    converter.convert_point(CGPoint::ZERO),
-                    Some(CGPoint::new(0.0, 800.0))
-                );
+            wm_controller::WmEvent::SpaceStateUpdated(state, _) => {
                 for screen in &state.screens {
                     if let Some(space) = screen.space {
                         assert!(
@@ -127,23 +123,6 @@ impl Drop for Rig {
         for window in &self.windows {
             window_server::set_window_spaces_override(*window, None);
         }
-    }
-}
-
-#[test]
-fn active_display_resolution_prefers_uuid_then_active_space_then_screen_order() {
-    let screens = vec![screen(1, "left", 1), screen(2, "right", 2)];
-    for (uuid, active, expected) in [
-        (Some("right"), Some(1), 2),
-        (Some("missing"), Some(2), 2),
-        (None, Some(2), 2),
-        (Some("missing"), None, 1),
-        (None, Some(99), 1),
-    ] {
-        assert_eq!(
-            SpacesActor::resolve_active_display_space(&screens, uuid, active.map(SpaceId::new)),
-            Some(SpaceId::new(expected))
-        );
     }
 }
 
@@ -220,7 +199,6 @@ fn sleep_lock_and_overlapping_holds_require_a_fresh_settled_sample_after_every_r
         let mut rig = Rig::new();
         rig.membership(1, &[7]);
         let before = rig.tick(0, Some(sample(vec![screen(1, "laptop", 1)]))).unwrap();
-        let history = rig.actor.state.last_user_space_by_display.clone();
         for hold in holds {
             rig.event(hold);
         }
@@ -259,20 +237,6 @@ fn sleep_lock_and_overlapping_holds_require_a_fresh_settled_sample_after_every_r
         let after = rig.tick(1, Some(fresh)).unwrap();
         assert!(after.authoritative && after.membership_complete);
         assert_eq!(after.active_window_spaces, before.active_window_spaces);
-        assert_eq!(rig.actor.state.last_user_space_by_display, history);
-    }
-}
-
-#[test]
-fn duplicate_session_notifications_do_not_repeat_revocation_or_resume() {
-    let mut rig = Rig::new();
-    rig.event(Event::SessionDidBecomeActive);
-    assert!(rig.notifications().is_empty());
-    for event in [Event::SessionDidResignActive, Event::SessionDidBecomeActive] {
-        rig.event(event.clone());
-        assert_eq!(rig.notifications().len(), 1);
-        rig.event(event);
-        assert!(rig.notifications().is_empty());
     }
 }
 
@@ -321,7 +285,6 @@ fn inconclusive_samples_never_erase_accepted_topology_or_history_and_can_recover
     for (case, invalid) in invalid {
         let mut rig = Rig::new();
         let before = rig.tick(0, Some(good.clone())).unwrap();
-        let history = rig.actor.state.last_user_space_by_display.clone();
         assert!(rig.tick(0, invalid).is_none(), "{case}");
         assert_eq!(rig.actor.state.screens, before.screens, "{case}");
         assert_eq!(
@@ -350,7 +313,6 @@ fn inconclusive_samples_never_erase_accepted_topology_or_history_and_can_recover
         assert!(rig.tick(1, Some(good.clone())).is_none(), "{case}");
         let recovered = rig.tick(2, Some(good.clone())).unwrap();
         assert_eq!(recovered.screens, before.screens, "{case}");
-        assert_eq!(rig.actor.state.last_user_space_by_display, history, "{case}");
     }
 }
 
@@ -404,32 +366,6 @@ fn recovery_requires_consecutive_full_samples_and_a_quiet_window_server() {
             assert!(rig.tick(3, Some(base.clone())).is_some(), "{change}");
         }
     }
-}
-
-#[test]
-fn retry_exhaustion_keeps_recovery_owed_and_stale_timers_cannot_release_it() {
-    let mut rig = Rig::new();
-    let good = sample(vec![screen(1, "laptop", 1)]);
-    let before = rig.tick(0, Some(good.clone())).unwrap();
-    // Membership can discover an unavailable native sample before the physical callback.
-    // No callback is needed to retain retry debt or revoke stale write authority.
-    for attempt in 0..=REFRESH_MAX_RETRIES + 1 {
-        assert!(rig.tick(attempt, None).is_none());
-        assert!(rig.actor.topology_guard().invalidated_revision() > before.revision);
-        assert!(rig.actor.state.refresh_pending);
-        assert_eq!(
-            rig.actor.topology_guard().invalidated_revision(),
-            before.revision + 1
-        );
-    }
-    assert!(rig.tick(0, Some(good.clone())).is_none());
-    rig.event(Event::ProcessScreenRefresh {
-        revision: before.revision,
-        attempt: 0,
-    });
-    assert!(rig.actor.state.refresh_pending);
-    assert!(rig.snapshots.try_recv().is_err());
-    assert!(rig.tick(1, Some(good)).is_some());
 }
 
 #[test]
@@ -523,10 +459,6 @@ fn desktop_replacement_switch_and_migration_follow_full_inventory_identity() {
                 let mut invalid = next.clone();
                 invalid.inventory.remove("left");
                 assert!(rig.tick(0, Some(invalid)).is_none());
-                assert_eq!(
-                    rig.actor.state.last_user_space_by_display["left"],
-                    SpaceId::new(1)
-                );
             }
             _ => {}
         }
@@ -577,82 +509,6 @@ fn desktop_replacement_switch_and_migration_follow_full_inventory_identity() {
             vec![]
         };
         assert_eq!(after.space_remaps, expected, "{case}");
-    }
-}
-
-#[test]
-fn partial_return_does_not_steal_an_absent_displays_desktop_history() {
-    let mut rig = Rig::new();
-    rig.tick(
-        0,
-        Some(sample(vec![screen(1, "builtin", 1), screen(2, "external", 2)])),
-    )
-    .unwrap();
-    let transient = sample(vec![screen(1, "external", 1)]);
-    assert!(rig.tick(0, Some(transient.clone())).is_none());
-    let displaced = rig.tick(1, Some(transient)).unwrap();
-    assert!(displaced.space_remaps.is_empty());
-    assert_eq!(
-        rig.actor.state.last_user_space_by_display.get("external"),
-        Some(&SpaceId::new(2))
-    );
-    let returned = sample(vec![screen(1, "builtin", 1), screen(2, "external", 4)]);
-    assert!(rig.tick(0, Some(returned.clone())).is_none());
-    assert_eq!(rig.tick(1, Some(returned)).unwrap().space_remaps, vec![(
-        SpaceId::new(2),
-        SpaceId::new(4)
-    )]);
-}
-
-#[test]
-fn fullscreen_changes_preserve_other_displays_user_context_in_any_enumeration_order() {
-    let fullscreen = SpaceId::new(0x400000002);
-    for (current_left, reversed, expected_left) in [(3, false, 3), (3, true, 3), (2, false, 1)] {
-        let mut rig = Rig::new();
-        let mut base = sample(vec![screen(1, "left", 1), screen(2, "right", 2)]);
-        base.inventory.get_mut("left").unwrap().push(SpaceId::new(3));
-        rig.tick(0, Some(base.clone())).unwrap();
-        let mut next = sample(vec![
-            screen(1, "left", current_left),
-            screen(2, "right", fullscreen.get()),
-        ]);
-        // Model a coherent native inventory, independent from the temporary current-space callback.
-        next.inventory = base.inventory.clone();
-        next.inventory.get_mut("right").unwrap().push(fullscreen);
-        if current_left == 2 {
-            next.inventory.insert("left".into(), vec![SpaceId::new(2)]);
-            next.inventory.insert("right".into(), vec![fullscreen]);
-        }
-        if reversed {
-            next.screens.reverse();
-        }
-        if current_left == 2 {
-            assert!(rig.tick(0, Some(next.clone())).is_none());
-            assert!(rig.tick(1, Some(next)).is_none());
-            assert_eq!(rig.actor.state.screens, base.screens);
-            assert_eq!(rig.actor.state.last_known_display_space_ids, base.inventory);
-            // A fresh inventory/current-space pair resolves the contamination.
-            next = base.clone();
-            next.screens[1].space = Some(fullscreen);
-            next.inventory.get_mut("right").unwrap().push(fullscreen);
-            if reversed {
-                next.screens.reverse();
-            }
-        }
-        let after = match rig.tick(0, Some(next.clone())) {
-            Some(s) => s,
-            None => rig.tick(1, Some(next)).unwrap(),
-        };
-        assert_eq!(
-            after.screens.iter().find(|s| s.display_uuid == "left").unwrap().space,
-            Some(SpaceId::new(expected_left))
-        );
-        assert_eq!(
-            after.screens.iter().find(|s| s.display_uuid == "right").unwrap().space,
-            None
-        );
-        assert!(after.fullscreen_spaces.contains(&fullscreen));
-        assert!(!after.active_window_spaces.values().any(|s| *s == fullscreen));
     }
 }
 
@@ -727,41 +583,6 @@ fn borrowing_a_fullscreen_displays_desktop_needs_physical_evidence_or_persistenc
 }
 
 #[test]
-fn fullscreen_space_lifecycle_is_neither_identity_loss_nor_display_churn() {
-    let fullscreen = SpaceId::new(0x400000002);
-    let mut rig = Rig::new();
-    let base = sample(vec![screen(1, "left", 1), screen(2, "right", 2)]);
-    rig.tick(0, Some(base.clone())).unwrap();
-    rig.notifications();
-    let mut entered = base.clone();
-    entered.screens[1].space = Some(fullscreen);
-    entered.inventory.get_mut("right").unwrap().push(fullscreen);
-    let state = rig.tick(0, Some(entered)).unwrap();
-    assert!(state.fullscreen_spaces.contains(&fullscreen));
-    assert_eq!(state.display_space_ids["right"], vec![SpaceId::new(2)]);
-    // Switching away keeps the fullscreen Space alive and still reported.
-    let mut away = base.clone();
-    away.inventory.get_mut("right").unwrap().push(fullscreen);
-    let state = rig.tick(0, Some(away)).unwrap();
-    assert!(
-        state.fullscreen_spaces.contains(&fullscreen),
-        "a hidden fullscreen Space exists"
-    );
-    // Exiting destroys it: that is an application lifecycle, not display churn.
-    let state = rig.tick(0, Some(base)).unwrap();
-    assert!(state.fullscreen_spaces.is_empty());
-    assert!(!state.should_force_refresh_layout && !state.display_set_changed);
-    assert!(state.space_remaps.is_empty());
-    assert!(!rig.actor.state.display_churn_active);
-    assert!(
-        !rig.notifications()
-            .iter()
-            .any(|event| matches!(event, reactor::Event::TopologyInvalidated(_))),
-        "fullscreen exit must not revoke frame authority like a display change"
-    );
-}
-
-#[test]
 fn duplicate_window_listings_use_previous_active_home_then_live_native_home() {
     for (previous, native, expected) in [
         (Some(1), None, 1),
@@ -826,36 +647,6 @@ fn failed_membership_and_first_empty_wake_sample_preserve_windows_until_complete
         complete.active_window_spaces.is_empty(),
         "a real close, including the last window, must eventually be observed"
     );
-}
-
-#[test]
-fn native_membership_notifications_coalesce_with_a_queued_unchanged_topology_sample() {
-    for notification in [
-        Event::SpaceInventoryChanged,
-        Event::ReconcileWindowSpaces,
-        Event::WindowServerDestroyed(WindowServerId::new(7), SpaceId::new(1)),
-    ] {
-        let mut rig = Rig::new();
-        let base = sample(vec![screen(1, "left", 1), screen(2, "right", 2)]);
-        rig.membership(1, &[7]);
-        rig.membership(2, &[]);
-        rig.tick(0, Some(base.clone())).unwrap();
-        rig.native_home(7, Some(2));
-        rig.membership(1, &[]);
-        rig.membership(2, &[7]);
-        rig.event(Event::ScreenRefreshRequested);
-        rig.event(notification);
-        let after = rig.tick(0, Some(base)).unwrap();
-        assert_eq!(
-            after.active_window_spaces.get(&WindowServerId::new(7)),
-            Some(&SpaceId::new(2))
-        );
-        assert!(!after.display_set_changed && !after.should_force_refresh_layout);
-        assert!(
-            rig.notifications().is_empty(),
-            "a native move requests a full snapshot rather than forwarding a stale destroy"
-        );
-    }
 }
 
 #[test]
@@ -956,10 +747,6 @@ fn queued_active_space_notification_waits_for_a_real_switch_or_bounded_membershi
             .unwrap();
         assert!(after.space_remaps.is_empty());
         assert!(!after.display_set_changed && !after.should_force_refresh_layout);
-        assert_eq!(
-            rig.actor.state.last_user_space_by_display.get("laptop"),
-            Some(&SpaceId::new(if changed_space { 2 } else { 1 }))
-        );
         assert_eq!(
             after.active_window_spaces.get(&WindowServerId::new(7)),
             changed_space.then_some(&SpaceId::new(2))

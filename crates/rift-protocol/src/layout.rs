@@ -2,15 +2,12 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Orientation {
+    #[default]
     Horizontal,
     Vertical,
-}
-
-impl Default for Orientation {
-    fn default() -> Self { Self::Horizontal }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,25 +52,15 @@ impl Direction {
             Self::Down => Self::Up,
         }
     }
-
-    pub fn step(self, index: usize, len: usize) -> usize {
-        match self {
-            Self::Left => (index + len - 1) % len,
-            Self::Right => (index + 1) % len,
-            Self::Up | Self::Down => 0,
-        }
-    }
 }
 
-impl From<String> for Direction {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "left" => Self::Left,
-            "right" => Self::Right,
-            "up" => Self::Up,
-            "down" => Self::Down,
-            _ => panic!("Invalid direction string: {value}"),
-        }
+impl std::str::FromStr for Direction {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim().to_ascii_lowercase();
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&value))
+            .map_err(|err| err.to_string())
     }
 }
 

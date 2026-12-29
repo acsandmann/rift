@@ -18,6 +18,7 @@ use crate::model::{
     AppRuleEngine, FloatingPositionStore, VirtualWorkspaceId, WindowStore, WorkspaceStore,
 };
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::{WindowServerId, get_window};
 
 static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -68,12 +69,19 @@ impl WindowFingerprint {
     fn of(id: WindowId, window: &WindowState) -> Self {
         Self {
             window_server_id: window.info.sys_id.map(|id| id.as_u32()),
-            title: Some(window.info.title.clone()).filter(|title| !title.trim().is_empty()),
+            title: (!window.info.title.trim().is_empty()).then(|| window.info.title.clone()),
             width: window.frame_monotonic.size.width,
             height: window.frame_monotonic.size.height,
             app_id: (window.info.bundle_id.clone())
                 .or_else(|| crate::sys::app::bundle_info_for_pid(id.pid).0),
         }
+    }
+
+    /// Whether the saved window is still open in the process that owned it.
+    fn is_open(&self, pid: pid_t) -> bool {
+        self.window_server_id
+            .and_then(|id| get_window(WindowServerId::new(id)))
+            .is_some_and(|info| info.pid == pid)
     }
 
     /// A fallback must never cross two known bundle identities: titles such as "Untitled" and

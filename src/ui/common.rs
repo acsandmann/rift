@@ -1,17 +1,17 @@
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 #[derive(Clone, Copy, Debug)]
-pub struct WindowLayoutMetrics {
-    pub scale: f64,
-    pub x_offset: f64,
-    pub y_offset: f64,
-    pub min_x: f64,
-    pub min_y: f64,
-    pub disp_h: f64,
+pub(super) struct WindowLayoutMetrics {
+    scale: f64,
+    x_offset: f64,
+    y_offset: f64,
+    min_x: f64,
+    min_y: f64,
+    disp_h: f64,
 }
 
 impl WindowLayoutMetrics {
-    pub fn rect_for(&self, window: &CGRect, min_size: f64, gap: f64) -> CGRect {
+    pub(super) fn rect_for(&self, window: &CGRect, min_size: f64, gap: f64) -> CGRect {
         let wx = window.origin.x - self.min_x;
         let wy_top = window.origin.y - self.min_y + window.size.height;
         let wy = self.disp_h - wy_top;
@@ -36,39 +36,21 @@ impl WindowLayoutMetrics {
     }
 }
 
-pub fn compute_window_layout_metrics(
+pub(super) fn compute_window_layout_metrics(
     windows: &[CGRect],
     bounds: CGRect,
     inset: f64,
-    scale_factor: f64,
-    max_scale: Option<f64>,
-) -> Option<WindowLayoutMetrics> {
-    if windows.is_empty() {
-        return None;
-    }
-
+) -> WindowLayoutMetrics {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
 
     for w in windows {
-        let x0 = w.origin.x;
-        let y0 = w.origin.y;
-        let x1 = x0 + w.size.width;
-        let y1 = y0 + w.size.height;
-        if x0 < min_x {
-            min_x = x0;
-        }
-        if y0 < min_y {
-            min_y = y0;
-        }
-        if x1 > max_x {
-            max_x = x1;
-        }
-        if y1 > max_y {
-            max_y = y1;
-        }
+        min_x = min_x.min(w.origin.x);
+        min_y = min_y.min(w.origin.y);
+        max_x = max_x.max(w.origin.x + w.size.width);
+        max_y = max_y.max(w.origin.y + w.size.height);
     }
 
     let disp_w = (max_x - min_x).max(1.0);
@@ -79,19 +61,16 @@ pub fn compute_window_layout_metrics(
     let cw = (bounds.size.width - 2.0 * inset).max(1.0);
     let ch = (bounds.size.height - 2.0 * inset).max(1.0);
 
-    let mut scale = (cw / disp_w).min(ch / disp_h) * scale_factor;
-    if let Some(max_scale) = max_scale {
-        scale = scale.min(max_scale);
-    }
+    let scale = (cw / disp_w).min(ch / disp_h);
     let x_offset = cx + (cw - disp_w * scale) / 2.0;
     let y_offset = cy + (ch - disp_h * scale) / 2.0;
 
-    Some(WindowLayoutMetrics {
+    WindowLayoutMetrics {
         scale,
         x_offset,
         y_offset,
         min_x,
         min_y,
         disp_h,
-    })
+    }
 }

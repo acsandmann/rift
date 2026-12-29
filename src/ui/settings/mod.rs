@@ -5,15 +5,13 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use cgs::ui::app::ApplicationIcons;
-use cgs::ui::controls::{
-    ChoicePopup, FollowingPopup, NumberField, NumberSlider, Popup, Slider, Switch,
-};
+use cgs::ui::controls::{ChoicePopup, FollowingPopup, NumberField, NumberSlider, Slider, Switch};
 use cgs::ui::input::TextField;
 use cgs::ui::menu::{Menu, MenuItem};
 use cgs::ui::navigation::{HeaderControls, NavigationSplitView, Toolbar};
 use cgs::ui::settings::{
-    Section, SettingsHistory, SettingsRow, SettingsWindow, Validation, ValidationMessage,
-    searchable_settings_sidebar,
+    Section, SettingsHistory, SettingsLink, SettingsLinkList, SettingsRow, SettingsWindow,
+    Validation, ValidationMessage, searchable_settings_sidebar,
 };
 use cgs::ui::text::Label;
 use cgs::ui::view::{NativeView, PageHost, View};
@@ -30,10 +28,14 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::actor::config::SourceEdit;
 use crate::common::config::{ConfigSchema, ConfigSource};
 use crate::sys::screen::ScreenInfo;
+use crate::sys::updates::{Operation, Status};
 
+mod about;
+mod animations;
 mod applications;
 mod commands;
 mod editors;
+mod gestures;
 mod interface;
 mod interface_preview;
 mod layouts;
@@ -44,7 +46,6 @@ mod search;
 mod sidebar;
 use sidebar::SettingsSidebar;
 pub mod timing;
-mod updates;
 
 pub type Finish = Box<dyn FnOnce(Result<(), String>)>;
 
@@ -52,7 +53,8 @@ pub enum Action {
     Edit(SourceEdit),
     Reload,
     RefreshRuntime,
-    CheckUpdates(updates::Completion),
+    /// Reports until the status is no longer busy.
+    Update(Operation, Box<dyn Fn(Status)>),
 }
 pub struct Request {
     pub action: Action,
@@ -62,14 +64,17 @@ pub struct Request {
 }
 
 /// One Settings hierarchy; enum order is the sidebar order and cache index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Category {
+    #[default]
     General,
     Layouts,
     Workspaces,
     Rules,
+    Animations,
     Keyboard,
     Mouse,
+    Gestures,
     MenuBar,
     Overview,
     StackTabs,
@@ -81,13 +86,15 @@ impl Category {
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 11] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
     (Category::Rules, "Rules", "line.3.horizontal.decrease"),
+    (Category::Animations, "Animations", "circle.dotted.and.circle"),
     (Category::Keyboard, "Keyboard", "keyboard"),
-    (Category::Mouse, "Mouse & Trackpad", "computermouse"),
+    (Category::Mouse, "Mouse", "computermouse"),
+    (Category::Gestures, "Gestures", "hand.draw"),
     (Category::MenuBar, "Menu Bar", "menubar.rectangle"),
     (Category::Overview, "Overview", "rectangle.3.group"),
     (Category::StackTabs, "Stack Tabs", "square.stack.3d.up"),
@@ -117,8 +124,31 @@ fn defaults() -> &'static ConfigSource {
 type DraftChanged = Box<dyn Fn(bool)>;
 type Preview = Rc<dyn Fn(&ConfigSource)>;
 
+const APP_ICON: &[u8] = include_bytes!("../../../assets/Rift.icns");
+
+pub(super) fn ensure_app_icon(ui: &Ui) {
+    thread_local! { static INSTALLED: Cell<bool> = const { Cell::new(false) }; }
+    INSTALLED.with(|installed| {
+        if !installed.replace(true) {
+            cgs::ui::app::Application::shared(ui).set_fallback_icon(APP_ICON);
+        }
+    });
+}
+
+#[derive(Default)]
+struct LinkTarget<'a> {
+    page: Category,
+    layout: Option<layouts::Target>,
+    gesture: Option<gestures::Target>,
+    /// The setting to reveal. An empty title opens the page without looking for one.
+    section: &'a str,
+    title: &'a str,
+    identifier: Option<String>,
+}
+
 /// Runtime context shared by the window model and its sheet drafts.
 struct Env {
+    router: RefCell<Weak<Router>>,
     requests: UnboundedSender<Request>,
     shortcut_capture: RefCell<Option<Rc<dyn Fn(bool) -> Result<(), String>>>>,
     window: RefCell<WindowRef>,
@@ -133,6 +163,12 @@ struct Env {
 }
 
 impl Env {
+    fn open(&self, target: LinkTarget<'_>) {
+        if let Some(router) = self.router.borrow().upgrade() {
+            router.open_target(target);
+        }
+    }
+
     fn send(&self, action: Action, finish: Finish) {
         let _ = self.requests.send(Request { action, finish, control: None });
     }
@@ -282,6 +318,7 @@ struct Router {
     selected: Cell<Category>,
     history: RefCell<SettingsHistory<Category>>,
     layouts: std::cell::OnceCell<Rc<layouts::Inspector>>,
+    gestures: std::cell::OnceCell<Rc<gestures::Inspector>>,
     title: Rc<Label>,
     toolbar: RefCell<Weak<Toolbar>>,
     sidebar: RefCell<Weak<SettingsSidebar>>,
@@ -309,7 +346,7 @@ impl Router {
         self.selected.set(id);
         self.routing.set(true);
         if let Some(sidebar) = self.sidebar.borrow().upgrade() {
-            sidebar.set_selected(id);
+            sidebar.set_selected(&id);
         }
         self.routing.set(false);
         self.show(id);
@@ -319,18 +356,37 @@ impl Router {
         self.layouts.get_or_init(|| layouts::Inspector::new(self.ui, &self.model))
     }
 
-    fn open_search(&self, entry: &search::Entry) {
-        self.navigate(entry.page);
-        if entry.page == Category::Layouts {
-            if let Some(target) = entry.target() {
-                self.layouts().select_target(target);
-            }
+    fn gestures(&self) -> &Rc<gestures::Inspector> {
+        self.gestures.get_or_init(|| gestures::Inspector::new(self.ui, &self.model))
+    }
+
+    fn open_target(&self, target: LinkTarget<'_>) {
+        self.navigate(target.page);
+        if target.page == Category::Layouts
+            && let Some(layout) = target.layout
+        {
+            self.layouts().select_target(layout);
         }
-        self.host.reveal_setting(
-            search::section(&entry.location),
-            entry.title,
-            entry.identifier.as_deref(),
-        );
+        if let Some(gesture) = target.gesture {
+            self.gestures().select_target(gesture);
+        }
+        if target.page == Category::Gestures && target.identifier.is_none() {
+            self.gestures().scroll_to_top();
+        } else if !target.title.is_empty() {
+            let identifier = target.identifier.as_deref();
+            self.host.reveal_setting(target.section, target.title, identifier);
+        }
+    }
+
+    fn open_search(&self, entry: &search::Entry) {
+        self.open_target(LinkTarget {
+            page: entry.page,
+            layout: entry.target(),
+            gesture: entry.gesture(),
+            section: search::section(&entry.location),
+            title: entry.title,
+            identifier: entry.identifier.clone(),
+        });
     }
 
     fn show(&self, id: Category) {
@@ -338,10 +394,10 @@ impl Router {
         self.title.set_text(id.title());
         if self.pages.borrow()[id.index()].is_none() {
             let page_timing = timing::start();
-            let page = if id == Category::Layouts {
-                self.layouts().page()
-            } else {
-                pages::build(self.ui, &self.model, id)
+            let page = match id {
+                Category::Layouts => self.layouts().page(),
+                Category::Gestures => self.gestures().page(),
+                _ => pages::build(self.ui, &self.model, id),
             };
             self.pages.borrow_mut()[id.index()] = Some(page);
             if id == Category::General {
@@ -388,6 +444,7 @@ impl SettingsActivation {
             *self.previous.borrow_mut() = Some((app.activationPolicy(), app.mainMenu()));
         }
         app.setMainMenu(Some(self.menu.ns_menu()));
+        ensure_app_icon(&self.ui);
         if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         }
@@ -418,6 +475,7 @@ impl Settings {
         mut on_close: impl FnMut() + 'static,
     ) -> Self {
         let env = Rc::new(Env {
+            router: RefCell::new(Weak::new()),
             requests,
             shortcut_capture: RefCell::new(None),
             window: RefCell::new(WindowRef::default()),
@@ -439,6 +497,7 @@ impl Settings {
             selected: Cell::new(Category::General),
             history: RefCell::new(SettingsHistory::new(Category::General)),
             layouts: std::cell::OnceCell::new(),
+            gestures: std::cell::OnceCell::new(),
             title: Rc::new(Label::new(&ui, Category::General.title())),
             toolbar: RefCell::new(Weak::new()),
             sidebar: RefCell::new(Weak::new()),
@@ -446,14 +505,14 @@ impl Settings {
         });
         let sidebar_timing = timing::start();
         let weak_router = Rc::downgrade(&router);
-        let sidebar = Rc::new(SettingsSidebar::new(&ui, move |id| {
+        let sidebar = Rc::new(sidebar::new(&ui, move |id| {
             if let Some(router) = weak_router.upgrade()
                 && !router.routing.get()
             {
                 router.navigate(id);
             }
         }));
-        sidebar.set_selected(Category::General);
+        sidebar.set_selected(&Category::General);
         *router.sidebar.borrow_mut() = Rc::downgrade(&sidebar);
 
         timing::finish(sidebar_timing, "sidebar construction");
@@ -519,6 +578,7 @@ impl Settings {
             },
             Rc::new(Menu::new(&ui)),
         );
+        *env.router.borrow_mut() = Rc::downgrade(&router);
         *env.window.borrow_mut() = window.handle();
         timing::finish(navigation_timing, "navigation/menu");
         router.show(Category::General);
@@ -599,8 +659,6 @@ fn sidebar_pane(ui: Ui, router: &Rc<Router>, sidebar: Rc<SettingsSidebar>) -> Vi
         },
     )
 }
-
-type SliderRange = Rc<dyn Fn(&ConfigSource) -> (f64, f64)>;
 
 pub(super) struct FormBuilder {
     ui: Ui,
@@ -732,6 +790,29 @@ impl FormBuilder {
         )
     }
 
+    /// A card of links to other pages, from each one’s title, symbol and summary.
+    fn links<const N: usize>(
+        &mut self,
+        label: &str,
+        links: impl Fn(&ConfigSource) -> [(&'static str, &'static str, String); N] + 'static,
+        target: impl Fn(usize) -> LinkTarget<'static> + 'static,
+    ) -> Rc<SettingsLinkList> {
+        let model = self.model.clone();
+        let list = Rc::new(SettingsLinkList::new(&self.ui, label, move |index| {
+            if let Some(model) = model.upgrade() {
+                model.env.open(target(index));
+            }
+        }));
+        self.sync_when(&list, links, |list, links| {
+            list.set_links(&links.clone().map(|(title, symbol, summary)| SettingsLink {
+                title: title.into(),
+                symbol: symbol.into(),
+                summary,
+            }));
+        });
+        list
+    }
+
     /// Schema rows for `keys`, in order.
     fn fields<T: ConfigSchema>(
         &mut self,
@@ -775,12 +856,12 @@ impl FormBuilder {
     fn percentage(
         &mut self,
         title: &str,
-        range: impl Fn(&ConfigSource) -> (f64, f64) + 'static,
-        get: impl Fn(&ConfigSource) -> f64 + 'static,
+        range: impl Fn(&ConfigSource) -> (f64, f64) + Copy + 'static,
+        get: impl Fn(&ConfigSource) -> f64 + Copy + 'static,
         set: impl Fn(&mut ConfigSource, f64) + Send + Clone + 'static,
     ) -> SettingsRow {
         let (slider, input, message) =
-            self.numeric_controls(title, 100.0, false, Some(Rc::new(range)), get, set);
+            self.numeric_controls(title, 100.0, false, move |s| Some(range(s)), get, set);
         // Percentages move in steps of five; the field still takes exact values.
         let slider = slider.unwrap();
         slider.set_step(5.0);
@@ -798,87 +879,99 @@ impl FormBuilder {
         title: &str,
         scale: f64,
         integer: bool,
-        slider_range: Option<SliderRange>,
-        get: impl Fn(&ConfigSource) -> f64 + 'static,
+        slider_range: impl Fn(&ConfigSource) -> Option<(f64, f64)> + Copy + 'static,
+        get: impl Fn(&ConfigSource) -> f64 + Copy + 'static,
         set: impl Fn(&mut ConfigSource, f64) + Send + Clone + 'static,
     ) -> (Option<Rc<Slider>>, Rc<NumberField>, Rc<ValidationMessage>) {
         let message = Rc::new(ValidationMessage::new(&self.ui));
-        let get = Rc::new(get);
-        let current = get.clone();
         let edit_preview = set.clone();
-        let change = self.assign(move |s| current(s), set, Rc::downgrade(&message));
+        let change = self.assign(get, set, Rc::downgrade(&message));
         let commit = move |value: f64| change(value / scale);
-        let field = if integer {
-            NumberField::new(&self.ui).integer()
-        } else {
-            NumberField::new(&self.ui)
-        };
+        let preview = self.live_preview.clone();
+        let mut local_preview = None;
+        let (slider, input) = self.number_input(
+            title,
+            integer,
+            move |s| get(s) * scale,
+            commit,
+            move |s| slider_range(s).map(|(min, max)| (min, max, None)),
+            move |model, v, dragging, min, max| {
+                let value = if preview.is_some() && !integer {
+                    (v * 10.0).round() / 10.0
+                } else {
+                    v.round()
+                }
+                .clamp(min, max);
+                if let Some(preview) = &preview {
+                    let local =
+                        local_preview.get_or_insert_with(|| model.source.borrow().as_ref().clone());
+                    edit_preview(local, value / scale);
+                    preview(local);
+                }
+                if !dragging {
+                    local_preview = None;
+                }
+                value
+            },
+        );
+        (slider, input, message)
+    }
+
+    fn number_input(
+        &mut self,
+        title: &str,
+        integer: bool,
+        get: impl Fn(&ConfigSource) -> f64 + 'static,
+        commit: impl Fn(f64) + Clone + 'static,
+        range: impl Fn(&ConfigSource) -> Option<(f64, f64, Option<usize>)> + Copy + 'static,
+        mut sample: impl FnMut(&Model, f64, bool, f64, f64) -> f64 + 'static,
+    ) -> (Option<Rc<Slider>>, Rc<NumberField>) {
+        let field = NumberField::new(&self.ui);
+        let field = if integer { field.integer() } else { field };
         let input = Rc::new(if self.draft {
             field.on_edit(commit.clone())
         } else {
             field.on_change(commit.clone())
         });
-        if slider_range.is_some() {
+        input.accessibility_label(title);
+        let options = self.model.upgrade().and_then(|m| range(&m.source.borrow()));
+        let slider = options.map(|(min, max, notches)| {
             input.hide_stepper();
-        }
-        let slider = slider_range.as_ref().map(|range| {
             let model = self.model.clone();
-            let (min, max) = range(&model.upgrade().unwrap().source.borrow());
-            let range = range.clone();
-            let preview = self.live_preview.clone();
-            let mut local_preview = None::<ConfigSource>;
-            let slider = Slider::new(&self.ui).range(min, max).continuous(true);
+            let mut slider = Slider::new(&self.ui).range(min, max).continuous(true);
+            if let Some(count) = notches {
+                input.width(70.0);
+                slider = slider.notches(count);
+            }
             let slider = Rc::new(NumberSlider::track(
                 &self.ui,
                 slider,
                 &input,
                 move |v, dragging| {
                     let model = model.upgrade()?;
-                    let (min, max) = range(&model.source.borrow());
-                    let value = if preview.is_some() && !integer {
-                        (v * 10.0).round() / 10.0
-                    } else {
-                        v.round()
-                    }
-                    .clamp(min, max);
-                    if let Some(preview) = &preview {
-                        let local = local_preview
-                            .get_or_insert_with(|| model.source.borrow().as_ref().clone());
-                        edit_preview(local, value / scale);
-                        preview(local);
-                    }
-                    if !dragging {
-                        local_preview = None;
-                    }
-                    Some(value)
+                    let (min, max, _) = range(&model.source.borrow())?;
+                    Some(sample(&model, v, dragging, min, max))
                 },
                 commit,
             ));
             slider.accessibility_label(title);
             slider
         });
-        input.accessibility_label(title);
-        let weak = Rc::downgrade(&input);
         let weak_slider = slider.as_ref().map(Rc::downgrade);
-        let last = RefCell::new(None);
-        self.sync.push(Box::new(move |s| {
-            let effective = (get(s) * scale, slider_range.as_ref().map(|range| range(s)));
-            if last.borrow().as_ref() == Some(&effective) {
-                return;
-            }
-            *last.borrow_mut() = Some(effective);
-            let Some(input) = weak.upgrade() else {
-                return;
-            };
-            input.set_value(effective.0);
-            if let Some(slider) = weak_slider.as_ref().and_then(Weak::upgrade) {
-                if let Some((min, max)) = effective.1 {
-                    slider.set_range(min, max);
+        self.sync_when(
+            &input,
+            move |s| (get(s), range(s)),
+            move |input, &(value, range)| {
+                input.set_value(value);
+                if let Some(slider) = weak_slider.as_ref().and_then(Weak::upgrade) {
+                    if let Some((min, max, _)) = range {
+                        slider.set_range(min, max);
+                    }
+                    slider.set_value(value);
                 }
-                slider.set_value(effective.0);
-            }
-        }));
-        (slider, input, message)
+            },
+        );
+        (slider, input)
     }
 
     fn text(
@@ -948,57 +1041,30 @@ impl FormBuilder {
         &mut self,
         title: &str,
         values: Vec<(&str, T)>,
-        get: impl Fn(&ConfigSource) -> Option<T> + 'static,
-        default: impl Fn(&ConfigSource) -> T + 'static,
+        get: impl Fn(&ConfigSource) -> Option<T> + Copy + 'static,
+        default: impl Fn(&ConfigSource) -> T + Copy + 'static,
         set: impl Fn(&mut ConfigSource, Option<T>) + Send + Clone + 'static,
     ) -> SettingsRow {
         let message = Rc::new(ValidationMessage::new(&self.ui));
-        let error = Rc::downgrade(&message);
         let model = self.model.clone();
-        let get = Rc::new(get);
-        let default = Rc::new(default);
-        let current = get.clone();
-        let items: Rc<[T]> = values.iter().map(|(_, value)| value.clone()).collect();
-        let labels: Vec<String> = values.iter().map(|(label, _)| (*label).into()).collect();
-        let choices = items.clone();
-        let inherited = default.clone();
-        let input = Rc::new(Popup::new(&self.ui).on_change(move |index| {
-            let Some(choice) = choices.get(index).cloned() else {
-                return;
-            };
-            let Some(owner) = model.upgrade() else {
-                return;
-            };
-            let value = {
-                let source = owner.source.borrow();
-                let value = (choice != inherited(&source)).then_some(choice);
-                if owner.is_draft() && current(&source) == value {
-                    return;
-                }
-                value
-            };
-            let set = set.clone();
-            Model::submit(
-                &model,
-                Box::new(move |source| {
-                    set(source, value);
-                    Ok(())
-                }),
-                error.clone(),
-            );
+        let change = self.assign(get, set, Rc::downgrade(&message));
+        let input = Rc::new(ChoicePopup::new(&self.ui, values, move |choice| {
+            let Some(model) = model.upgrade() else { return };
+            let value = (choice != default(&model.source.borrow())).then_some(choice);
+            change(value);
         }));
+        let badge = RefCell::new(None);
         self.sync_when(
             &input,
-            move |source| {
-                let inherited = default(source);
-                (get(source).unwrap_or_else(|| inherited.clone()), inherited)
-            },
-            move |input, (effective, inherited)| {
-                input.set_items(labels.iter().map(String::as_str));
-                for (index, item) in items.iter().enumerate() {
-                    input.set_item_badge(index, (item == inherited).then_some("Default"));
+            move |s| (get(s), default(s)),
+            move |input, (value, inherited)| {
+                if badge.borrow().as_ref() != Some(inherited) {
+                    if let Some(old) = badge.replace(Some(inherited.clone())) {
+                        input.set_badge(&old, None);
+                    }
+                    input.set_badge(inherited, Some("Default"));
                 }
-                input.set_selected(items.iter().position(|item| item == effective).unwrap_or(0));
+                input.select_or_first(value.as_ref().unwrap_or(inherited));
             },
         );
         self.row(title, input, message)

@@ -4,7 +4,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,13 +12,11 @@ use dispatchr::time::Time;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_foundation::NSObjectProtocol;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use strum::VariantNames;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, error, info, instrument};
 
 use crate::common::config::WorkspaceSelector;
-use crate::sys::app::{ApplicationObservation, LaunchProperty, NSRunningApplicationExt, pid_t};
+use crate::sys::app::{ApplicationObservation, LaunchProperty, pid_t};
 
 pub type Sender = actor::Sender<WmEvent>;
 
@@ -111,6 +108,7 @@ pub enum ConfiguredLayoutCommand {
     rift_config_derive::CommandCatalog,
 )]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum WmCmd {
     #[command(group = 2, label = "Toggle tiling", order = 40)]
     ToggleSpaceActivated,
@@ -150,10 +148,9 @@ pub enum WmCmd {
     #[command(group = 2, label = "Last workspace", order = 33)]
     SwitchToLastWorkspace,
 
+    #[serde(alias = "show_mission_control_current")]
     #[command(group = 5, label = "Show all workspaces", order = 41)]
     ShowMissionControlAll,
-    #[command(group = 5, label = "Show current workspace", order = 42)]
-    ShowMissionControlCurrent,
     #[command(group = 5, label = "Dismiss overview", order = 43)]
     DismissMissionControl,
     #[command(group = 0, order = 11)]
@@ -167,34 +164,7 @@ pub enum ExecCmd {
     Array(Vec<String>),
 }
 
-static BUILTIN_WM_CMD_VARIANTS: Lazy<Vec<String>> = Lazy::new(|| {
-    WmCmd::VARIANTS
-        .iter()
-        .map(|v| {
-            let mut out = String::with_capacity(v.len());
-            for (i, ch) in v.chars().enumerate() {
-                if ch.is_uppercase() {
-                    if i != 0 {
-                        out.push('_');
-                    }
-                    for lc in ch.to_lowercase() {
-                        out.push(lc);
-                    }
-                } else {
-                    out.push(ch);
-                }
-            }
-            out
-        })
-        .collect()
-});
-
-impl WmCmd {
-    pub fn snake_case_variants() -> &'static [String] { &BUILTIN_WM_CMD_VARIANTS }
-}
-
 pub struct Config {
-    pub restore_file: PathBuf,
     pub config: Arc<crate::common::config::Config>,
 }
 
@@ -203,7 +173,7 @@ pub struct WmController {
     config_tx: config::Sender,
     events_tx: reactor::Sender,
     input_tx: input::Sender,
-    stack_line_tx: Option<crate::actor::stack_line::Sender>,
+    stack_line_tx: crate::actor::stack_line::Sender,
     mission_control_tx: Option<mission_control::Sender>,
     window_tx_store: Option<WindowTxStore>,
     receiver: Receiver,
@@ -300,7 +270,7 @@ impl WmController {
             config_tx,
             events_tx,
             input_tx,
-            stack_line_tx: Some(stack_line_tx),
+            stack_line_tx,
             mission_control_tx,
             window_tx_store,
             receiver,
@@ -352,19 +322,16 @@ impl WmController {
                         space_state.screens.clone(),
                     ));
                 }
-                _ = self
-                    .input_tx
+                self.input_tx
                     .send(input::Request::SpaceStateUpdated(space_state.clone(), converter));
-                if let Some(tx) = &self.stack_line_tx {
-                    _ = tx.try_send(crate::actor::stack_line::Event::SpaceStateUpdated(
-                        converter,
-                        space_state,
-                    ));
-                }
+                self.stack_line_tx.send(crate::actor::stack_line::Event::SpaceStateUpdated(
+                    converter,
+                    space_state,
+                ));
             }
             AppEventsRegistered => {
-                _ = self.input_tx.send(input::Request::EnableHotkeys);
-                _ = self.input_tx.send(input::Request::SetEventProcessing(false));
+                self.input_tx.send(input::Request::EnableHotkeys);
+                self.input_tx.send(input::Request::SetEventProcessing(false));
 
                 let sender = self.sender.clone();
                 let input_tx = self.input_tx.clone();
@@ -397,7 +364,7 @@ impl WmController {
                 self.new_app(pid, info, source, Some(Instant::now() + APP_LAUNCH_TIMEOUT));
             }
             AppGloballyActivated(pid) => {
-                _ = self.input_tx.send(input::Request::EnforceHidden);
+                self.input_tx.send(input::Request::EnforceHidden);
                 self.events_tx.send(Event::ApplicationGloballyActivated(pid));
                 self.retry_unattached_app(pid);
             }
@@ -447,22 +414,22 @@ impl WmController {
                 }
                 self.config.config = new_cfg;
 
-                _ = self.input_tx.send(input::Request::ConfigUpdated(self.config.config.clone()));
+                self.input_tx.send(input::Request::ConfigUpdated(self.config.config.clone()));
             }
             PowerStateChanged(is_low_power_mode) => {
                 info!("Power state changed: low power mode = {}", is_low_power_mode);
-                _ = self.input_tx.send(input::Request::SetLowPowerMode(is_low_power_mode));
+                self.input_tx.send(input::Request::SetLowPowerMode(is_low_power_mode));
             }
             KeyboardLayoutChanged => {
-                _ = self.input_tx.send(input::Request::KeyboardLayoutChanged(
+                self.input_tx.send(input::Request::KeyboardLayoutChanged(
                     self.config.config.settings.ui.mission_control.clone(),
                 ));
             }
-            Command(Wm(ReloadConfig)) => self.reload_config(),
+            Command(Wm(ReloadConfig)) => self.config_tx.request_reload_config(),
             Command(Wm(BindingMode(target))) => {
-                _ = self.input_tx.send(input::Request::SetBindingMode(target));
+                self.input_tx.send(input::Request::SetBindingMode(target));
             }
-            Command(Wm(crate::actor::wm_controller::WmCmd::ToggleSpaceActivated)) => {
+            Command(Wm(ToggleSpaceActivated)) => {
                 self.events_tx.send(reactor::Event::Command(reactor::Command::Reactor(
                     reactor::ReactorCommand::ToggleSpaceActivated,
                 )));
@@ -519,8 +486,7 @@ impl WmController {
                     layout::LayoutCommand::SwitchToLastWorkspace,
                 )));
             }
-            // Deprecated Current spelling forwards to the canonical Overview.
-            Command(Wm(ShowMissionControlAll | ShowMissionControlCurrent)) => {
+            Command(Wm(ShowMissionControlAll)) => {
                 if let Some(tx) = &self.mission_control_tx {
                     let _ = tx.try_send(mission_control::Event::ShowAll);
                 }
@@ -564,7 +530,8 @@ impl WmController {
         if self.apps.0.contains_key(&pid) {
             return;
         }
-        let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
+        let Some(running_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        else {
             return;
         };
         let info = AppInfo::from(&*running_app);
@@ -578,7 +545,8 @@ impl WmController {
         source: AppDiscoverySource,
         launch_deadline: Option<Instant>,
     ) {
-        let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
+        let Some(running_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        else {
             debug!(?pid, "Failed to resolve NSRunningApplication for new app");
             return;
         };
@@ -592,7 +560,7 @@ impl WmController {
         mut source: AppDiscoverySource,
         mut launch_deadline: Option<Instant>,
     ) {
-        let pid = running_app.pid();
+        let pid = running_app.processIdentifier();
         // Leave Rift's own UI to AppKit; managing it through AX causes focus feedback loops.
         if pid <= 0 || pid == std::process::id() as pid_t || running_app.isTerminated() {
             return;
@@ -650,7 +618,7 @@ impl WmController {
         property: LaunchProperty,
         deadline: Instant,
     ) {
-        let pid = app.pid();
+        let pid = app.processIdentifier();
         if let Some(pending) = self.pending.get_mut(&pid)
             && pending.property == property
             && pending.app.isEqual(Some(&app))
@@ -692,18 +660,6 @@ impl WmController {
             return None;
         }
         self.pending.remove(&pid)
-    }
-
-    fn reload_config(&self) {
-        let (response, _result) = std::sync::mpsc::sync_channel(1);
-        let msg = config::Event::ApplyConfig {
-            cmd: crate::common::config::ConfigCommand::ReloadConfig,
-            response,
-        };
-        if let Err(e) = self.config_tx.try_send(msg) {
-            let error_message = e.to_string();
-            error!("Failed to request config reload: {error_message}");
-        }
     }
 
     fn exec_cmd(&self, cmd_args: ExecCmd) {

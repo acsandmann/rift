@@ -2,11 +2,13 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
-use rift_wm::actor::config::ConfigActor;
+use rift_wm::actor::config::{self, ConfigActor};
 use rift_wm::actor::config_watcher::ConfigWatcher;
 use rift_wm::actor::input::Input;
 use rift_wm::actor::menu_bar::Menu;
@@ -14,7 +16,7 @@ use rift_wm::actor::mission_control::MissionControlActor;
 use rift_wm::actor::mission_control_observer::NativeMissionControl;
 use rift_wm::actor::notification_center::NotificationCenter;
 use rift_wm::actor::process::ProcessActor;
-use rift_wm::actor::reactor::{self, Reactor};
+use rift_wm::actor::reactor::{self, Command, Event, QueryRequest, Reactor, ReactorCommand};
 use rift_wm::actor::spaces::SpacesActor;
 use rift_wm::actor::stack_line::StackLine;
 use rift_wm::actor::window_notify as window_notify_actor;
@@ -34,6 +36,9 @@ use rift_wm::sys::skylight::{
     CGEnableEventStateCombining, CGSEventType, CGSetLocalEventsSuppressionInterval, KnownCGSEvent,
     SLSWindowManagementBridgeSetDelegate,
 };
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 use tokio::join;
 
 embed_plist::embed_info_plist!(concat!(env!("OUT_DIR"), "/Info.plist"));
@@ -76,9 +81,9 @@ struct Cli {
     #[arg(long, hide = true)]
     settings: bool,
 
-    /// Internal: recover offscreen windows after this daemon PID exits.
+    /// Internal: recover offscreen windows after the daemon exits.
     #[arg(long, hide = true)]
-    recover_windows: Option<i32>,
+    recover_windows: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -112,9 +117,11 @@ fn spawn_supervised<F: Future<Output = ()> + 'static>(
 fn main() {
     let entry = rift_wm::ui::settings::timing::start();
     let opt = Cli::parse();
+    // Resolve the running version before an upgrade can replace it.
+    std::sync::LazyLock::force(&rift_wm::sys::updates::UPDATES);
 
-    if let Some(pid) = opt.recover_windows {
-        rift_wm::sys::window_recovery::run(pid).expect("window recovery failed");
+    if opt.recover_windows {
+        rift_wm::sys::window_recovery::run().expect("window recovery failed");
         return;
     }
     sigpipe::reset();
@@ -170,7 +177,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     rift_wm::sys::hotkey::refresh_virtual_keymap(mtm);
 
-    let config_path = opt.config.clone().unwrap_or_else(|| config_file());
+    let config_path = opt.config.clone().unwrap_or_else(config_file);
     let mut config = match Config::read(&config_path) {
         Ok(config) => config,
         Err(error)
@@ -214,9 +221,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     let startup_commands = config.settings.run_on_start.clone();
 
-    let (broadcast_tx, broadcast_rx) = rift_wm::actor::channel();
+    let (broadcast_tx, mut broadcast_rx) = rift_wm::actor::channel();
 
-    let mut layout = if opt.restore {
+    let mut layout = if opt.restore || config.settings.persist_state_between_restarts {
         let path = restore_file();
         match LayoutEngine::load_for_startup_restore(path.clone()) {
             Ok(layout) => layout,
@@ -275,33 +282,16 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     let _window_recovery =
         rift_wm::sys::window_recovery::start().expect("could not start window recovery");
 
-    let mach_bridge_rx = broadcast_rx;
-
-    let server_state_for_bridge = server_state.clone();
     std::thread::spawn(move || {
-        let mut rx = mach_bridge_rx;
-        let server_state = server_state_for_bridge;
-        loop {
-            match rx.blocking_recv() {
-                Some((_span, event)) => {
-                    server_state.publish(event);
-                }
-                None => {
-                    break;
-                }
-            }
+        while let Some((_, event)) = broadcast_rx.blocking_recv() {
+            server_state.publish(event);
         }
     });
 
     let actor_config = Arc::new(config.clone());
-    let wm_config = wm_controller::Config {
-        restore_file: restore_file(),
-        config: actor_config.clone(),
-    };
-    let mc_channel =
-        rift_wm::actor::mission_control::channel_if_enabled(&config.settings.ui.mission_control);
+    let wm_config = wm_controller::Config { config: actor_config.clone() };
+    let mc_channel = config.settings.ui.mission_control.enabled.then(rift_wm::actor::channel);
     let mc_tx = mc_channel.as_ref().map(|(tx, _)| tx.clone());
-    let (_mc_native_tx, mc_native_rx) = rift_wm::actor::channel();
     let (wm_controller, wm_controller_sender) = WmController::new(
         wm_config,
         config_tx.clone(),
@@ -324,9 +314,6 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         spaces_tx.clone(),
         wnd_rx,
         &[
-            // this event seems bugged
-            //CGSEventType::Known(KnownCGSEvent::SpaceCurrentChanged),
-            // repl for aboce
             CGSEventType::Known(KnownCGSEvent::WorkspaceDidChange),
             CGSEventType::Known(KnownCGSEvent::ManagedSpaceMembershipUpdated),
             CGSEventType::Known(KnownCGSEvent::SpaceWindowManagementCapabilitiesChanged),
@@ -342,8 +329,6 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
             CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged),
             CGSEventType::Known(KnownCGSEvent::SpaceCreated),
             CGSEventType::Known(KnownCGSEvent::SpaceDestroyed),
-            //CGSEventType::Known(KnownCGSEvent::WindowMoved),
-            //CGSEventType::Known(KnownCGSEvent::WindowResized),
         ],
         Some(window_tx_store.clone()),
     );
@@ -382,13 +367,13 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
             stack_line_tx.clone(),
         )
     });
-    let mission_control_native = NativeMissionControl::new(events_tx.clone(), mc_native_rx);
+    let mission_control_native = NativeMissionControl::new(events_tx.clone());
 
     if config.settings.default_disable {
         println!(
-            "NOTICE: by default rift starts in a deactivated state.
-            you must activate it by using the toggle_spaces_activated command.
-            by default this is bound to Alt+Z but can be changed in the config file."
+            "NOTICE: Rift starts deactivated by default.\n\
+             Use toggle_space_activated to activate it.\n\
+             The default shortcut is Alt+Z. You can change it in the config file."
         );
     }
 
@@ -417,6 +402,9 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         join!(
             async move {
                 if startup_ready.await.is_ok() {
+                    // Until now a signal just exits: there is no complete layout to save.
+                    save_before_termination(reactor.sender(), config_tx, config_path)
+                        .expect("could not install signal handlers");
                     execute_startup_commands(&startup_commands);
                 }
             },
@@ -438,6 +426,40 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
             supervise("process_actor", process_actor.run()),
         );
     });
+}
+
+/// Service restarts and Ctrl-C arrive as signals. Save first if configured, then die by the same
+/// signal so launchd and shells see the usual exit status.
+fn save_before_termination(
+    reactor: reactor::Sender,
+    config_tx: config::Sender,
+    path: PathBuf,
+) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            // Prefer the file, as the next start will, so an edit not yet reloaded counts.
+            let config = Config::read(&path).ok().or_else(|| {
+                let (tx, running) = sync_channel(1);
+                config_tx.send(config::Event::QueryConfig(tx));
+                running.recv_timeout(Duration::from_millis(500)).ok()
+            });
+            if config.is_some_and(|c| c.settings.persist_state_between_restarts) {
+                let path = restore_file();
+                reactor.send(Event::Command(Command::Reactor(ReactorCommand::SaveLayout {
+                    path,
+                })));
+                // The reply follows the save. `rift service` waits three seconds for the exit.
+                let (tx, saved) = sync_channel(1);
+                reactor.send(Event::Query(QueryRequest::Displays(tx)));
+                if saved.recv_timeout(Duration::from_secs(2)).is_err() {
+                    tracing::warn!("Exiting before the layout save was confirmed");
+                }
+            }
+            let _ = emulate_default_handler(signal);
+        }
+    });
+    Ok(())
 }
 
 #[cfg(panic = "unwind")]

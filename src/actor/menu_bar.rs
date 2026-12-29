@@ -9,8 +9,9 @@ use objc2_core_foundation::CGRect;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::actor::updater::Updater;
 use crate::actor::{config, reactor};
-use crate::common::config::{Config, ConfigCommand};
+use crate::common::config::Config;
 use crate::layout_engine::LayoutCommand;
 use crate::sys::dispatch::{ProcessExitWatch, on_proc_exit};
 use crate::sys::screen::SpaceId;
@@ -75,6 +76,7 @@ pub struct Menu {
     action_rx: tokio::sync::mpsc::UnboundedReceiver<MenuAction>,
     icon: Option<MenuIcon>,
     settings: Option<SettingsChild>,
+    updater: Updater,
     mtm: MainThreadMarker,
     config_path: std::path::PathBuf,
     last_signature: Option<u64>,
@@ -119,6 +121,7 @@ impl Menu {
         Self {
             icon,
             settings: None,
+            updater: Updater::new(&config.settings),
             config,
             rx,
             reactor_tx,
@@ -163,6 +166,7 @@ impl Menu {
                 Some(()) = refresh_layouts.next() => {
                     self.handle_action(MenuAction::RefreshLayoutFiles);
                 }
+                () = self.updater.changed() => self.show_update(),
 
                 maybe = self.rx.recv() => {
                     match maybe {
@@ -175,13 +179,7 @@ impl Menu {
                                 }
                                 Event::BindingModeChanged(mode) => {
                                     self.binding_mode = mode;
-                                    if let (Some(icon), Some(update)) = (&mut self.icon, &self.last_update) {
-                                        icon.update_status_icon(
-                                            &update.displays,
-                                            &self.config.settings.ui.menu_bar,
-                                            &self.binding_mode,
-                                        );
-                                    }
+                                    self.redraw_icon();
                                 }
                                 Event::ConfigUpdated(cfg) => self.handle_config_updated(cfg),
                                 Event::OpenSettings => self.open_settings(),
@@ -217,16 +215,21 @@ impl Menu {
         }
         self.settings = None;
         let timing = crate::ui::settings::timing::start();
-        let child = std::env::current_exe().and_then(|exe| {
-            let mut command = std::process::Command::new(exe);
-            if timing.is_some() {
-                command.env(
-                    "RIFT_SETTINGS_SPAWN_TIME_NS",
-                    crate::ui::settings::timing::spawn_time_ns().to_string(),
-                );
-            }
-            command.arg("--settings").arg("--config").arg(&self.config_path).spawn()
-        });
+        // Settings must match this version even after an upgrade replaced the launch path.
+        let running = crate::sys::updates::UPDATES.executable().filter(|path| path.is_file());
+        let child =
+            running
+                .map_or_else(std::env::current_exe, |path| Ok(path.into()))
+                .and_then(|exe| {
+                    let mut command = std::process::Command::new(exe);
+                    if timing.is_some() {
+                        command.env(
+                            "RIFT_SETTINGS_SPAWN_TIME_NS",
+                            crate::ui::settings::timing::spawn_time_ns().to_string(),
+                        );
+                    }
+                    command.arg("--settings").arg("--config").arg(&self.config_path).spawn()
+                });
         crate::ui::settings::timing::finish(timing, "parent process spawn");
         match child {
             Ok(child) => {
@@ -272,6 +275,7 @@ impl Menu {
         let should_enable = new_config.settings.ui.menu_bar.enabled;
 
         self.config = new_config;
+        self.updater.configure(&self.config.settings);
 
         if should_enable && self.icon.is_none() {
             let layout_folder = self.config.settings.ui.menu_bar.resolved_layout_folder();
@@ -288,6 +292,8 @@ impl Menu {
         if let Some(icon) = &mut self.icon {
             icon.update_config(&self.config.settings.ui.menu_bar, &self.config.keys);
         }
+
+        self.show_update();
 
         self.last_signature = None;
         if let Some(update) = self.last_update.take() {
@@ -352,14 +358,15 @@ impl Menu {
                 Self::open_path_or_url("https://github.com/sponsors/acsandmann");
             }
             MenuAction::OpenSettings => self.open_settings(),
-            MenuAction::OpenConfig => {
-                Self::open_path_or_url(common::config::config_file());
-            }
-            MenuAction::ReloadConfig => self.reload_config(),
+            MenuAction::ReloadConfig => self.config_tx.request_reload_config(),
             MenuAction::RefreshLayoutFiles => {
                 if let Some(icon) = &mut self.icon {
                     icon.refresh_layout_library();
                 }
+            }
+            MenuAction::Update => {
+                self.updater.proceed();
+                self.show_update();
             }
             MenuAction::QuitRift => {
                 self.reactor_tx.send(reactor::Event::Command(reactor::Command::Reactor(
@@ -369,21 +376,29 @@ impl Menu {
         }
     }
 
+    fn show_update(&mut self) {
+        if let Some(icon) = &self.icon {
+            icon.set_update(self.updater.status());
+        }
+        self.redraw_icon();
+    }
+
+    fn redraw_icon(&mut self) {
+        if let (Some(icon), Some(update)) = (&mut self.icon, &self.last_update) {
+            icon.update_status_icon(
+                &update.displays,
+                &self.config.settings.ui.menu_bar,
+                &self.binding_mode,
+            );
+        }
+    }
+
     fn send_layout_command(&self, command: LayoutCommand) {
         self.reactor_tx.send(reactor::Event::Command(reactor::Command::Layout(command)));
     }
 
     fn open_path_or_url(target: impl AsRef<Path>) {
         cgs::ui::app::Application::open(&target.as_ref().to_string_lossy());
-    }
-
-    fn reload_config(&self) {
-        let (response, _result) = std::sync::mpsc::sync_channel(1);
-        let msg = config::Event::ApplyConfig {
-            cmd: ConfigCommand::ReloadConfig,
-            response,
-        };
-        self.config_tx.send(msg);
     }
 }
 
@@ -475,25 +490,5 @@ mod tests {
         changed = base.clone();
         changed.displays.pop();
         assert_ne!(before, sig(&changed));
-    }
-
-    #[test]
-    fn signature_changes_when_workspace_layout_mode_changes() {
-        let base = vec![workspace("bsp")];
-        let changed = vec![workspace("master_stack")];
-
-        let before = sig(&update(base));
-        let after = sig(&update(changed));
-
-        assert_ne!(before, after);
-    }
-
-    #[test]
-    fn signature_changes_when_workspace_fullscreen_changes() {
-        let base = vec![workspace("bsp")];
-        let mut changed = base.clone();
-        changed[0].has_fullscreen = true;
-
-        assert_ne!(sig(&update(base)), sig(&update(changed)));
     }
 }

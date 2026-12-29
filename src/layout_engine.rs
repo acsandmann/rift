@@ -1,6 +1,5 @@
 pub mod engine;
 mod floating;
-pub(crate) mod graph;
 pub mod systems;
 pub mod utils;
 pub(crate) mod workspaces;
@@ -11,7 +10,7 @@ pub use engine::{
     RestoreReport, RestoreRequest, RestoreScope, RestoreSource,
 };
 pub(crate) use floating::FloatingManager;
-pub use graph::{Direction, LayoutKind, Orientation, ResizeOrientation};
+pub use rift_protocol::{Direction, LayoutKind, Orientation, ResizeOrientation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowDropAction {
