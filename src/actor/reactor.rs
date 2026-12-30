@@ -298,9 +298,7 @@ pub enum Event {
         Option<MouseState>,
     ),
     WindowFrameWriteFailed(WindowId, TransactionId),
-    /// A topology invalidation fenced these writes before all of their setters ran.
-    /// One event carries a whole batch so that it is rewritten in one arrange.
-    WindowFrameWriteRevoked(Vec<(WindowId, TransactionId)>),
+    WindowFrameWriteRevoked(Vec<WindowId>, TransactionId),
     WindowTitleChanged(WindowId, String),
     MenuOpened(pid_t),
     MenuClosed(pid_t),
@@ -418,9 +416,6 @@ pub struct Reactor {
     refocus_state: RefocusState,
     suppress_auto_workspace_switch_until_input: bool,
     pending_space_change: Option<ForwardedSpaceState>,
-    // A revoked write must be rewritten once layouts can be committed again, even
-    // when the accepted topology is unchanged and would arrange nothing.
-    revoked_frame_write_pending: bool,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
     startup_ready: Option<oneshot::Sender<()>>,
@@ -515,6 +510,7 @@ impl Reactor {
             layout_manager: managers::LayoutManager {
                 layout_engine,
                 parking_occluders: Default::default(),
+                deferred_layouts: Vec::new(),
             },
             windows: WindowStore::default(),
             space_state: ForwardedSpaceState::default(),
@@ -532,7 +528,6 @@ impl Reactor {
                 preview_enabled: config.settings.drag_drop.enabled
                     && config.settings.drag_drop.preview,
                 haptics_enabled: config.settings.drag_drop.haptics_enabled,
-                deferred_layouts: Vec::new(),
             },
             workspace_switch_manager: managers::WorkspaceSwitchManager::default(),
             record,
@@ -560,7 +555,6 @@ impl Reactor {
             refocus_state: RefocusState::None,
             suppress_auto_workspace_switch_until_input: false,
             pending_space_change: None,
-            revoked_frame_write_pending: false,
             spaces_tx: None,
             topology_guard: Default::default(),
             transient_focus: Default::default(),
@@ -1332,23 +1326,6 @@ impl Reactor {
         )
     }
 
-    /// Rewrites revoked frame writes in one arrange once layouts can be committed
-    /// under an accepted topology; until then the request stays pending, because
-    /// `commit_layouts` would drop it.
-    fn rewrite_revoked_frames(&mut self, changes: &mut Changes) {
-        if !self.revoked_frame_write_pending
-            || self.refreshes_blocked()
-            || self.pending_space_change.is_some()
-            || self.is_mission_control_active()
-        {
-            return;
-        }
-        self.revoked_frame_write_pending = false;
-        // A failed write is never animated, so it is rewritten directly, while
-        // `Animated` leaves presentations already in flight running.
-        changes.arrange(None, Presentation::Animated);
-    }
-
     fn refreshes_blocked(&self) -> bool {
         !self.space_state.authoritative
             || self.topology_guard.invalidated_revision() > self.space_state.revision
@@ -1523,6 +1500,7 @@ impl Reactor {
             event,
             Event::WindowFrameChanged(_, _, _, Requested(true), _)
                 | Event::WindowFrameWriteFailed(..)
+                | Event::WindowFrameWriteRevoked(..)
                 | Event::WindowTitleChanged(..)
                 | Event::MenuOpened(_)
                 | Event::MenuClosed(_)
@@ -1957,20 +1935,16 @@ impl Reactor {
                 // Retry on the next arrange pass. A busy app must not drive its own retry loop.
                 return Ok(());
             }
-            Event::WindowFrameWriteRevoked(writes) => {
-                for (wid, txid) in writes {
-                    let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) else {
-                        continue;
-                    };
-                    // A replaced transaction is rewritten by its successor.
-                    if self.window_tx_store.get(&server).is_some_and(|record| record.txid == txid) {
-                        self.window_tx_store.fail(server, txid);
-                        self.revoked_frame_write_pending = true;
+            Event::WindowFrameWriteRevoked(wids, txid) => {
+                let mut revoked = false;
+                for wid in wids {
+                    if let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) {
+                        revoked |= self.window_tx_store.fail(server, txid);
                     }
                 }
-                // Only a guard advance revokes a write, so a rewrite under the accepted
-                // topology cannot be revoked again without a new topology change.
-                self.rewrite_revoked_frames(changes);
+                if revoked {
+                    self.layout_manager.defer_layout(None, Presentation::Animated, false);
+                }
                 return Ok(());
             }
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
@@ -2431,7 +2405,6 @@ impl Reactor {
             Event::MissionControlNativeExited => {
                 self.set_mission_control_active(false);
                 self.try_apply_pending_space_change(changes);
-                self.rewrite_revoked_frames(changes);
                 self.refresh_windows_after_mission_control(changes);
                 return Ok(());
             }
@@ -2975,33 +2948,20 @@ impl Reactor {
         }
         let dragging = self.is_in_drag();
         let layout_modes_may_have_changed = changes.has_layouts();
-        let blocked = self.refreshes_blocked() || self.is_mission_control_active();
         if dragging {
             changes.defer_drag_layouts(|space, policy, changed| {
-                self.drag_manager.defer_layout(space, policy, changed)
+                self.layout_manager.defer_layout(space, policy, changed)
             });
-            if !blocked && changes.has_layouts() {
-                // A permitted commit covers earlier work for this space at the same
-                // or a weaker presentation policy. Keep global requests deferred.
-                self.drag_manager.deferred_layouts.retain(|&(scope, policy, changed)| {
-                    let Some(space) = scope else { return true };
-                    if changes.for_space(space).presentation < Some(policy)
-                        || !self.active_spaces.contains(&space)
-                        || self.space_state.screen_by_space(space).is_none()
-                    {
-                        return true;
-                    }
-                    changes.space(space).layout_changed |= changed;
-                    false
-                });
-            }
-        } else if !blocked {
-            for (space, policy, changed) in self.drag_manager.deferred_layouts.drain(..) {
-                changes.arrange(space, policy).layout_changed |= changed;
-            }
         }
-        let arrange = !blocked && changes.has_layouts();
-        let layout_changed = arrange && self.commit_layouts(&mut changes);
+        let resume_deferred = !dragging
+            && self.pending_space_change.is_none()
+            && !self.layout_manager.deferred_layouts.is_empty();
+        let arrange = !self.refreshes_blocked()
+            && !self.is_mission_control_active()
+            && (changes.has_layouts() || resume_deferred);
+        let committed = arrange.then(|| self.commit_layouts(&mut changes)).flatten();
+        let arrange = committed.is_some();
+        let layout_changed = committed.unwrap_or(false);
         if arrange && dragging {
             self.refresh_active_drag_scene();
         }
@@ -3570,7 +3530,6 @@ impl Reactor {
         self.space_state.revision = space_state.revision;
         self.windows.accept_topology_revision(space_state.revision);
         self.space_state.authoritative = true;
-        self.rewrite_revoked_frames(changes);
         let builtin_uuid = space_state
             .screens
             .iter()

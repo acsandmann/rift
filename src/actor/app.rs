@@ -566,6 +566,7 @@ pub enum FrameMode {
 }
 
 impl Request {
+    #[cfg(test)]
     pub(crate) fn authorized(self) -> Option<(Self, FrameAuthority)> {
         let authority = match &self {
             Self::SetWindowFrames(_, _, _, _, authority)
@@ -1014,84 +1015,6 @@ fn reconcile_frame(
         );
     }
     Ok(frame)
-}
-
-/// The outcome of a frame write fenced by a topology authority.
-#[derive(Debug, PartialEq)]
-enum AuthorizedWrite {
-    /// Every setter ran under the authority, so the readback acknowledges the write.
-    Completed(CGRect),
-    /// The authority was revoked during the write. Fenced setters are skipped
-    /// without error, so the readback may hold only part of the write and must
-    /// not settle it: the next arrange under the new topology rewrites it.
-    Revoked(CGRect),
-}
-
-fn reconcile_authorized_frame<T: FrameTarget>(
-    elem: &AuthorizedFrameTarget<'_, T>,
-    hint: CGRect,
-    target: CGRect,
-    mode: FrameMode,
-    before_write: impl FnMut(),
-) -> Result<AuthorizedWrite, AxError> {
-    let frame = reconcile_frame(elem, hint, target, mode, before_write)?;
-    // Revocation never reverts, so any fenced setter leaves the authority stale here.
-    Ok(if elem.authority.is_current() {
-        AuthorizedWrite::Completed(frame)
-    } else {
-        AuthorizedWrite::Revoked(frame)
-    })
-}
-
-impl AuthorizedWrite {
-    fn frame(&self) -> CGRect {
-        match *self {
-            AuthorizedWrite::Completed(frame) | AuthorizedWrite::Revoked(frame) => frame,
-        }
-    }
-}
-
-/// Reports a write's outcome. A revoked write is never acknowledged: the reactor
-/// rewrites it once the topology that revoked it is accepted.
-fn frame_write_event(wid: WindowId, txid: Option<TransactionId>, write: AuthorizedWrite) -> Event {
-    match write {
-        AuthorizedWrite::Completed(frame) => {
-            Event::WindowFrameChanged(wid, frame, txid, Requested(true), None)
-        }
-        AuthorizedWrite::Revoked(_) => {
-            Event::WindowFrameWriteRevoked(vec![(wid, txid.unwrap_or_default())])
-        }
-    }
-}
-
-/// Intermediate AX writes can be clamped while a growing column still overlaps
-/// the screen edge. The intended-frame cache is only a hint: repair against the
-/// observed `frame` once motion ends, while EUI is still suppressed. A frame left
-/// short of a target whose authority was revoked is not acknowledged either.
-fn repair_animation_end<T: FrameTarget>(
-    elem: &T,
-    wsid: Option<WindowServerId>,
-    frame: CGRect,
-    (target, authority): (CGRect, FrameAuthority),
-    before_write: impl FnMut(),
-) -> Result<AuthorizedWrite, AxError> {
-    if frame.same_as(target) {
-        return Ok(AuthorizedWrite::Completed(frame));
-    }
-    if !authority.is_current() {
-        return Ok(AuthorizedWrite::Revoked(frame));
-    }
-    reconcile_authorized_frame(
-        &AuthorizedFrameTarget {
-            target: elem,
-            authority: &authority,
-            wsid,
-        },
-        frame,
-        target,
-        FrameMode::Full,
-        before_write,
-    )
 }
 
 /// Writes a high-frequency interactive frame without AX readback.
@@ -1822,17 +1745,6 @@ impl State {
         pending_frames: &mut HashMap<WindowId, PendingFrame>,
         eui: &mut BatchEui,
     ) -> Result<bool, AxError> {
-        if let Request::SetWindowFrames(frames, txid, _, _, authority) = &request
-            && !authority.is_current()
-        {
-            self.send_event(Event::WindowFrameWriteRevoked(
-                frames.iter().map(|&(wid, _)| (wid, *txid)).collect(),
-            ));
-            return Ok(false);
-        }
-        let Some((request, authority)) = request.authorized() else {
-            return Ok(false);
-        };
         match request {
             Request::Terminate => {
                 return Ok(true);
@@ -1874,11 +1786,11 @@ impl State {
                     });
                 });
             }
-            Request::SetWindowFrames(frames, txid, mode, disable_eui, _) => {
+            Request::SetWindowFrames(frames, txid, mode, disable_eui, authority) => {
                 let mut revoked = Vec::new();
                 for (wid, desired) in frames {
                     if !authority.is_current() {
-                        revoked.push((wid, txid));
+                        revoked.push(wid);
                         continue;
                     }
                     if let Ok(window) = self.window(wid)
@@ -1892,6 +1804,7 @@ impl State {
                     };
                     window.last_seen_txid = txid;
                     window.frame_source = FrameSource::Ordinary;
+                    window.last_animation_frame = None;
                     let (elem, wsid, hint) = (
                         window.elem.clone(),
                         window.window_server_id,
@@ -1900,7 +1813,7 @@ impl State {
 
                     // The acknowledgment always carries observed geometry.
                     let result = trace("set_frame", &elem, || {
-                        reconcile_authorized_frame(
+                        reconcile_frame(
                             &AuthorizedFrameTarget {
                                 target: &elem,
                                 authority: &authority,
@@ -1912,24 +1825,23 @@ impl State {
                             || self.hold_batch_eui(eui),
                         )
                     });
-                    let write = match self.handle_frame_result(wid, txid, result) {
-                        Ok(Some(write)) => write,
+                    if !authority.is_current() {
+                        self.record_revoked_result(wid, result);
+                        self.width_retries.retain(|retry| retry.wid != wid);
+                        revoked.push(wid);
+                        continue;
+                    }
+                    let frame = match self.handle_frame_result(wid, txid, result) {
+                        Ok(Some(frame)) => frame,
                         Ok(None) => continue,
                         Err(error) => {
                             warn!(?wid, ?error, "Failed to reconcile frame");
                             continue;
                         }
                     };
-                    let frame = write.frame();
-                    let Ok(window) = self.window_mut(wid) else {
-                        continue;
-                    };
-                    window.last_known_frame = frame;
-                    if !self.width_retries.is_empty() {
-                        self.width_retries.retain(|retry| retry.wid != wid);
-                    }
-                    if matches!(write, AuthorizedWrite::Completed(_))
-                        && mode == FrameMode::Full
+                    self.window_mut(wid)?.last_known_frame = frame;
+                    self.width_retries.retain(|retry| retry.wid != wid);
+                    if mode == FrameMode::Full
                         && clipped_transfer(authority.1, hint, desired, frame)
                     {
                         // Reuse the actor timer. The retry starts on the destination,
@@ -1945,16 +1857,22 @@ impl State {
                         });
                     }
 
-                    match frame_write_event(wid, Some(txid), write) {
-                        Event::WindowFrameWriteRevoked(writes) => revoked.extend(writes),
-                        event => self.send_event(event),
-                    }
+                    self.send_event(Event::WindowFrameChanged(
+                        wid,
+                        frame,
+                        Some(txid),
+                        Requested(true),
+                        None,
+                    ));
                 }
                 if !revoked.is_empty() {
-                    self.send_event(Event::WindowFrameWriteRevoked(revoked));
+                    self.send_event(Event::WindowFrameWriteRevoked(revoked, txid));
                 }
             }
-            Request::BeginWindowAnimation(wid, source, _) => {
+            Request::BeginWindowAnimation(wid, source, authority) => {
+                if !authority.is_current() {
+                    return Ok(false);
+                }
                 // Scrolling (`Viewport`) keeps its exact observer teardown path;
                 // tiling transitions (`Ordinary`) keep AX observers attached so
                 // Frame 1 never stalls on synchronous AXObserverRemoveNotification
@@ -1976,12 +1894,8 @@ impl State {
                     self.stop_notifications_for_animation(&elem);
                 }
             }
-            request @ (Request::EndWindowAnimation(_, _) | Request::CancelWindowAnimation(..)) => {
-                let (wid, through) = match request {
-                    Request::EndWindowAnimation(wid, _) => (wid, None),
-                    Request::CancelWindowAnimation(wid, through, _) => (wid, Some(through)),
-                    _ => unreachable!(),
-                };
+            Request::EndWindowAnimation(wid, ref authority)
+            | Request::CancelWindowAnimation(wid, _, ref authority) => {
                 // An old presenter may retire after a replacement has begun.
                 // It can clean up its own lease, never the replacement's lease.
                 if self
@@ -1990,7 +1904,7 @@ impl State {
                 {
                     return Ok(false);
                 }
-                if let Some(through) = through {
+                if let Request::CancelWindowAnimation(_, through, _) = request {
                     if pending_frames.get(&wid).is_some_and(|frame| {
                         frame.sequence <= through && !authority.is_older_than(&frame.authority)
                     }) {
@@ -2004,15 +1918,6 @@ impl State {
                     {
                         window.last_animation_frame = None;
                     }
-                }
-                if through.is_none()
-                    && pending_frames
-                        .get(&wid)
-                        .is_some_and(|frame| !authority.is_older_than(&frame.authority))
-                    && let Some(frame) = pending_frames.remove(&wid)
-                    && let Err(err) = self.apply_interactive_frame(wid, frame, eui)
-                {
-                    warn!(?wid, ?err, "Failed to flush animation frame on end");
                 }
                 self.animating_windows.borrow_mut().remove(&wid);
                 let Ok(window) = self.window_mut(wid) else {
@@ -2029,36 +1934,36 @@ impl State {
                 let last_animation_frame = window
                     .last_animation_frame
                     .take_if(|(_, owner)| !authority.is_older_than(owner));
-                // A newer target may already be in the shared store. Report the
-                // transaction actually written by this actor, including on normal end.
-                let txid = Self::some_txid(last_seen_txid);
-                let finish_result = (|| -> Result<Option<AuthorizedWrite>, AxError> {
+                let result = (|| -> Result<CGRect, AxError> {
                     let cgs_frame = (anim_source != FrameSource::Viewport)
                         .then_some(wsid)
                         .flatten()
                         .and_then(window_server::get_window_frame);
                     let target_hint = last_animation_frame.as_ref().map(|(target, _)| *target);
-                    let result = trace("frame", &elem, || {
+                    let frame = trace("frame", &elem, || {
                         read_animation_end_frame(&elem, target_hint, cgs_frame)
-                    });
-                    let frame = match self.handle_frame_result(wid, last_seen_txid, result)? {
-                        Some(frame) => frame,
-                        None => return Ok(None),
-                    };
-                    let Some(last_animation_frame) = last_animation_frame else {
-                        return Ok(Some(AuthorizedWrite::Completed(frame)));
-                    };
-                    if !self
-                        .frame_write_is_current(self.window(wid)?.window_server_id, last_seen_txid)
+                    })?;
+                    // Repair a clamped frame while EUI is still suppressed.
+                    if let Some((target, owner)) = &last_animation_frame
+                        && owner.is_current()
+                        && self.frame_write_is_current(wsid, last_seen_txid)
+                        && !frame.same_as(*target)
                     {
-                        return Ok(Some(AuthorizedWrite::Completed(frame)));
+                        return trace("set_frame", &elem, || {
+                            reconcile_frame(
+                                &AuthorizedFrameTarget {
+                                    target: &elem,
+                                    authority: owner,
+                                    wsid,
+                                },
+                                frame,
+                                *target,
+                                FrameMode::Full,
+                                || self.require_batch_eui(eui),
+                            )
+                        });
                     }
-                    let result = trace("set_frame", &elem, || {
-                        repair_animation_end(&elem, wsid, frame, last_animation_frame, || {
-                            self.require_batch_eui(eui)
-                        })
-                    });
-                    self.handle_frame_result(wid, last_seen_txid, result)
+                    Ok(frame)
                 })();
                 if eui_held {
                     self.enhanced_ui.release_deferred();
@@ -2070,11 +1975,29 @@ impl State {
                 if let Ok(window) = self.window_mut(wid) {
                     window.animation_ended_at = Some(ended_at);
                 }
-                let Some(write) = finish_result? else {
+                // Even an exact readback may only match an intermediate animation sample.
+                if last_animation_frame.as_ref().is_some_and(|(_, owner)| !owner.is_current()) {
+                    self.record_revoked_result(wid, result);
+                    if self.frame_write_is_current(wsid, last_seen_txid)
+                        && let Some(txid) = Self::some_txid(last_seen_txid)
+                    {
+                        self.send_event(Event::WindowFrameWriteRevoked(vec![wid], txid));
+                    }
+                    return Ok(false);
+                }
+                let Some(frame) = self.handle_frame_result(wid, last_seen_txid, result)? else {
                     return Ok(false);
                 };
-                self.window_mut(wid)?.last_known_frame = write.frame();
-                self.send_event(frame_write_event(wid, txid, write));
+                self.window_mut(wid)?.last_known_frame = frame;
+                if self.frame_write_is_current(wsid, last_seen_txid) {
+                    self.send_event(Event::WindowFrameChanged(
+                        wid,
+                        frame,
+                        Self::some_txid(last_seen_txid),
+                        Requested(true),
+                        None,
+                    ));
+                }
             }
             Request::Focus(window, authority, mode) => {
                 self.flush_focus_frames(pending_frames, eui, &authority, &[window]);
@@ -2816,12 +2739,24 @@ impl State {
         false
     }
 
-    fn handle_frame_result<T>(
+    fn record_revoked_result(&mut self, wid: WindowId, result: Result<CGRect, AxError>) {
+        match self.handle_ax_result(wid, result) {
+            Ok(Some(frame)) => {
+                if let Ok(window) = self.window_mut(wid) {
+                    window.last_known_frame = frame;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => warn!(?wid, ?error, "Failed to reconcile frame"),
+        }
+    }
+
+    fn handle_frame_result(
         &mut self,
         wid: WindowId,
         txid: TransactionId,
-        result: Result<T, AxError>,
-    ) -> Result<Option<T>, AxError> {
+        result: Result<CGRect, AxError>,
+    ) -> Result<Option<CGRect>, AxError> {
         if result.is_err() {
             self.send_event(Event::WindowFrameWriteFailed(wid, txid));
         }
@@ -3167,6 +3102,7 @@ mod frame_tests {
         // Like WindowServer, keeps the bottom edge on this display by moving
         // the window up, but never above the display's top.
         display: Option<CGRect>,
+        revoke_after_position: Option<crate::actor::spaces::TopologyGuard>,
         rejects_position: bool,
         unresponsive: bool,
         calls: RefCell<Vec<&'static str>>,
@@ -3192,6 +3128,9 @@ mod frame_tests {
                 return Err(AxError::Ax(AXError::Failure));
             }
             self.place(CGRect::new(origin, self.frame.get().size));
+            if let Some(guard) = &self.revoke_after_position {
+                guard.invalidate_for_tests(1);
+            }
             Ok(())
         }
 
@@ -3474,246 +3413,48 @@ mod frame_tests {
         }
     }
 
-    /// Revokes the topology once the app has applied a position, as a session
-    /// lock does when it lands between two setters of one write.
-    struct RevokeAfterPosition<'a> {
-        window: &'a FakeWindow,
-        guard: &'a crate::actor::spaces::TopologyGuard,
-    }
-
-    impl FrameTarget for RevokeAfterPosition<'_> {
-        fn frame(&self) -> Result<CGRect, AxError> { self.window.frame() }
-
-        fn set_position(&self, origin: CGPoint) -> Result<(), AxError> {
-            let result = self.window.set_position(origin);
-            self.guard.invalidate_for_tests(1);
-            result
-        }
-
-        fn set_size(&self, size: CGSize) -> Result<(), AxError> { self.window.set_size(size) }
-    }
-
-    fn current_authority(guard: &crate::actor::spaces::TopologyGuard) -> FrameAuthority {
-        FrameAuthority(Some((guard.clone(), guard.invalidated_revision())), None, None)
-    }
-
     #[test]
-    fn revocation_between_setters_reports_the_partial_write_as_revoked() {
+    fn frame_authority_fences_setters_and_allows_a_fresh_retry() {
         let strip = rect(1400., 0., 40., 900.);
-        let screen = rect(0., 0., 1440., 900.);
-        let window = FakeWindow {
-            frame: Cell::new(strip),
-            ..Default::default()
-        };
-        let guard = crate::actor::spaces::TopologyGuard::default();
-        let authority = current_authority(&guard);
-        let revoking = RevokeAfterPosition { window: &window, guard: &guard };
-        let fenced = AuthorizedFrameTarget {
-            target: &revoking,
-            authority: &authority,
-            wsid: None,
-        };
         let moved_only = rect(0., 0., 40., 900.);
-        assert_eq!(
-            reconcile_authorized_frame(&fenced, strip, screen, FrameMode::Full, || {}).unwrap(),
-            AuthorizedWrite::Revoked(moved_only),
-            "a grow that only moved must not be acknowledged as settled"
-        );
-        assert_eq!(*window.calls.borrow(), ["position", "frame"]);
-
-        let authority = current_authority(&guard);
-        let retry = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-            wsid: None,
-        };
-        assert_eq!(
-            reconcile_authorized_frame(&retry, moved_only, screen, FrameMode::Full, || {}).unwrap(),
-            AuthorizedWrite::Completed(screen)
-        );
-        assert_eq!(window.frame.get(), screen);
-    }
-
-    #[test]
-    fn revocation_before_the_first_setter_reports_the_unwritten_frame_as_revoked() {
-        let strip = rect(1400., 0., 40., 900.);
         let screen = rect(0., 0., 1440., 900.);
-        let window = FakeWindow {
-            frame: Cell::new(strip),
-            ..Default::default()
-        };
-        let guard = crate::actor::spaces::TopologyGuard::default();
-        let authority = current_authority(&guard);
-        let fenced = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-            wsid: None,
-        };
-        assert_eq!(
-            reconcile_authorized_frame(&fenced, strip, screen, FrameMode::Full, || {
-                guard.invalidate_for_tests(1)
-            })
-            .unwrap(),
-            AuthorizedWrite::Revoked(strip)
-        );
-        assert_eq!(*window.calls.borrow(), ["frame"]);
-
-        let authority = current_authority(&guard);
-        let retry = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-            wsid: None,
-        };
-        assert_eq!(
-            reconcile_authorized_frame(&retry, strip, screen, FrameMode::Full, || {}).unwrap(),
-            AuthorizedWrite::Completed(screen)
-        );
-        assert_eq!(window.frame.get(), screen);
-    }
-
-    #[test]
-    fn current_authority_acknowledges_the_observed_frame() {
-        let strip = rect(1400., 0., 40., 900.);
-        let screen = rect(0., 0., 1440., 900.);
-        let guard = crate::actor::spaces::TopologyGuard::default();
-        let authority = current_authority(&guard);
-        for size_step in [0., 7.] {
+        let adjusted = rect(0., 0., 1435., 900.);
+        for (before_write, after_position, size_step, expected, calls) in [
+            (true, false, 0., strip, &["frame"][..]),
+            (false, true, 0., moved_only, &["position", "frame"]),
+            (false, false, 7., adjusted, &["position", "size", "frame"]),
+        ] {
+            let guard = crate::actor::spaces::TopologyGuard::default();
             let window = FakeWindow {
                 frame: Cell::new(strip),
+                revoke_after_position: after_position.then(|| guard.clone()),
                 size_step,
                 ..Default::default()
             };
-            let target = AuthorizedFrameTarget {
-                target: &window,
-                authority: &authority,
-                wsid: None,
+            let current =
+                || FrameAuthority(Some((guard.clone(), guard.invalidated_revision())), None, None);
+            let write = |authority: &FrameAuthority, hint, revoke| {
+                let target = AuthorizedFrameTarget {
+                    target: &window,
+                    authority,
+                    wsid: None,
+                };
+                reconcile_frame(&target, hint, screen, FrameMode::Full, || {
+                    if revoke {
+                        guard.invalidate_for_tests(1);
+                    }
+                })
+                .unwrap()
             };
-            assert_eq!(
-                reconcile_authorized_frame(&target, strip, screen, FrameMode::Full, || {}).unwrap(),
-                AuthorizedWrite::Completed(window.frame.get())
-            );
-            assert_eq!(window.frame.get().origin, screen.origin);
-            assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
+            let authority = current();
+            let observed = write(&authority, strip, before_write);
+            assert_eq!(*window.calls.borrow(), calls);
+            assert_eq!(observed, expected);
+            assert_eq!(authority.is_current(), !before_write && !after_position);
+            if !authority.is_current() {
+                assert_eq!(write(&current(), observed, false), screen);
+            }
         }
-    }
-
-    fn is_revocation(event: &Event, wid: WindowId, txid: TransactionId) -> bool {
-        matches!(event, Event::WindowFrameWriteRevoked(writes) if writes == &[(wid, txid)])
-    }
-
-    fn is_acknowledgement(event: &Event, wid: WindowId, txid: TransactionId) -> bool {
-        matches!(
-            event,
-            Event::WindowFrameChanged(w, _, Some(t), Requested(true), None)
-                if *w == wid && *t == txid
-        )
-    }
-
-    #[test]
-    fn requested_write_revoked_between_setters_reports_a_revocation() {
-        let (wid, txid) = (WindowId::new(1, 1), TransactionId::new(7));
-        let strip = rect(1400., 0., 40., 900.);
-        let screen = rect(0., 0., 1440., 900.);
-        let window = FakeWindow {
-            frame: Cell::new(strip),
-            ..Default::default()
-        };
-        let guard = crate::actor::spaces::TopologyGuard::default();
-        let authority = current_authority(&guard);
-        let revoking = RevokeAfterPosition { window: &window, guard: &guard };
-        let fenced = AuthorizedFrameTarget {
-            target: &revoking,
-            authority: &authority,
-            wsid: None,
-        };
-        let write =
-            reconcile_authorized_frame(&fenced, strip, screen, FrameMode::Full, || {}).unwrap();
-        let event = frame_write_event(wid, Some(txid), write);
-        assert!(is_revocation(&event, wid, txid), "{event:?}");
-
-        let authority = current_authority(&guard);
-        let current = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-            wsid: None,
-        };
-        let write = reconcile_authorized_frame(
-            &current,
-            window.frame.get(),
-            screen,
-            FrameMode::Full,
-            || {},
-        )
-        .unwrap();
-        let event = frame_write_event(wid, Some(txid), write);
-        assert!(is_acknowledgement(&event, wid, txid), "{event:?}");
-    }
-
-    #[test]
-    fn animation_end_repair_revoked_mid_write_reports_a_revocation() {
-        let (wid, txid) = (WindowId::new(1, 1), TransactionId::new(7));
-        let clamped = rect(1400., 0., 40., 900.);
-        let screen = rect(0., 0., 1440., 900.);
-        let window = FakeWindow {
-            frame: Cell::new(clamped),
-            ..Default::default()
-        };
-        let guard = crate::actor::spaces::TopologyGuard::default();
-        let revoking = RevokeAfterPosition { window: &window, guard: &guard };
-        let write = repair_animation_end(
-            &revoking,
-            None,
-            clamped,
-            (screen, current_authority(&guard)),
-            || {},
-        )
-        .unwrap();
-        assert_eq!(write, AuthorizedWrite::Revoked(rect(0., 0., 40., 900.)));
-        let event = frame_write_event(wid, Some(txid), write);
-        assert!(is_revocation(&event, wid, txid), "{event:?}");
-    }
-
-    #[test]
-    fn animation_end_under_a_stale_authority_reports_a_revocation_without_writing() {
-        let (wid, txid) = (WindowId::new(1, 1), TransactionId::new(7));
-        let clamped = rect(1400., 0., 40., 900.);
-        let screen = rect(0., 0., 1440., 900.);
-        let window = FakeWindow {
-            frame: Cell::new(clamped),
-            ..Default::default()
-        };
-        let guard = crate::actor::spaces::TopologyGuard::default();
-        let stale = current_authority(&guard);
-        guard.invalidate_for_tests(1);
-        let write =
-            repair_animation_end(&window, None, clamped, (screen, stale.clone()), || {}).unwrap();
-        assert_eq!(write, AuthorizedWrite::Revoked(clamped));
-        assert!(window.calls.borrow().is_empty());
-        let event = frame_write_event(wid, Some(txid), write);
-        assert!(is_revocation(&event, wid, txid), "{event:?}");
-
-        // A frame that already reached its target needs no rewrite.
-        let write = repair_animation_end(&window, None, screen, (screen, stale), || {}).unwrap();
-        assert!(is_acknowledgement(
-            &frame_write_event(wid, Some(txid), write),
-            wid,
-            txid
-        ));
-
-        let write = repair_animation_end(
-            &window,
-            None,
-            clamped,
-            (screen, current_authority(&guard)),
-            || {},
-        )
-        .unwrap();
-        assert_eq!(write, AuthorizedWrite::Completed(screen));
-        assert!(is_acknowledgement(
-            &frame_write_event(wid, Some(txid), write),
-            wid,
-            txid
-        ));
     }
 
     #[test]

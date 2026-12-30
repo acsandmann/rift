@@ -30,27 +30,9 @@ pub struct DragManager {
     pub(super) preview: Option<crate::ui::drag_preview::DragPreview>,
     pub(super) preview_enabled: bool,
     pub(super) haptics_enabled: bool,
-    // Layouts suppressed across native drag events resume when the drag ends.
-    pub(super) deferred_layouts: Vec<(Option<SpaceId>, Presentation, bool)>,
 }
 
 impl DragManager {
-    pub(super) fn defer_layout(
-        &mut self,
-        space: Option<SpaceId>,
-        policy: Presentation,
-        changed: bool,
-    ) {
-        if let Some((_, current, layout_changed)) =
-            self.deferred_layouts.iter_mut().find(|(id, ..)| *id == space)
-        {
-            *current = (*current).max(policy);
-            *layout_changed |= changed;
-        } else {
-            self.deferred_layouts.push((space, policy, changed));
-        }
-    }
-
     pub fn sync_motion_gate(&self) {
         let active = self.actor.drop_enabled()
             && self.actor.kind() == Some(crate::actor::drag::DragKind::NativeMove);
@@ -205,6 +187,25 @@ pub(super) struct Channels {
 pub struct LayoutManager {
     pub layout_engine: LayoutEngine,
     pub(super) parking_occluders: ParkingOccluders,
+    pub(super) deferred_layouts: Vec<(Option<SpaceId>, Presentation, bool)>,
+}
+
+impl LayoutManager {
+    pub(super) fn defer_layout(
+        &mut self,
+        space: Option<SpaceId>,
+        policy: Presentation,
+        changed: bool,
+    ) {
+        if let Some((_, current, layout_changed)) =
+            self.deferred_layouts.iter_mut().find(|(id, ..)| *id == space)
+        {
+            *current = (*current).max(policy);
+            *layout_changed |= changed;
+        } else {
+            self.deferred_layouts.push((space, policy, changed));
+        }
+    }
 }
 
 pub(super) use crate::model::hidden_window_placement::ScrollingDisplayBounds;
@@ -298,9 +299,29 @@ impl Reactor {
         self.publish_stack_tabs(tx, space, &groups, fullscreen, true);
     }
 
-    pub(super) fn commit_layouts(&mut self, changes: &mut Changes) -> bool {
+    pub(super) fn commit_layouts(&mut self, changes: &mut Changes) -> Option<bool> {
         if self.refreshes_blocked() || self.is_mission_control_active() {
-            return false;
+            return None;
+        }
+        let dragging = self.is_in_drag();
+        if dragging && changes.has_layouts() {
+            // A permitted commit covers earlier work for this space at the same
+            // or a weaker presentation policy. Keep global requests deferred.
+            self.layout_manager.deferred_layouts.retain(|&(scope, policy, changed)| {
+                let Some(space) = scope else { return true };
+                if changes.for_space(space).presentation < Some(policy)
+                    || !self.active_spaces.contains(&space)
+                    || self.space_state.screen_by_space(space).is_none()
+                {
+                    return true;
+                }
+                changes.space(space).layout_changed |= changed;
+                false
+            });
+        } else if !dragging && self.pending_space_change.is_none() {
+            for (space, policy, changed) in self.layout_manager.deferred_layouts.drain(..) {
+                changes.arrange(space, policy).layout_changed |= changed;
+            }
         }
         let publish_stacks = !self.channels.event_broadcaster.is_closed();
         let tabs_enabled = self.config.settings.ui.stack_line.enabled;
@@ -610,6 +631,6 @@ impl Reactor {
             }
         }
 
-        any_frame_changed
+        Some(any_frame_changed)
     }
 }
