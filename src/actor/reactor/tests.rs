@@ -899,9 +899,10 @@ fn gesture_routes_exclude_disabled_displays_and_clear_when_all_are_disabled() {
     let initial = input_rx.try_recv().unwrap().1;
     assert!(matches!(initial, input::Request::LayoutModesChanged(modes) if modes.len() == 2));
 
-    for (event, count) in
-        [(Event::MissionControlNativeEntered, 0), (Event::MissionControlNativeExited, 2)]
-    {
+    for (event, count) in [
+        (Event::MissionControlNativeEntered, 0),
+        (Event::MissionControlNativeExited, 2),
+    ] {
         reactor.handle_event(event);
         assert!(drain_rx(&mut input_rx).any(|request| {
             matches!(request, input::Request::LayoutModesChanged(modes) if modes.len() == count)
@@ -3233,6 +3234,183 @@ fn workspace_switch_waits_for_focus_verification_before_retrying() {
     assert!(!apps.requests().iter().any(|request| matches!(request, Request::Focus(..))));
 }
 
+/// One window per workspace, with the first focused. The last shares its app.
+fn external_activation_context() -> (Apps, Reactor, SpaceId, [WindowId; 4]) {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(4);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    for (pid, count) in [(1, 2), (2, 1), (3, 1)] {
+        apps.make_app_and_settle(&mut reactor, pid, make_windows(count));
+    }
+    let windows = [(1, 1), (2, 1), (3, 1), (1, 2)].map(|(pid, idx)| WindowId::new(pid, idx));
+    for (idx, window) in windows.into_iter().enumerate() {
+        let workspace = reactor.test_workspace(space, idx);
+        assert!(reactor.assign_test_window_to_workspace(space, window, workspace));
+    }
+    reactor.handle_event(Event::FocusInput);
+    activate_app(&mut reactor, windows[0]);
+    reactor.handle_event(Event::WindowServerFocusChanged(windows[0], space, None));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(reactor.focus.pending().is_none());
+    (apps, reactor, space, windows)
+}
+
+fn activate_app(reactor: &mut Reactor, window: WindowId) {
+    let pid = window.pid;
+    reactor.handle_event(Event::ApplicationGloballyActivated(pid));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(pid, Some(window), Quiet::No));
+    reactor.handle_event(Event::ApplicationActivated(pid, Quiet::No));
+}
+
+/// Takes the queued focus request for `window` and claims its native write.
+fn issue_focus(apps: &mut Apps, window: WindowId) -> (focus::FocusAuthority, focus::FocusMode) {
+    let requests = apps.requests().into_iter();
+    let (authority, mode) = requests
+        .filter_map(|request| match request {
+            Request::Focus(target, authority, mode) if target == window => Some((authority, mode)),
+            _ => None,
+        })
+        .next()
+        .expect("window must receive a focus request");
+    assert!(authority.try_issue());
+    (authority, mode)
+}
+
+fn switch_focus(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    workspace: usize,
+    window: WindowId,
+) -> focus::FocusAuthority {
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(workspace));
+    issue_focus(apps, window).0
+}
+
+fn finish_focus(reactor: &mut Reactor, window: WindowId, authority: &focus::FocusAuthority) {
+    let result = focus::FocusExecution::Issued;
+    reactor.handle_event(Event::FocusExecuted(window, authority.generation, result));
+}
+
+#[track_caller]
+fn assert_active_workspace(reactor: &Reactor, space: SpaceId, idx: u64) {
+    let workspaces = reactor.layout_manager.layout_engine.workspaces();
+    assert_eq!(workspaces.active_workspace_idx(space), Some(idx));
+}
+
+#[test]
+fn external_activation_supersedes_an_unconverged_workspace_switch() {
+    let (mut apps, mut reactor, space, [first, second, ..]) = external_activation_context();
+    // Back to back, so the activated app has a completed but unverified focus.
+    for (idx, target) in [(1, second), (0, first), (1, second)] {
+        let authority = switch_focus(&mut apps, &mut reactor, idx, target);
+        activate_app(&mut reactor, target);
+        finish_focus(&mut reactor, target, &authority);
+        assert!(authority.is_current());
+    }
+    reactor.handle_event(Event::ApplicationGloballyDeactivated(second.pid));
+    activate_app(&mut reactor, first);
+
+    assert_active_workspace(&reactor, space, 0);
+    let engine = &reactor.layout_manager.layout_engine;
+    assert_eq!(engine.focused_window(), Some(first));
+    assert_eq!(engine.selected_window(space), Some(first));
+}
+
+#[test]
+fn pending_focus_ignores_activations_that_are_not_external() {
+    let (mut apps, mut reactor, space, [first, second, third, _]) = external_activation_context();
+    let stale = switch_focus(&mut apps, &mut reactor, 1, second);
+    // Nothing is known to be external until the target has been frontmost.
+    activate_app(&mut reactor, third);
+    activate_app(&mut reactor, first);
+    assert!(stale.is_current());
+    assert_active_workspace(&reactor, space, 1);
+
+    // The superseded focus is still in flight and lands after the new target,
+    // whose earlier sample must not count once its execution completes.
+    let current = switch_focus(&mut apps, &mut reactor, 2, third);
+    activate_app(&mut reactor, third);
+    reactor.handle_event(Event::WindowServerFocusChanged(third, space, None));
+    activate_app(&mut reactor, second);
+    finish_focus(&mut reactor, third, &current);
+    assert!(current.is_current());
+    apps.requests();
+
+    reactor.handle_event(Event::WindowServerFocusChanged(second, space, None));
+    assert!(matches!(
+        issue_focus(&mut apps, third).1,
+        focus::FocusMode::Raise
+    ));
+    assert_active_workspace(&reactor, space, 2);
+}
+
+#[test]
+fn external_activation_after_same_app_focus_waits_for_execution() {
+    for executed in [false, true] {
+        let (mut apps, mut reactor, space, [_, foreign, _, sibling]) =
+            external_activation_context();
+        let authority = switch_focus(&mut apps, &mut reactor, 3, sibling);
+        if executed {
+            finish_focus(&mut reactor, sibling, &authority);
+        }
+        activate_app(&mut reactor, foreign);
+        assert_eq!(authority.is_current(), !executed);
+        assert_active_workspace(&reactor, space, if executed { 1 } else { 3 });
+    }
+}
+
+#[test]
+fn focus_reversal_overrides_a_completed_unobserved_sibling_focus() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let [left, right] = [1, 2].map(|idx| WindowId::new(1, idx));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    activate_app(&mut reactor, left);
+    reactor.handle_event(Event::WindowServerFocusChanged(left, space, None));
+    apps.simulate_until_quiet(&mut reactor);
+
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    let (authority, _) = issue_focus(&mut apps, right);
+    finish_focus(&mut reactor, right, &authority);
+    // WindowServer still reports the left window, but the right one can land.
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Left));
+    assert!(matches!(issue_focus(&mut apps, left).1, focus::FocusMode::Raise));
+}
+
+#[test]
+fn focus_converges_when_window_server_reports_no_key_window() {
+    let (mut apps, mut reactor, space, [_, target, ..]) = external_activation_context();
+    reactor.window_notify_tx = Some(actor::channel().0);
+    let main_window = |window| Event::ApplicationMainWindowChanged(target.pid, window, Quiet::No);
+    let verified = |generation| Event::FocusVerified(generation, space, None, Instant::now());
+
+    let authority = switch_focus(&mut apps, &mut reactor, 1, target);
+    activate_app(&mut reactor, target);
+    let native = focus::FocusExecution::NativeOnly;
+    reactor.handle_event(Event::FocusExecuted(target, authority.generation, native));
+    reactor.handle_event(verified(authority.generation));
+    let (repair, mode) = issue_focus(&mut apps, target);
+    assert!(matches!(mode, focus::FocusMode::Raise));
+
+    // AX has to agree before the missing key window can be ignored.
+    reactor.handle_event(main_window(None));
+    finish_focus(&mut reactor, target, &repair);
+    reactor.handle_event(verified(repair.generation));
+    assert!(reactor.focus.pending().is_some());
+
+    reactor.handle_event(main_window(Some(target)));
+    reactor.handle_event(Event::ApplicationGloballyDeactivated(target.pid));
+    reactor.handle_event(verified(repair.generation));
+    assert!(reactor.focus.pending().is_some());
+    reactor.handle_event(Event::ApplicationGloballyActivated(target.pid));
+    reactor.handle_event(verified(repair.generation));
+    assert!(reactor.focus.pending().is_none());
+    // An inferred window must not become native evidence.
+    assert_ne!(reactor.main_window_tracker.window_server_focus(), Some(target));
+}
+
 #[test]
 fn missing_focus_target_refreshes_inventory_without_replaying_focus() {
     let (mut apps, mut reactor) = test_context();
@@ -3695,9 +3873,7 @@ fn pending_removal_refocus_during_auto_switch_uses_workspace_selection() {
     let (raise_tx, mut raise_rx) = actor::channel();
     reactor.focus_plans = Some(raise_tx);
     reactor.refocus_state = RefocusState::Pending(space);
-    reactor
-        .workspace_switch_manager
-        .start_workspace_switch(space, WorkspaceSwitchOrigin::Auto);
+    reactor.workspace_switch_manager.start_workspace_switch(space);
 
     reactor.commit_test(|reactor, changes| {
         reactor.reconcile_layout_response(changes, layout::EventResponse::default(), None)
@@ -3871,7 +4047,6 @@ fn same_app_native_focus_respects_auto_switch_guards() {
         "blacklist",
         "setting_off",
         "wake",
-        "manual",
         "auto",
         "pending",
         "unmanaged",
@@ -3897,21 +4072,7 @@ fn same_app_native_focus_respects_auto_switch_guards() {
             "blacklist" => reactor.config.settings.auto_focus_blacklist.push("com.testapp2".into()),
             "setting_off" => reactor.config.settings.auto_switch_workspace_on_activation = false,
             "wake" => reactor.handle_event(Event::SystemWoke),
-            "manual" | "auto" => {
-                reactor.workspace_switch_manager.start_workspace_switch(
-                    space,
-                    if guard == "manual" {
-                        WorkspaceSwitchOrigin::Manual
-                    } else {
-                        WorkspaceSwitchOrigin::Auto
-                    },
-                );
-                if guard == "manual" {
-                    // The manual guard also covers the interval after the
-                    // native switch completes but before its focus settles.
-                    reactor.workspace_switch_manager.active_workspace_switch = None;
-                }
-            }
+            "auto" => reactor.workspace_switch_manager.start_workspace_switch(space),
             "pending" => {
                 let wsid = WindowServerId::new(20_003);
                 reactor.handle_event(Event::WindowServerAppeared(

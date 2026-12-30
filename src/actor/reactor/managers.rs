@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::changes::SpaceChange;
 use super::parking_occluders::ParkingOccluders;
-use super::{Changes, Event, Presentation, TransactionId, WorkspaceSwitchOrigin};
+use super::{Changes, Event, Presentation, TransactionId};
 use crate::actor;
 use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
 use crate::actor::reactor::Reactor;
@@ -137,7 +137,7 @@ pub(super) struct AutoSwitchRollback {
 #[derive(Default)]
 pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
-    pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
+    pub switch_in_progress: bool,
     auto_rollback: Option<AutoSwitchRollback>,
     pub(super) held_parks: Vec<(SpaceId, HeldParks)>,
 }
@@ -151,18 +151,14 @@ pub(super) struct HeldParks {
 }
 
 impl WorkspaceSwitchManager {
-    pub fn start_workspace_switch(&mut self, space: SpaceId, origin: WorkspaceSwitchOrigin) {
+    pub fn start_workspace_switch(&mut self, space: SpaceId) {
         self.active_workspace_switch = Some(space);
-        self.pending_workspace_switch_origin = Some(origin);
+        self.switch_in_progress = true;
         self.auto_rollback = None;
     }
 
-    pub fn manual_switch_in_progress(&self) -> bool {
-        self.pending_workspace_switch_origin == Some(WorkspaceSwitchOrigin::Manual)
-    }
-
-    pub fn mark_workspace_switch_inactive(&mut self) {
-        self.pending_workspace_switch_origin = None;
+    pub fn is_switching(&self, space: SpaceId) -> bool {
+        self.switch_in_progress && self.active_workspace_switch == Some(space)
     }
 
     pub(super) fn record_auto_rollback(&mut self, rollback: AutoSwitchRollback) {

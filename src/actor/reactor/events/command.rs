@@ -104,9 +104,6 @@ impl Reactor {
         } else {
             None
         };
-        if !is_workspace_switch {
-            self.workspace_switch_manager.mark_workspace_switch_inactive();
-        }
 
         let response = if is_virtual_workspace_command {
             command_space
@@ -141,10 +138,6 @@ impl Reactor {
         }
 
         if is_virtual_workspace_command && !response.changed && response.workspace_space.is_none() {
-            if is_workspace_switch {
-                self.workspace_switch_manager.mark_workspace_switch_inactive();
-                self.workspace_switch_manager.active_workspace_switch = None;
-            }
             return false;
         }
 
@@ -155,8 +148,7 @@ impl Reactor {
             && (response.changed || Some(space) != command_space)
         {
             self.cancel_focus();
-            self.workspace_switch_manager
-                .start_workspace_switch(space, WorkspaceSwitchOrigin::Manual);
+            self.workspace_switch_manager.start_workspace_switch(space);
         }
 
         let transitioned = response.changed
@@ -389,7 +381,6 @@ impl Reactor {
         }
 
         let target_is_floating = engine.is_window_floating(target);
-        self.workspace_switch_manager.mark_workspace_switch_inactive();
         self.cancel_focus();
         self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, target));
         if !target_is_floating && self.layout_manager.layout_engine.focus_changes_geometry(space) {

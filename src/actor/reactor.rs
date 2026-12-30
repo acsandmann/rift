@@ -83,7 +83,7 @@ pub use query::{QueryRequest, ReactorQueryHandle};
 pub(crate) use crate::model::reactor::{AppState, WindowState};
 pub use crate::model::reactor::{
     Command, DisplaySelector, MenuState, MissionControlState, ReactorCommand, RefocusState,
-    Requested, StaleCleanupState, WorkspaceSwitchOrigin,
+    Requested, StaleCleanupState,
 };
 
 #[doc(hidden)]
@@ -1651,7 +1651,13 @@ impl Reactor {
                 if globally_frontmost {
                     self.clear_stale_menu(pid, true);
                 }
-                if quiet == Quiet::No && globally_frontmost {
+                if quiet == Quiet::No
+                    && globally_frontmost
+                    && self.accept_resolved_activation(
+                        pid,
+                        self.main_window_tracker.app_main_window(pid),
+                    )
+                {
                     // Prefer the app thread's resolved main window; pending
                     // AX admission can leave the previous main window cached.
                     // AXMainWindow can be missing or point to an unmanaged overlay.
@@ -1664,22 +1670,12 @@ impl Reactor {
                             .filter(|wid| self.windows.is_admitted(*wid))
                             .or_else(|| self.sole_admitted_window(pid))
                     };
-                    if self.accept_resolved_activation(
-                        pid,
-                        self.main_window_tracker.app_main_window(pid),
-                    ) {
-                        self.auto_switch_to_window_workspace(changes, activation_window);
-                        self.reconcile_observed_focus(changes, activation_window);
-                    }
-                } else {
-                    self.reconcile_observed_focus(changes, raised_window);
+                    self.auto_switch_to_window_workspace(changes, activation_window);
+                    self.reconcile_observed_focus(changes, activation_window);
                 }
                 return Ok(());
             }
             Event::ApplicationDeactivated(pid) | Event::ApplicationGloballyDeactivated(pid) => {
-                if matches!(event, Event::ApplicationGloballyDeactivated(_)) {
-                    self.focus_app_deactivated(pid);
-                }
                 self.clear_stale_menu(pid, false);
             }
             Event::ApplicationGloballyActivated(pid) => {
@@ -1687,6 +1683,7 @@ impl Reactor {
                     trace!(pid, "Ignoring duplicate global application activation");
                     return Ok(());
                 }
+                self.focus_app_activated(pid);
                 if !self.refreshes_blocked() && !self.is_mission_control_active() {
                     self.layout_manager.parking_occluders.refresh_backgrounds(&self.windows);
                 }
@@ -2229,8 +2226,7 @@ impl Reactor {
                 response.changed = changed || window.is_some();
                 if changed {
                     changes.workspace_changed(space);
-                    self.workspace_switch_manager
-                        .start_workspace_switch(space, WorkspaceSwitchOrigin::Manual);
+                    self.workspace_switch_manager.start_workspace_switch(space);
                 }
                 if response.changed {
                     let policy = if transition.is_some() {
@@ -2716,8 +2712,7 @@ impl Reactor {
                 );
                 if response.changed {
                     self.cancel_focus();
-                    self.workspace_switch_manager
-                        .start_workspace_switch(target_space, WorkspaceSwitchOrigin::Manual);
+                    self.workspace_switch_manager.start_workspace_switch(target_space);
                     self.remember_transfer(source_space, target_space);
                     changes.move_between(source_space, target_space, Presentation::WorkspaceSwitch);
                     changes.workspace_changed(source_space);
@@ -3040,7 +3035,7 @@ impl Reactor {
         {
             wm.send(crate::actor::wm_controller::WmEvent::OverviewChanged);
         }
-        self.workspace_switch_manager.mark_workspace_switch_inactive();
+        self.workspace_switch_manager.switch_in_progress = false;
         if self.workspace_switch_manager.active_workspace_switch.is_some() && !layout_changed {
             self.workspace_switch_manager.active_workspace_switch = None;
             trace!("Workspace switch stabilized with no further frame changes");
@@ -5274,14 +5269,6 @@ impl Reactor {
             return false;
         }
 
-        if self.workspace_switch_manager.manual_switch_in_progress() {
-            debug!(
-                "Skipping auto workspace switch for pid {} because a manual switch is in progress",
-                pid
-            );
-            return false;
-        }
-
         if let Some(active_space) = self.raw_command_space()
             && self.is_fullscreen_space(active_space)
         {
@@ -5335,8 +5322,7 @@ impl Reactor {
         force_arrange: bool,
     ) -> layout::EventResponse {
         self.store_current_floating_positions(space);
-        self.workspace_switch_manager
-            .start_workspace_switch(space, WorkspaceSwitchOrigin::Auto);
+        self.workspace_switch_manager.start_workspace_switch(space);
         let response = self.layout_manager.layout_engine.activate_workspace(
             &mut self.windows,
             space,
@@ -5500,7 +5486,7 @@ impl Reactor {
             self.activate_display_context(changes, space);
         }
         if self.is_in_drag() {
-            self.workspace_switch_manager.mark_workspace_switch_inactive();
+            self.workspace_switch_manager.switch_in_progress = false;
             return;
         }
 
@@ -5529,8 +5515,7 @@ impl Reactor {
             return;
         }
         let focus_window = if let Some(space) = workspace_switch_space
-            && self.workspace_switch_manager.active_workspace_switch == Some(space)
-            && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
+            && self.workspace_switch_manager.is_switching(space)
         {
             // The requested window may still be ordered out while the workspace
             // is being unparked. It must already resolve to the destination Space.
@@ -5657,7 +5642,7 @@ impl Reactor {
         let warp = {
             if changes.display_warp.is_some()
                 || (self.config.settings.mouse_follows_focus
-                    && (self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
+                    && (self.workspace_switch_manager.switch_in_progress
                         || self
                             .assigned_space_for_window_id(window)
                             .is_some_and(|space| changes.for_space(space).presentation.is_some())))

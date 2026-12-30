@@ -31,12 +31,6 @@ pub enum MenuState {
     Open(pid_t),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceSwitchOrigin {
-    Manual,
-    Auto,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleCleanupState {
     Enabled,
