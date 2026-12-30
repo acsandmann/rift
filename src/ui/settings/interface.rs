@@ -4,7 +4,7 @@ use cgs::ui::controls::{Button, NumberSlider, PathField, SymbolPicker};
 use cgs::ui::image::ImageView;
 use cgs::ui::input::KeyRecorder;
 use cgs::ui::layout::{GroupBox, HStack, Spacer, VStack, uniform_insets};
-use cgs::ui::settings::{Section, SettingsPage, ValidationMessage};
+use cgs::ui::settings::{Section, SettingsPage, SettingsRow, ValidationMessage};
 use cgs::ui::style::Font;
 use cgs::ui::tabs::TabSelector;
 use cgs::ui::text::{Caption, Label};
@@ -393,10 +393,12 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
             "show_empty_workspaces",
             "window_previews",
             "hide_toolbar",
+            "window_layout",
         ],
         |s| &s.settings.ui.mission_control,
         |s| &mut s.settings.ui.mission_control,
     );
+    let visibility = visibility.row(overview_initial_zoom(&mut f));
     let permission = Rc::new(Caption::new(&ui, ""));
     f.sync(&permission, |caption, _| {
         caption.set_text(screen_recording_status())
@@ -521,6 +523,61 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
             .section(shortcuts)
             .section(Caption::new(&ui, "Enabling Overview requires restarting Rift.")),
     )
+}
+
+/// A fixed zoom factor, or a fit computed each time Overview opens.
+fn overview_initial_zoom(f: &mut FormBuilder) -> SettingsRow {
+    use OverviewInitialZoom::*;
+    let ui = f.ui;
+    let field = MissionControlSettings::field("initial_zoom").unwrap();
+    let get = |s: &ConfigSource| s.settings.ui.mission_control.initial_zoom;
+    let (slider, input, message) = f.numeric_controls(
+        field.title,
+        100.0,
+        false,
+        |_| Some((OVERVIEW_MIN_ZOOM * 100.0, OVERVIEW_MAX_ZOOM * 100.0)),
+        move |s| match get(s) {
+            Zoom(zoom) => zoom,
+            _ => DEFAULT_OVERVIEW_ZOOM,
+        },
+        |s, zoom| s.settings.ui.mission_control.initial_zoom = Zoom(zoom),
+    );
+    let slider = slider.unwrap();
+    slider.set_step(5.0);
+    slider.width(90.0);
+    let change = f.assign(
+        get,
+        |s, value| s.settings.ui.mission_control.initial_zoom = value,
+        Rc::downgrade(&message),
+    );
+    // Switching back from a fit restores the last fixed zoom.
+    let fixed = Rc::new(Cell::new(OverviewInitialZoom::default()));
+    let last = fixed.clone();
+    let popup = Rc::new(ChoicePopup::new(
+        &ui,
+        [
+            ("Fixed zoom", None),
+            ("Fit current workspace", Some(FitWorkspace)),
+            ("Fit all workspaces", Some(FitAllWorkspaces)),
+        ],
+        move |fit| change(fit.unwrap_or(last.get())),
+    ));
+    popup.accessibility_label(field.title);
+    popup.set_badge(&None, Some("Default"));
+    let value = input.unit_field(&ui, "%");
+    // The bezel hosts the field’s view; keep its Rust owner with the row.
+    let zoom = Rc::new(HStack::new(&ui).spacing(8.0).push(slider).push(value).keep(input));
+    let control = HStack::new(&ui).spacing(8.0).push(zoom.clone()).push(popup.clone());
+    f.sync_when(&popup, get, move |popup, value| {
+        let fit = (!matches!(value, Zoom(_))).then_some(*value);
+        if fit.is_none() {
+            fixed.set(*value);
+        }
+        popup.select_or_first(&fit);
+        zoom.set_hidden(fit.is_some());
+    });
+    let row = f.row(field.title, control, message);
+    f.schema_metadata(row, field, |s| &s.settings.ui.mission_control)
 }
 
 fn overview_recorder(

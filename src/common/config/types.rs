@@ -13,6 +13,9 @@ use crate::common::collections::HashMap;
 use crate::sys::hotkey::{Hotkey, HotkeySpec, Modifiers, modifiers_from_str};
 
 pub const MAX_WORKSPACES: usize = 128;
+pub const OVERVIEW_MIN_ZOOM: f64 = 0.08;
+pub const OVERVIEW_MAX_ZOOM: f64 = 2.0;
+pub const DEFAULT_OVERVIEW_ZOOM: f64 = 0.34;
 
 pub fn data_dir() -> PathBuf { dirs::home_dir().unwrap().join(".rift") }
 pub fn restore_file() -> PathBuf { data_dir().join("layout.ron") }
@@ -1393,6 +1396,59 @@ impl StackLineReserve {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default, ConfigEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewWindowLayout {
+    /// Show each window at its real position on the workspace.
+    #[default]
+    #[setting(label = "Actual positions")]
+    Actual,
+    /// Arrange each workspace's windows side by side in a horizontal row.
+    #[setting(label = "Spread side by side")]
+    Spread,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case", try_from = "RawOverviewInitialZoom")]
+pub enum OverviewInitialZoom {
+    FitWorkspace,
+    FitAllWorkspaces,
+    #[serde(untagged)]
+    Zoom(f64),
+}
+
+impl Default for OverviewInitialZoom {
+    fn default() -> Self { Self::Zoom(DEFAULT_OVERVIEW_ZOOM) }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a zoom factor, \"fit_workspace\", or \"fit_all_workspaces\""
+)]
+enum RawOverviewInitialZoom {
+    Number(f64),
+    Text(String),
+}
+
+impl TryFrom<RawOverviewInitialZoom> for OverviewInitialZoom {
+    type Error = String;
+
+    fn try_from(raw: RawOverviewInitialZoom) -> Result<Self, Self::Error> {
+        match raw {
+            RawOverviewInitialZoom::Number(zoom) => Ok(Self::Zoom(zoom)),
+            RawOverviewInitialZoom::Text(text) => match text.as_str() {
+                "fit_workspace" => Ok(Self::FitWorkspace),
+                "fit_all_workspaces" => Ok(Self::FitAllWorkspaces),
+                // Worded like serde's error so config parsing can suggest a correction.
+                other => Err(format!(
+                    "unknown variant `{other}`, expected `fit_workspace`, `fit_all_workspaces`, or a zoom factor between {OVERVIEW_MIN_ZOOM} and {OVERVIEW_MAX_ZOOM}"
+                )),
+            },
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MissionControlSettings {
@@ -1427,6 +1483,14 @@ pub struct MissionControlSettings {
     #[serde(default)]
     #[setting(label = "Hide toolbar", enabled_by = "enabled")]
     pub hide_toolbar: bool,
+    /// Starting zoom when opening Overview: a factor (0.08–2.0), "fit_workspace", or "fit_all_workspaces".
+    #[serde(default)]
+    #[setting(label = "Starting zoom", custom, enabled_by = "enabled")]
+    pub initial_zoom: OverviewInitialZoom,
+    /// How windows are arranged within each workspace in Overview.
+    #[serde(default)]
+    #[setting(label = "Window layout", choices, enabled_by = "enabled")]
+    pub window_layout: OverviewWindowLayout,
     #[serde(default)]
     /// Enable the workspace Overview. Requires restarting Rift.
     #[setting(label = "Enabled", order = 0)]
@@ -1985,6 +2049,13 @@ impl Settings {
             if !valid {
                 issues.push(format!("settings.ui.mission_control.gestures.{issue}"));
             }
+        }
+        if let OverviewInitialZoom::Zoom(zoom) = self.ui.mission_control.initial_zoom
+            && !(OVERVIEW_MIN_ZOOM..=OVERVIEW_MAX_ZOOM).contains(&zoom)
+        {
+            issues.push(format!(
+                "settings.ui.mission_control.initial_zoom must be between {OVERVIEW_MIN_ZOOM} and {OVERVIEW_MAX_ZOOM}, got {zoom}"
+            ));
         }
         if !valid_presentation_duration(self.animation_duration) {
             issues.push(format!(

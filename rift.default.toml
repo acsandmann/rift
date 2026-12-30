@@ -242,6 +242,10 @@ vertical = 0
 activate_on_hotkey_release = false
 # Stop directional window selection at the first and last windows.
 prevent_wrapping = false
+# Starting zoom when opening Overview: a factor (0.08–2.0), "fit_workspace", or "fit_all_workspaces".
+# initial_zoom = 0.34
+# How windows are arranged within each workspace: "actual" or "spread".
+# window_layout = "actual"
 # enable a niri style overview
 enabled = false
 # Include empty workspaces as navigation and drag destinations.
