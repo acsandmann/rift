@@ -50,7 +50,7 @@ const _: () = if size_of::<ProcessInfoRec>() != 72 {
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessSerialNumber {
     high: u32,
     low: u32,

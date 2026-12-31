@@ -74,6 +74,7 @@ pub fn frame_change_needs_layout(
 impl Reactor {
     pub(in crate::actor::reactor) fn observe_parked_frame(
         &mut self,
+        changes: &mut Changes,
         wid: WindowId,
         frame: CGRect,
         last_seen: Option<TransactionId>,
@@ -88,23 +89,32 @@ impl Reactor {
         let Some(screen) = self.space_state.screen_by_space(space) else {
             return false;
         };
+        let write = self.window_tx_store.get(&server);
         if !self.windows.can_place_window(wid)
-            || self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_some())
-            || self.window_tx_store.get(&server).is_some_and(|write| match last_seen {
+            || self.windows.pending_transfer(wid).is_some()
+            || write.is_some_and(|write| match last_seen {
                 Some(seen) => seen != write.txid,
                 None => !requested && write.target().is_some(),
             })
         {
             return false;
         }
-        self.layout_manager.parking_occluders.observe(
+        let retry_target = write
+            .filter(|_| requested && last_seen.is_some())
+            .and_then(|write| write.target());
+        let (accepted, retry) = self.layout_manager.parking_occluders.observe(
             screen,
-            space,
             wid,
             server,
             frame,
+            retry_target,
             &self.windows,
-        )
+        );
+        if retry && let Some(txid) = last_seen {
+            self.window_tx_store.fail(server, txid);
+            changes.arrange(Some(space), Presentation::Animated);
+        }
+        accepted
     }
 
     pub(in crate::actor::reactor) fn reconcile_drag_resize(

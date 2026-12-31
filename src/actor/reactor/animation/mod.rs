@@ -593,7 +593,8 @@ impl AnimationManager {
                     .sys_id
                     .and_then(|id| reactor.window_tx_store.get(&id))
                     .unwrap_or_default();
-                let hides = reactor.main_window() == Some(wid)
+                let hides = !window.direct_on_open
+                    && reactor.main_window() == Some(wid)
                     && write.target().is_none()
                     && !write.needs_full_retry()
                     && !from.size.same_as(to.size);
@@ -609,12 +610,13 @@ impl AnimationManager {
                 continue;
             }
             let target_frame = target_frame.round();
-            let Some(window) = reactor.windows.window(wid) else {
+            let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
+            let Some(window) = reactor.windows.window_mut(wid) else {
                 continue;
             };
             let current_frame = window.frame_monotonic;
             let wsid = window.info.sys_id;
-            let is_active = reactor.windows.workspace_for_window(wid) == Some(active_ws);
+            let direct_on_open = std::mem::take(&mut window.direct_on_open);
             let is_floating = reactor.layout_manager.layout_engine.is_window_floating(wid);
 
             let cover = front_cover
@@ -686,6 +688,7 @@ impl AnimationManager {
                 .with_scrolling_bounds(bounds.filter(|_| is_active && !is_floating))
                 .with_free_right_edge(free_edge);
             let animated = animate_camera
+                && !direct_on_open
                 && is_active
                 && !write.needs_full_retry()
                 && !(write.is_interactive_resize() && current_frame.same_as(target_frame));
@@ -795,6 +798,7 @@ impl AnimationManager {
             let Some(window) = reactor.windows.window_mut(wid) else {
                 continue;
             };
+            window.direct_on_open = false;
             let target = target_frame.round();
             let current = window.frame_monotonic;
             let write = window

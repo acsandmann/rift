@@ -8,11 +8,13 @@
 # - animation_fps: maximum frames per second. 0.0 follows each display’s refresh opportunities.
 # - animation_easing: spring (default) carries momentum through layout changes without overshoot
 #   and minimizes initial resize flash. Fixed-duration options include ease_out_cubic, ease_in_out, and linear.
+# - animate_window_open: when false, new windows appear in place. Later changes still animate.
 # - respect_reduce_motion: keep animations off while macOS Reduce Motion is enabled.
 animate = false
 animation_duration = 0.18
 animation_fps = 0.0
 animation_easing = "spring"
+animate_window_open = false
 respect_reduce_motion = true
 
 # Space activation behavior
@@ -56,7 +58,9 @@ mouse_hides_on_focus = true
 #focus_follows_mouse_disable_hotkey = "Fn"
 
 # Follow app activation and same-app window focus to another workspace.
-# Disable this to keep the current workspace when focus changes.
+# When disabled, an app that activates itself on another workspace does not take you
+# there, and focus returns to the current workspace. Explicit switches (such as
+# Cmd-Tab, the Dock, or a launcher panel) are still followed.
 auto_switch_workspace_on_activation = true
 
 # Prevent certain apps from stealing focus/causing workspace switches
@@ -242,6 +246,10 @@ vertical = 0
 activate_on_hotkey_release = false
 # Stop directional window selection at the first and last windows.
 prevent_wrapping = false
+# Starting zoom when opening Overview: a factor (0.08–2.0), "fit_workspace", or "fit_all_workspaces".
+# initial_zoom = 0.34
+# How windows are arranged within each workspace: "actual" or "spread".
+# window_layout = "actual"
 # enable a niri style overview
 enabled = false
 # Include empty workspaces as navigation and drag destinations.

@@ -104,9 +104,6 @@ impl Reactor {
         } else {
             None
         };
-        if !is_workspace_switch {
-            self.workspace_switch_manager.mark_workspace_switch_inactive();
-        }
 
         let response = if is_virtual_workspace_command {
             command_space
@@ -141,10 +138,6 @@ impl Reactor {
         }
 
         if is_virtual_workspace_command && !response.changed && response.workspace_space.is_none() {
-            if is_workspace_switch {
-                self.workspace_switch_manager.mark_workspace_switch_inactive();
-                self.workspace_switch_manager.active_workspace_switch = None;
-            }
             return false;
         }
 
@@ -155,8 +148,7 @@ impl Reactor {
             && (response.changed || Some(space) != command_space)
         {
             self.cancel_focus();
-            self.workspace_switch_manager
-                .start_workspace_switch(space, WorkspaceSwitchOrigin::Manual);
+            self.workspace_switch_manager.start_workspace_switch(space);
         }
 
         let transitioned = response.changed
@@ -284,6 +276,8 @@ impl Reactor {
         changes.refresh_ffm |=
             self.config.settings.focus_follows_mouse != new_config.settings.focus_follows_mouse;
         self.config = new_config;
+        self.activation_intent = ActivationIntent::Restore;
+        self.activation_grant = None;
         self.layout_manager
             .layout_engine
             .set_layout_settings(&self.config.settings.layout);
@@ -389,7 +383,6 @@ impl Reactor {
         }
 
         let target_is_floating = engine.is_window_floating(target);
-        self.workspace_switch_manager.mark_workspace_switch_inactive();
         self.cancel_focus();
         self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, target));
         if !target_is_floating && self.layout_manager.layout_engine.focus_changes_geometry(space) {
@@ -418,10 +411,7 @@ impl Reactor {
     }
 
     fn focus_window_in_space(&mut self, changes: &mut Changes, space: SpaceId, window: WindowId) {
-        if !self.windows.is_admitted(window)
-            || self.windows.is_temporarily_unavailable(window)
-            || self.window_in_non_active_workspace(space, window)
-        {
+        if !self.can_select_window(space, window) {
             return;
         }
         self.cancel_focus();

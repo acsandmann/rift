@@ -241,10 +241,10 @@ fn stack_repair_resumes_when_native_focus_outlasts_the_command() {
         assert!(apps.requests().is_empty());
 
         match outcome {
-            "click" => reactor.handle_event(Event::PointerFocusInput(Some(ids[0]), CGPoint::ZERO)),
+            "click" => reactor.handle_event(Event::FocusInput(Some((Some(ids[0]), CGPoint::ZERO)))),
             "expired" => {
                 reactor.expire_focus(reactor.focus.deadline().unwrap());
-                reactor.handle_loop_event(Event::KeyboardInput);
+                reactor.handle_loop_event(Event::KeyboardInput(KeyIntent::Typing));
             }
             _ => reactor.handle_event(Event::FocusExecuted(
                 d,
@@ -315,10 +315,10 @@ fn same_window_click_keeps_repair_moving_on_reorder_without_republishing_tabs() 
     let first = take_repair(&mut apps, b);
 
     let queries = window_server::window_order_query_count();
-    reactor.handle_event(Event::PointerFocusInput(
+    reactor.handle_event(Event::FocusInput(Some((
         Some(reactor.test_window_server_id(d)),
         CGPoint::ZERO,
-    ));
+    ))));
     assert!(first.is_current());
     assert_eq!(window_server::window_order_query_count(), queries);
     assert!(first.try_issue());
@@ -467,10 +467,10 @@ fn skipped_stack_raise_waits_for_confirmed_focus_without_holding_a_deadline() {
     let second = take_repair(&mut apps, b);
     reactor.handle_loop_event(Event::StackRaiseSkipped(first.generation));
     assert!(second.is_current());
-    reactor.handle_event(Event::PointerFocusInput(
+    reactor.handle_event(Event::FocusInput(Some((
         Some(reactor.test_window_server_id(c)),
         CGPoint::ZERO,
-    ));
+    ))));
     assert!(!second.is_current());
 }
 
@@ -600,7 +600,7 @@ fn stack_repair_waits_for_command_focus_and_yields_to_new_input() {
     ));
     let authority = take_repair(&mut apps, b);
 
-    reactor.handle_event(Event::FocusInput);
+    reactor.handle_event(Event::FocusInput(None));
     assert!(!authority.is_current());
     assert!(apps.requests().is_empty());
 }

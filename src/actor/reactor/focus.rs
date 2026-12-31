@@ -126,6 +126,8 @@ pub(super) struct FocusIntent {
     corrected: bool,
     force_raise: bool,
     native_first: bool,
+    /// The target app became frontmost, so another app taking over is external.
+    reached: bool,
     warp: Option<CGPoint>,
     pub overview: Option<Instant>,
 }
@@ -149,22 +151,31 @@ pub(super) struct FocusState {
     warp: Option<FocusAuthority>,
     // Only issued operations can have late native effects. Keep a bounded
     // history while another intent is pending. Native events have no request ID.
-    superseded: VecDeque<(WindowId, Instant)>,
+    // The flag marks operations that can still activate their app.
+    superseded: VecDeque<(WindowId, Instant, bool)>,
 }
 
 impl FocusState {
-    fn remember(&mut self, window: WindowId, deadline: Instant) {
+    fn remember(&mut self, window: WindowId, deadline: Instant, activates: bool) {
         if self.superseded.len() == 8 {
             self.superseded.pop_front();
         }
-        self.superseded.push_back((window, deadline));
+        self.superseded.push_back((window, deadline, activates));
+    }
+
+    fn has_superseded(&self, pred: impl Fn(WindowId, bool) -> bool) -> bool {
+        let now = Instant::now();
+        self.superseded
+            .iter()
+            .any(|&(window, until, activates)| now < until && pred(window, activates))
     }
 
     fn cancel(&mut self) {
         if let Some(intent) = self.latest.take()
             && intent.authority.revoke()
         {
-            self.remember(intent.window, intent.authority.deadline);
+            let activates = !intent.reached || intent.execution.is_none();
+            self.remember(intent.window, intent.authority.deadline, activates);
         }
         if let Some(warp) = self.warp.take() {
             warp.revoke();
@@ -173,7 +184,7 @@ impl FocusState {
             && stack.authority.revoke()
         {
             for window in stack.current {
-                self.remember(window, stack.authority.deadline);
+                self.remember(window, stack.authority.deadline, false);
             }
         }
     }
@@ -254,16 +265,15 @@ impl Reactor {
                 space,
                 corrected: false,
                 force_raise,
-                native_first: space.is_some()
-                    && self.workspace_switch_manager.active_workspace_switch == space
-                    && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
+                native_first: space.is_some_and(|s| self.workspace_switch_manager.is_switching(s))
                     && self.window_notify_tx.is_some(),
+                reached: false,
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
         } else if let [batch] = plan.raise_windows.as_slice()
             && let &[window] = batch.as_slice()
-            && self.is_already_on_top(window, now)
+            && self.is_already_on_top(window)
         {
             // Raising it again can block a Chromium AX thread for over 100 ms.
             plan.raise_windows.clear();
@@ -293,11 +303,11 @@ impl Reactor {
 
     /// Whether `window` has native focus and nothing else could be above it: no
     /// floating window on its space and no earlier focus effect still landing.
-    fn is_already_on_top(&self, window: WindowId, now: Instant) -> bool {
+    fn is_already_on_top(&self, window: WindowId) -> bool {
         self.focus_space(window).is_some_and(|space| {
             self.main_window_tracker.is_globally_frontmost(window.pid)
                 && self.main_window_tracker.native_focus_at(window, Some(space))
-                && self.focus.superseded.iter().all(|(_, until)| *until <= now)
+                && !self.focus.has_superseded(|_, _| true)
                 && !self.layout_manager.layout_engine.has_other_active_floating_window(
                     &self.windows,
                     space,
@@ -315,7 +325,7 @@ impl Reactor {
         if stack.authority.issued() {
             let deadline = stack.authority.deadline + FOCUS_LIFETIME;
             for window in std::mem::take(&mut stack.current) {
-                self.focus.remember(window, deadline);
+                self.focus.remember(window, deadline, false);
             }
         }
         let stack = self.focus.stacking.as_mut().unwrap();
@@ -339,11 +349,12 @@ impl Reactor {
     }
 
     fn dispatch_focus(&mut self) {
+        let superseded = self.focus.has_superseded(|_, _| true);
         let Some(intent) = &mut self.focus.latest else { return };
         let window = intent.window;
         let mode = if !intent.force_raise
             && !intent.awaiting_activation
-            && self.focus.superseded.iter().all(|(_, until)| *until <= Instant::now())
+            && !superseded
             && self.main_window_tracker.native_focus_at(window, intent.space)
         {
             FocusMode::AlreadyFocused
@@ -526,13 +537,20 @@ impl Reactor {
         false
     }
 
-    pub(super) fn focus_app_deactivated(&mut self, pid: i32) {
-        if let Some(intent) = &mut self.focus.latest
-            && intent.window.pid == pid
-        {
-            intent.awaiting_activation = true;
+    /// Yields a pending intent to an app activated outside Rift. Before the
+    /// target is reached, or while an older effect can land, it stays in charge.
+    pub(super) fn focus_app_activated(&mut self, pid: i32) {
+        let late = self.focus.has_superseded(|old, activates| activates && old.pid == pid);
+        let Some(intent) = &mut self.focus.latest else { return };
+        if intent.window.pid == pid {
+            intent.reached = true;
+        } else if intent.reached && !late {
+            self.cancel_focus();
+        } else {
+            // Samples from before the target lost the front prove nothing.
             intent.sample_after = Instant::now();
             intent.observed = None;
+            self.reconcile_focus(true);
         }
     }
 
@@ -562,6 +580,12 @@ impl Reactor {
         {
             return;
         }
+        // WindowServer can report no key window. Once a full raise completes,
+        // Carbon and AX agreeing on the target is enough.
+        let target = intent.window;
+        let confirmed = matches!(intent.execution, Some(FocusExecution::Issued))
+            && self.main_window_tracker.is_globally_frontmost(target.pid)
+            && self.main_window_tracker.app_main_window(target.pid) == Some(target);
         intent.verification_pending = false;
         if let Some(window) = window {
             let _ = self.main_window_tracker.handle_event(&Event::WindowServerFocusChanged(
@@ -570,7 +594,7 @@ impl Reactor {
                 Some(at),
             ));
         }
-        self.record_focus_sample(window, at);
+        self.record_focus_sample(window.or(confirmed.then_some(target)), at);
     }
 
     pub(super) fn focus_result(
@@ -592,6 +616,7 @@ impl Reactor {
             }
             _ => {
                 intent.execution = Some(result);
+                intent.reached |= self.main_window_tracker.is_globally_frontmost(window.pid);
                 self.reconcile_focus(true);
             }
         }
@@ -637,20 +662,17 @@ impl Reactor {
         if intent.verification_pending {
             return;
         }
+        let target = intent.window;
         if !intent.corrected
             && (matches!(
                 execution,
                 FocusExecution::AlreadyFocused | FocusExecution::NativeOnly
             ) && intent.observed.is_some()
                 || observed.is_some_and(|window| {
-                    window.pid == intent.window.pid
-                        || self
-                            .focus
-                            .superseded
-                            .iter()
-                            .any(|(old, until)| *old == window && Instant::now() < *until)
+                    window.pid == target.pid || self.focus.has_superseded(|old, _| old == window)
                 }))
         {
+            let intent = self.focus.latest.as_mut().unwrap();
             trace!(target = ?intent.window, ?observed, "Correcting native focus underneath the current presentation");
             self.focus.generation += 1;
             intent.authority.revoke();

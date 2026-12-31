@@ -6,7 +6,6 @@ use crate::actor::app::{AppInfo, AppThreadHandle, WindowId, pid_t};
 use crate::common::log::MetricsCommand;
 use crate::layout_engine::{LayoutCommand, WindowLayoutInfo};
 use crate::sys::app::WindowInfo;
-use crate::sys::screen::SpaceId;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Requested(pub bool);
@@ -31,22 +30,10 @@ pub enum MenuState {
     Open(pid_t),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceSwitchOrigin {
-    Manual,
-    Auto,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleCleanupState {
     Enabled,
     Suppressed,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RefocusState {
-    None,
-    Pending(SpaceId),
 }
 
 #[derive(Debug)]
@@ -67,6 +54,7 @@ pub(crate) struct WindowState {
     /// override so every discovered window can remain tracked.
     pub(crate) is_manageable: bool,
     pub(crate) native_transient: bool,
+    pub(crate) direct_on_open: bool,
     pub(crate) manage_override: Option<bool>,
 }
 
@@ -77,6 +65,7 @@ impl From<WindowInfo> for WindowState {
             info,
             is_manageable: false,
             native_transient: false,
+            direct_on_open: false,
             manage_override: None,
         }
     }

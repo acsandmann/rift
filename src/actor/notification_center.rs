@@ -344,95 +344,73 @@ impl NotificationCenter {
             session_inactive_hint: Cell::new(false),
         });
 
-        // SAFETY: Selector must have signature fn(&self, &NSNotification)
-        let register_unsafe =
-            |selector, notif_name, center: &Retained<NSNotificationCenter>, object| unsafe {
-                center.addObserver_selector_name_object(
-                    &handler,
-                    selector,
-                    Some(notif_name),
-                    Some(object),
-                );
-            };
-
         let workspace = &NSWorkspace::sharedWorkspace();
         let workspace_center = &workspace.notificationCenter();
         let default_center = &NSNotificationCenter::defaultCenter();
         let distributed_center = &NSDistributedNotificationCenter::defaultCenter();
+        // SAFETY: Every selector has the signature fn(&self, &NSNotification).
         unsafe {
             use objc2_app_kit::*;
-            workspace_center.addObserver_selector_name_object(
-                &handler,
-                sel!(recvScreenChangedEvent:),
-                Some(ns_string!("NSWorkspaceActiveDisplayDidChangeNotification")),
-                Some(workspace),
-            );
-            register_unsafe(
-                sel!(recvScreenChangedEvent:),
-                NSWorkspaceActiveSpaceDidChangeNotification,
-                workspace_center,
-                workspace,
-            );
-            default_center.addObserver_selector_name_object(
-                &handler,
-                sel!(recvScreenChangedEvent:),
-                Some(NSApplicationDidChangeScreenParametersNotification),
-                None,
-            );
-            register_unsafe(
-                sel!(recvWakeEvent:),
-                NSWorkspaceDidWakeNotification,
-                workspace_center,
-                workspace,
-            );
-            register_unsafe(
-                sel!(recvSleepEvent:),
-                NSWorkspaceWillSleepNotification,
-                workspace_center,
-                workspace,
-            );
-            register_unsafe(
-                sel!(recvAppEvent:),
-                NSWorkspaceDidActivateApplicationNotification,
-                workspace_center,
-                workspace,
-            );
-            register_unsafe(
-                sel!(recvAppEvent:),
-                NSWorkspaceDidDeactivateApplicationNotification,
-                workspace_center,
-                workspace,
-            );
-            register_unsafe(
-                sel!(recvSessionEvent:),
-                NSWorkspaceSessionDidResignActiveNotification,
-                workspace_center,
-                workspace,
-            );
-            register_unsafe(
-                sel!(recvSessionEvent:),
-                NSWorkspaceSessionDidBecomeActiveNotification,
-                workspace_center,
-                workspace,
-            );
-            default_center.addObserver_selector_name_object(
-                &handler,
-                sel!(recvDockPrefChanged:),
-                Some(ns_string!("com.apple.dock.prefchanged")),
-                None,
-            );
-            default_center.addObserver_selector_name_object(
-                &handler,
-                sel!(recvMenuBarPrefChanged:),
-                Some(ns_string!("AppleInterfaceMenuBarHidingChangedNotification")),
-                None,
-            );
-            default_center.addObserver_selector_name_object(
-                &handler,
-                sel!(recvPowerEvent:),
-                Some(ns_string!("NSProcessInfoPowerStateDidChangeNotification")),
-                None,
-            );
+            for (selector, name) in [
+                (
+                    sel!(recvScreenChangedEvent:),
+                    ns_string!("NSWorkspaceActiveDisplayDidChangeNotification"),
+                ),
+                (
+                    sel!(recvScreenChangedEvent:),
+                    NSWorkspaceActiveSpaceDidChangeNotification,
+                ),
+                (sel!(recvWakeEvent:), NSWorkspaceDidWakeNotification),
+                (sel!(recvSleepEvent:), NSWorkspaceWillSleepNotification),
+                (
+                    sel!(recvAppEvent:),
+                    NSWorkspaceDidActivateApplicationNotification,
+                ),
+                (
+                    sel!(recvAppEvent:),
+                    NSWorkspaceDidDeactivateApplicationNotification,
+                ),
+                (
+                    sel!(recvSessionEvent:),
+                    NSWorkspaceSessionDidResignActiveNotification,
+                ),
+                (
+                    sel!(recvSessionEvent:),
+                    NSWorkspaceSessionDidBecomeActiveNotification,
+                ),
+            ] {
+                workspace_center.addObserver_selector_name_object(
+                    &handler,
+                    selector,
+                    Some(name),
+                    Some(workspace),
+                );
+            }
+            for (selector, name) in [
+                (
+                    sel!(recvScreenChangedEvent:),
+                    NSApplicationDidChangeScreenParametersNotification,
+                ),
+                (
+                    sel!(recvDockPrefChanged:),
+                    ns_string!("com.apple.dock.prefchanged"),
+                ),
+                (
+                    sel!(recvMenuBarPrefChanged:),
+                    ns_string!("AppleInterfaceMenuBarHidingChangedNotification"),
+                ),
+                (
+                    sel!(recvPowerEvent:),
+                    ns_string!("NSProcessInfoPowerStateDidChangeNotification"),
+                ),
+            ] {
+                default_center.addObserver_selector_name_object(
+                    &handler,
+                    selector,
+                    Some(name),
+                    None,
+                );
+            }
             // Removing an Accessibility entry can post only the Darwin notification.
             CFNotificationCenter::darwin_notify_center()
                 .expect("Darwin notification center")
@@ -443,36 +421,26 @@ impl NotificationCenter {
                     std::ptr::null(),
                     CFNotificationSuspensionBehavior::DeliverImmediately,
                 );
-            distributed_center.addObserver_selector_name_object_suspensionBehavior(
-                &handler,
-                sel!(recvAccessibilityChanged:),
-                Some(ns_string!("com.apple.accessibility.api")),
-                None,
-                NSNotificationSuspensionBehavior::DeliverImmediately,
-            );
-            distributed_center.addObserver_selector_name_object_suspensionBehavior(
-                &handler,
-                sel!(recvKeyboardLayoutChanged:),
-                Some(ns_string!(
-                    "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"
-                )),
-                None,
-                NSNotificationSuspensionBehavior::DeliverImmediately,
-            );
-            distributed_center.addObserver_selector_name_object_suspensionBehavior(
-                &handler,
-                sel!(recvSessionEvent:),
-                Some(ns_string!("com.apple.screenIsLocked")),
-                None,
-                NSNotificationSuspensionBehavior::DeliverImmediately,
-            );
-            distributed_center.addObserver_selector_name_object_suspensionBehavior(
-                &handler,
-                sel!(recvSessionEvent:),
-                Some(ns_string!("com.apple.screenIsUnlocked")),
-                None,
-                NSNotificationSuspensionBehavior::DeliverImmediately,
-            );
+            for (selector, name) in [
+                (
+                    sel!(recvAccessibilityChanged:),
+                    ns_string!("com.apple.accessibility.api"),
+                ),
+                (
+                    sel!(recvKeyboardLayoutChanged:),
+                    ns_string!("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"),
+                ),
+                (sel!(recvSessionEvent:), ns_string!("com.apple.screenIsLocked")),
+                (sel!(recvSessionEvent:), ns_string!("com.apple.screenIsUnlocked")),
+            ] {
+                distributed_center.addObserver_selector_name_object_suspensionBehavior(
+                    &handler,
+                    selector,
+                    Some(name),
+                    None,
+                    NSNotificationSuspensionBehavior::DeliverImmediately,
+                );
+            }
         };
 
         init_power_state();
@@ -506,43 +474,25 @@ mod tests {
     fn unlock_fallback_requires_inactive_session_and_matching_non_login_frontmost_app() {
         let app = Some(ns_string!("com.example.app"));
         let login = Some(ns_string!("com.apple.loginwindow"));
-        assert!(should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            app,
-            Some(42),
-            app
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            false,
-            42,
-            app,
-            Some(42),
-            app
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            login,
-            Some(42),
-            app
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            app,
-            Some(42),
-            login
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true,
-            42,
-            app,
-            Some(99),
-            app
-        ));
-        assert!(!should_leave_session_inactive_after_non_login_activation(
-            true, 42, app, None, None
-        ));
+        for (inactive, activated, frontmost_pid, frontmost, leaves) in [
+            (true, app, Some(42), app, true),
+            (false, app, Some(42), app, false),
+            (true, login, Some(42), app, false),
+            (true, app, Some(42), login, false),
+            (true, app, Some(99), app, false),
+            (true, app, None, None, false),
+        ] {
+            assert_eq!(
+                should_leave_session_inactive_after_non_login_activation(
+                    inactive,
+                    42,
+                    activated,
+                    frontmost_pid,
+                    frontmost,
+                ),
+                leaves,
+                "{inactive} {activated:?} {frontmost_pid:?} {frontmost:?}"
+            );
+        }
     }
 }

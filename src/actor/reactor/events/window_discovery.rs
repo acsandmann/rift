@@ -45,8 +45,7 @@ impl Reactor {
             .collect();
         let native_visible = |wid| {
             self.windows
-                .record(wid)
-                .and_then(|record| record.window_server_id())
+                .window_server_id(wid)
                 .is_some_and(|id| self.windows.is_window_visible(id))
         };
         let has_visible = self

@@ -240,6 +240,29 @@ pub fn run_overview(ui: Ui) {
     apply(&mut source, &mut pending);
     assert!(source.settings.ui.mission_control.hide_toolbar);
 
+    use crate::common::config::OverviewInitialZoom::*;
+    use crate::common::config::OverviewWindowLayout;
+    let popup = |label| named::<NSPopUpButton>(&root, label).expect(label);
+    let zoom = || named::<NSSlider>(&root, "Starting zoom");
+    choose(&popup("Window layout"), 1);
+    apply(&mut source, &mut pending);
+    assert_eq!(
+        source.settings.ui.mission_control.window_layout,
+        OverviewWindowLayout::Spread
+    );
+    let slider = zoom().unwrap();
+    slider.setDoubleValue(65.0);
+    click(&slider);
+    apply(&mut source, &mut pending);
+    assert_eq!(source.settings.ui.mission_control.initial_zoom, Zoom(0.65));
+    // Returning from a fit restores the fixed zoom.
+    for (index, expected) in [(1, FitWorkspace), (2, FitAllWorkspaces), (0, Zoom(0.65))] {
+        choose(&popup("Starting zoom"), index);
+        apply(&mut source, &mut pending);
+        assert_eq!(source.settings.ui.mission_control.initial_zoom, expected);
+        assert_eq!(zoom().is_some(), index == 0);
+    }
+
     let duration = source.settings.ui.mission_control.fade_duration_ms;
     let stepper = named::<objc2_app_kit::NSStepper>(&root, "Animation duration").unwrap();
     stepper.setDoubleValue(1.0);

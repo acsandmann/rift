@@ -998,3 +998,56 @@ fn overview_swipe_defaults_and_validation() {
         }
     }
 }
+
+#[test]
+fn overview_zoom_and_window_layout_parse_validate_and_round_trip() {
+    use OverviewInitialZoom::*;
+    let parse = |text: &str| toml::from_str::<MissionControlSettings>(text);
+    let defaults = parse("").unwrap();
+    assert_eq!(defaults.initial_zoom, Zoom(0.34));
+    assert_eq!(defaults.window_layout, OverviewWindowLayout::Actual);
+    assert!(parse("window_layout = \"grid\"").is_err());
+    for (value, expected) in [
+        (
+            "true",
+            "a zoom factor, \"fit_workspace\", or \"fit_all_workspaces\"",
+        ),
+        ("\"fit_workspce\"", "Did you mean `fit_workspace`?"),
+    ] {
+        let source = format!("[keys]\n[settings.ui.mission_control]\ninitial_zoom = {value}");
+        let error = Config::parse(&source).unwrap_err().to_string();
+        assert!(
+            error.contains(expected) && !error.contains("untagged"),
+            "{error}"
+        );
+    }
+
+    let mut document = ConfigDocument::default();
+    for (value, zoom) in [
+        ("0.65", Zoom(0.65)),
+        ("1", Zoom(1.0)),
+        ("\"fit_workspace\"", FitWorkspace),
+        ("\"fit_all_workspaces\"", FitAllWorkspaces),
+    ] {
+        let text = format!("initial_zoom = {value}\nwindow_layout = \"spread\"");
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed.initial_zoom, zoom);
+        assert_eq!(parsed.window_layout, OverviewWindowLayout::Spread);
+        let expected = parsed.clone();
+        let edit = document.edited(|source| {
+            source.settings.ui.mission_control = parsed;
+            Ok(())
+        });
+        document = edit.unwrap().document;
+        let reopened = ConfigDocument::parse(&document.to_string()).unwrap().source().unwrap();
+        assert_eq!(reopened.settings.ui.mission_control, expected);
+    }
+
+    let mut settings = Config::default().settings;
+    let mut valid = |zoom| {
+        settings.ui.mission_control.initial_zoom = Zoom(zoom);
+        !settings.validate().join("\n").contains("mission_control.initial_zoom")
+    };
+    assert!([0.08, 0.65, 2.0].into_iter().all(&mut valid));
+    assert!(![0.0, 0.05, 2.5, f64::NAN, f64::INFINITY].into_iter().any(valid));
+}

@@ -101,7 +101,7 @@ impl FocusState {
         if let Some(repair) = self.stack_query.as_mut().and_then(|query| query.repair.take())
             && repair.authority.revoke()
         {
-            self.remember(repair.window, repair.authority.deadline + FOCUS_LIFETIME);
+            self.remember(repair.window, repair.authority.deadline + FOCUS_LIFETIME, false);
         }
     }
 

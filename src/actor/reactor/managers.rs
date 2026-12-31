@@ -8,7 +8,7 @@ use tracing::trace;
 
 use super::changes::SpaceChange;
 use super::parking_occluders::ParkingOccluders;
-use super::{Changes, Event, Presentation, TransactionId, WorkspaceSwitchOrigin};
+use super::{Changes, Event, Presentation, TransactionId};
 use crate::actor;
 use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
 use crate::actor::reactor::Reactor;
@@ -30,27 +30,9 @@ pub struct DragManager {
     pub(super) preview: Option<crate::ui::drag_preview::DragPreview>,
     pub(super) preview_enabled: bool,
     pub(super) haptics_enabled: bool,
-    // Layouts suppressed across native drag events resume when the drag ends.
-    pub(super) deferred_layouts: Vec<(Option<SpaceId>, Presentation, bool)>,
 }
 
 impl DragManager {
-    pub(super) fn defer_layout(
-        &mut self,
-        space: Option<SpaceId>,
-        policy: Presentation,
-        changed: bool,
-    ) {
-        if let Some((_, current, layout_changed)) =
-            self.deferred_layouts.iter_mut().find(|(id, ..)| *id == space)
-        {
-            *current = (*current).max(policy);
-            *layout_changed |= changed;
-        } else {
-            self.deferred_layouts.push((space, policy, changed));
-        }
-    }
-
     pub fn sync_motion_gate(&self) {
         let active = self.actor.drop_enabled()
             && self.actor.kind() == Some(crate::actor::drag::DragKind::NativeMove);
@@ -137,7 +119,7 @@ pub(super) struct AutoSwitchRollback {
 #[derive(Default)]
 pub struct WorkspaceSwitchManager {
     pub active_workspace_switch: Option<SpaceId>,
-    pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
+    pub switch_in_progress: bool,
     auto_rollback: Option<AutoSwitchRollback>,
     pub(super) held_parks: Vec<(SpaceId, HeldParks)>,
 }
@@ -151,18 +133,14 @@ pub(super) struct HeldParks {
 }
 
 impl WorkspaceSwitchManager {
-    pub fn start_workspace_switch(&mut self, space: SpaceId, origin: WorkspaceSwitchOrigin) {
+    pub fn start_workspace_switch(&mut self, space: SpaceId) {
         self.active_workspace_switch = Some(space);
-        self.pending_workspace_switch_origin = Some(origin);
+        self.switch_in_progress = true;
         self.auto_rollback = None;
     }
 
-    pub fn manual_switch_in_progress(&self) -> bool {
-        self.pending_workspace_switch_origin == Some(WorkspaceSwitchOrigin::Manual)
-    }
-
-    pub fn mark_workspace_switch_inactive(&mut self) {
-        self.pending_workspace_switch_origin = None;
+    pub fn is_switching(&self, space: SpaceId) -> bool {
+        self.switch_in_progress && self.active_workspace_switch == Some(space)
     }
 
     pub(super) fn record_auto_rollback(&mut self, rollback: AutoSwitchRollback) {
@@ -205,6 +183,25 @@ pub(super) struct Channels {
 pub struct LayoutManager {
     pub layout_engine: LayoutEngine,
     pub(super) parking_occluders: ParkingOccluders,
+    pub(super) deferred_layouts: Vec<(Option<SpaceId>, Presentation, bool)>,
+}
+
+impl LayoutManager {
+    pub(super) fn defer_layout(
+        &mut self,
+        space: Option<SpaceId>,
+        policy: Presentation,
+        changed: bool,
+    ) {
+        if let Some((_, current, layout_changed)) =
+            self.deferred_layouts.iter_mut().find(|(id, ..)| *id == space)
+        {
+            *current = (*current).max(policy);
+            *layout_changed |= changed;
+        } else {
+            self.deferred_layouts.push((space, policy, changed));
+        }
+    }
 }
 
 pub(super) use crate::model::hidden_window_placement::ScrollingDisplayBounds;
@@ -248,10 +245,7 @@ impl Reactor {
                             window_id,
                             title: info.map(|i| i.title.clone()).unwrap_or_default(),
                             bundle_id: info.and_then(|i| i.bundle_id.clone()),
-                            window_server_id: self
-                                .windows
-                                .record(window_id)
-                                .and_then(|record| record.window_server_id()),
+                            window_server_id: self.windows.window_server_id(window_id),
                         }
                     })
                     .collect(),
@@ -298,9 +292,29 @@ impl Reactor {
         self.publish_stack_tabs(tx, space, &groups, fullscreen, true);
     }
 
-    pub(super) fn commit_layouts(&mut self, changes: &mut Changes) -> bool {
+    pub(super) fn commit_layouts(&mut self, changes: &mut Changes) -> Option<bool> {
         if self.refreshes_blocked() || self.is_mission_control_active() {
-            return false;
+            return None;
+        }
+        let dragging = self.is_in_drag();
+        if dragging && changes.has_layouts() {
+            // A permitted commit covers earlier work for this space at the same
+            // or a weaker presentation policy. Keep global requests deferred.
+            self.layout_manager.deferred_layouts.retain(|&(scope, policy, changed)| {
+                let Some(space) = scope else { return true };
+                if changes.for_space(space).presentation < Some(policy)
+                    || !self.active_spaces.contains(&space)
+                    || self.space_state.screen_by_space(space).is_none()
+                {
+                    return true;
+                }
+                changes.space(space).layout_changed |= changed;
+                false
+            });
+        } else if !dragging && self.pending_space_change.is_none() {
+            for (space, policy, changed) in self.layout_manager.deferred_layouts.drain(..) {
+                changes.arrange(space, policy).layout_changed |= changed;
+            }
         }
         let publish_stacks = !self.channels.event_broadcaster.is_closed();
         let tabs_enabled = self.config.settings.ui.stack_line.enabled;
@@ -454,11 +468,10 @@ impl Reactor {
             else {
                 continue;
             };
-            if !self
+            if self
                 .windows
-                .record(window)
-                .and_then(|record| record.pending_transfer())
-                .is_some_and(|operation| operation.requested_space == target)
+                .pending_transfer(window)
+                .is_none_or(|operation| operation.requested_space != target)
                 || self.assigned_space_for_window_id(window) != Some(target)
             {
                 continue;
@@ -610,6 +623,6 @@ impl Reactor {
             }
         }
 
-        any_frame_changed
+        Some(any_frame_changed)
     }
 }

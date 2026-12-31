@@ -399,6 +399,10 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         .row(field("animate"))
         .row(easing)
         .row(field("animation_duration"))
+        .row(
+            field("animate_window_open")
+                .description("When off, new windows appear in place. Later changes still animate."),
+        )
         .row(field("animation_fps").description("Zero follows the display refresh rate."));
     let accessibility = Section::new(&ui, "Accessibility").row(
         field("respect_reduce_motion")

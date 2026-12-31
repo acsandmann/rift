@@ -18,7 +18,6 @@ use crate::sys::{event, window_notify};
 
 #[derive(Debug)]
 pub enum Request {
-    UpdateWindowNotifications(Vec<u32>),
     VerifyFocus(SpaceId, FocusAuthority),
 }
 
@@ -88,17 +87,10 @@ impl WindowNotify {
 
         while let Some((span, request)) = self.requests_rx.recv().await {
             let _g = span.enter();
-            match request {
-                Request::UpdateWindowNotifications(window_ids) => {
-                    window_notify::update_window_notifications(&window_ids);
-                }
-
-                Request::VerifyFocus(space, authority) => {
-                    if authority.is_current() {
-                        *self.focus_target.lock().unwrap() = Some((space, authority));
-                        self.focus_wake.notify();
-                    }
-                }
+            let Request::VerifyFocus(space, authority) = request;
+            if authority.is_current() {
+                *self.focus_target.lock().unwrap() = Some((space, authority));
+                self.focus_wake.notify();
             }
         }
         debug!("WindowNotify actor exiting");

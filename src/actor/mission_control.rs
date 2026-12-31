@@ -103,7 +103,8 @@ impl Input {
         }
     }
 
-    fn navigation(&self) -> Option<(bool, i64)> {
+    /// Whether this moves between windows rather than workspaces, and how many steps.
+    pub(crate) fn navigation(&self) -> Option<(bool, i64)> {
         match *self {
             Self::Left | Self::Cycle(false) => Some((true, -1)),
             Self::Right | Self::Cycle(true) => Some((true, 1)),
@@ -292,9 +293,7 @@ impl MissionControlActor {
                 self.mtm,
             );
         }
-        self.input_tx
-            .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
-        self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(Vec::new()));
+        self.publish_bounds();
     }
 
     fn activation_stamp(&self) -> Option<std::time::Instant> {
@@ -306,8 +305,7 @@ impl MissionControlActor {
         if previews && !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess();
             // Cancel a pending release-to-activate opener when no session was opened.
-            self.input_tx
-                .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
+            self.publish_bounds();
             return;
         }
         if previews {
@@ -320,14 +318,20 @@ impl MissionControlActor {
             &self.settings,
             self.shared,
             &mut self.backgrounds,
+            self.cache.as_mut(),
+            self.tx.clone(),
         );
-        let mut bounds = Vec::new();
         if let Some(session) = &mut self.session {
-            session.start_previews(previews, self.tx.clone(), self.cache.as_mut(), gesture);
-            bounds = session.input_bounds();
+            session.start_previews(gesture);
         }
+        self.publish_bounds();
+    }
+
+    /// Routes input to the open session and keeps stack lines out of its displays.
+    fn publish_bounds(&self) {
+        let bounds = self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds);
         self.input_tx.send(super::input::Request::SetMissionControlActive(
-            self.session.is_some(),
+            !bounds.is_empty(),
             bounds.clone(),
         ));
         self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(bounds));
@@ -354,16 +358,11 @@ impl MissionControlActor {
                 if let Some(session) = &mut self.session {
                     self.backgrounds.sync(self.mtm, &self.tx);
                     session.refresh(&displays, &workspaces, moved, &mut self.backgrounds);
-                    let bounds = session.input_bounds();
-                    self.stack_line_tx
-                        .send(super::stack_line::Event::OverviewBounds(bounds.clone()));
-                    self.input_tx.send(super::input::Request::SetMissionControlActive(
-                        !session.is_empty(),
-                        bounds,
-                    ));
-                }
-                if self.session.as_ref().is_some_and(OverviewSession::is_empty) {
-                    self.close();
+                    if session.is_empty() {
+                        self.close();
+                    } else {
+                        self.publish_bounds();
+                    }
                 }
             }
             Event::PumpPreviews => {
@@ -470,14 +469,13 @@ impl MissionControlActor {
                 }
                 if matches!(action, Some(OverviewAction::Dismiss)) {
                     self.close();
-                } else if let Some(OverviewAction::Activate { display, workspace, selection }) =
-                    action
+                } else if let Some(OverviewAction::Activate { display, workspace, window }) = action
                 {
                     let transition = self.activation_stamp();
                     self.reactor.send(reactor::Event::OverviewSelectWorkspace {
                         display,
                         workspace,
-                        window: selection.window,
+                        window,
                         transition,
                     });
                     if transition.is_none() {

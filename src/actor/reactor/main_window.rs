@@ -10,14 +10,12 @@ pub(crate) struct MainWindowTracker {
     apps: HashMap<pid_t, AppState>,
     global_frontmost: Option<pid_t>,
     window_server_focus: Option<WindowId>,
-    window_server_focus_authoritative: bool,
     native_space: Option<SpaceId>,
     sampled_at: Option<Instant>,
 }
 
 struct AppState {
     is_frontmost: bool,
-    frontmost_is_quiet: Quiet,
     main_window: Option<WindowId>,
 }
 
@@ -28,11 +26,7 @@ impl MainWindowTracker {
             &Event::ApplicationLaunched {
                 pid, is_frontmost, main_window, ..
             } => {
-                self.apps.insert(pid, AppState {
-                    is_frontmost,
-                    frontmost_is_quiet: Quiet::No,
-                    main_window,
-                });
+                self.apps.insert(pid, AppState { is_frontmost, main_window });
                 (pid, Quiet::No)
             }
             &Event::ApplicationThreadTerminated(pid) => {
@@ -45,7 +39,6 @@ impl MainWindowTracker {
             &Event::ApplicationActivated(pid, quiet) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.is_frontmost = true;
-                app.frontmost_is_quiet = quiet;
                 (pid, quiet)
             }
             &Event::ApplicationDeactivated(pid) => {
@@ -55,11 +48,8 @@ impl MainWindowTracker {
             }
             &Event::ApplicationGloballyActivated(pid) => {
                 self.global_frontmost = Some(pid);
-                let Some(app) = self.apps.get_mut(&pid) else {
-                    return None;
-                };
-                app.is_frontmost = true;
-                (pid, app.frontmost_is_quiet)
+                self.apps.get_mut(&pid)?.is_frontmost = true;
+                return None;
             }
             &Event::ApplicationGloballyDeactivated(pid) => {
                 if self.global_frontmost == Some(pid) {
@@ -81,7 +71,6 @@ impl MainWindowTracker {
                 }
                 self.native_space = Some(space);
                 self.sampled_at = at;
-                self.window_server_focus_authoritative = true;
                 self.window_server_focus = Some(wid);
                 return None;
             }
@@ -91,15 +80,11 @@ impl MainWindowTracker {
         // events remain useful as metadata and cold-start fallback only. Letting
         // them emit focus here can replay the previous native focus while the new
         // 808/815 resolution is still in flight.
-        if self.window_server_focus_authoritative {
-            return None;
-        }
-        if Some(event_pid) == self.global_frontmost && quiet_edge == Quiet::No {
-            if let Some(wid) = self.main_window() {
-                return Some(wid);
-            }
-        }
-        None
+        (self.native_space.is_none()
+            && Some(event_pid) == self.global_frontmost
+            && quiet_edge == Quiet::No)
+            .then(|| self.main_window())
+            .flatten()
     }
 
     pub(super) fn replace_window(&mut self, wid: WindowId, replacement: Option<WindowId>) {
@@ -114,20 +99,10 @@ impl MainWindowTracker {
     }
 
     pub fn main_window(&self) -> Option<WindowId> {
-        let Some(pid) = self.global_frontmost else {
-            return None;
-        };
-        if let Some(window) = self.window_server_focus.filter(|window| window.pid == pid) {
-            return Some(window);
-        }
-        match self.apps.get(&pid) {
-            Some(&AppState {
-                is_frontmost: true,
-                main_window: Some(window),
-                ..
-            }) => Some(window),
-            _ => None,
-        }
+        let pid = self.global_frontmost?;
+        self.window_server_focus
+            .filter(|window| window.pid == pid)
+            .or_else(|| self.apps.get(&pid).filter(|app| app.is_frontmost)?.main_window)
     }
 
     pub fn native_sample_is_stale(&self, at: Instant) -> bool {
@@ -139,6 +114,8 @@ impl MainWindowTracker {
     }
 
     pub fn window_server_focus(&self) -> Option<WindowId> { self.window_server_focus }
+
+    pub fn global_frontmost(&self) -> Option<pid_t> { self.global_frontmost }
 
     pub fn is_globally_frontmost(&self, pid: pid_t) -> bool { self.global_frontmost == Some(pid) }
 
@@ -166,7 +143,6 @@ mod tests {
         tracker.global_frontmost = Some(7);
         tracker.apps.insert(7, AppState {
             is_frontmost: true,
-            frontmost_is_quiet: Quiet::No,
             main_window: Some(ax_window),
         });
 

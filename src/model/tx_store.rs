@@ -161,12 +161,14 @@ impl WindowTxStore {
         }
     }
 
-    pub fn fail(&self, id: WindowServerId, txid: TransactionId) {
+    pub fn fail(&self, id: WindowServerId, txid: TransactionId) -> bool {
         if let Some(mut record) = self.0.records.get_mut(&id)
             && record.txid == txid
         {
             record.write = FrameWrite::Failed;
+            return true;
         }
+        false
     }
 
     pub fn acknowledge(&self, id: WindowServerId, txid: TransactionId, observed: CGRect) {
@@ -212,6 +214,10 @@ mod tests {
         let record = store.get(&wsid).unwrap();
         assert_eq!(record.target(), None);
         assert_eq!(record.txid, newer);
+
+        assert!(!store.fail(wsid, txid));
+        assert!(store.fail(wsid, newer));
+        assert!(store.get(&wsid).unwrap().needs_full_retry());
 
         store.begin(wsid, Some(target));
         store.begin(wsid, None);

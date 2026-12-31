@@ -43,6 +43,7 @@ thread_local! {
     static TEST_WINDOW_ORDER_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_WINDOW_SPACES_OVERRIDE: RefCell<HashMap<u32, Vec<u64>>> = RefCell::new(HashMap::default());
     static TEST_WINDOW_ORDERED_IN_OVERRIDE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::default());
+    static TEST_KEY_FOCUS_PID: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
     static TEST_CURSOR_LOCATION_OVERRIDE: std::cell::Cell<Option<CGPoint>> = const { std::cell::Cell::new(None) };
 }
 
@@ -394,16 +395,18 @@ pub fn window_is_sticky(id: WindowServerId) -> bool {
 }
 
 #[cfg(not(test))]
-pub fn window_is_sticky(id: WindowServerId) -> bool {
+fn copy_window_spaces(id: WindowServerId) -> Option<CFRetained<CFArray<CFNumber>>> {
     let cf_windows = cf_number_array(&[id], |w| w.as_u32() as i64);
     let space_list_ref = unsafe {
         SLSCopySpacesForWindows(*G_CONNECTION, 0x7, CFRetained::as_ptr(&cf_windows).as_ptr())
     };
-    let Some(space_list_ref) = NonNull::new(space_list_ref) else {
-        return false;
-    };
-    let spaces_cf: CFRetained<CFArray<CFNumber>> = unsafe { CFRetained::from_raw(space_list_ref) };
-    spaces_cf.len() > 1
+    Some(unsafe { CFRetained::from_raw(NonNull::new(space_list_ref)?) })
+}
+
+/// Counts every entry, including the zero ids that `window_spaces` drops.
+#[cfg(not(test))]
+pub fn window_is_sticky(id: WindowServerId) -> bool {
+    copy_window_spaces(id).is_some_and(|spaces| spaces.len() > 1)
 }
 
 /// In tests, only what a test set: fixture ids are real windows' ids on the test machine too.
@@ -420,16 +423,10 @@ pub fn window_spaces(id: WindowServerId) -> Vec<crate::sys::screen::SpaceId> {
 
 #[cfg(not(test))]
 pub fn window_spaces(id: WindowServerId) -> Vec<crate::sys::screen::SpaceId> {
-    let cf_windows = cf_number_array(&[id], |w| w.as_u32() as i64);
-    let space_list_ref = unsafe {
-        SLSCopySpacesForWindows(*G_CONNECTION, 0x7, CFRetained::as_ptr(&cf_windows).as_ptr())
-    };
-    let Some(space_list_ref) = NonNull::new(space_list_ref) else {
+    let Some(spaces) = copy_window_spaces(id) else {
         return Vec::new();
     };
-
-    let spaces_cf: CFRetained<CFArray<CFNumber>> = unsafe { CFRetained::from_raw(space_list_ref) };
-    spaces_cf
+    spaces
         .iter()
         .filter_map(|num| num.as_i64())
         .filter_map(|value| u64::try_from(value).ok())
@@ -937,6 +934,27 @@ pub fn try_space_window_list_for_connection(
     Some(windows)
 }
 
+fn key_focus_psn() -> Option<ProcessSerialNumber> {
+    let mut psn = ProcessSerialNumber::default();
+    let mut fallback = 0u8;
+    cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).ok()?;
+    Some(psn)
+}
+
+/// Whether `pid` receives key events. A launcher panel can take them without activating.
+#[cfg(not(test))]
+pub fn process_has_key_focus(pid: pid_t) -> bool {
+    key_focus_psn().is_some_and(|psn| ProcessSerialNumber::for_pid(pid).ok() == Some(psn))
+}
+
+#[cfg(test)]
+pub fn process_has_key_focus(pid: pid_t) -> bool {
+    TEST_KEY_FOCUS_PID.get().is_none_or(|actual| actual == pid)
+}
+
+#[cfg(test)]
+pub fn set_key_focus_pid_override(pid: Option<pid_t>) { TEST_KEY_FOCUS_PID.set(pid); }
+
 /// Resolve the actual key window on `space` from WindowServer state.
 ///
 /// The key-focus process can differ briefly from the globally frontmost process,
@@ -946,12 +964,7 @@ pub fn try_space_window_list_for_connection(
 /// reactor's tracked-window state so callers can use it to trigger discovery of
 /// a newly materialized native tab.
 pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
-    let mut psn = ProcessSerialNumber::default();
-    let mut fallback = 0u8;
-    if cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).is_err() {
-        return None;
-    }
-
+    let psn = key_focus_psn()?;
     let mut owner = 0;
     if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, &psn, &mut owner) } != 0 || owner == 0 {
         return None;
