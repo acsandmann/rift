@@ -131,7 +131,7 @@ impl Reactor {
             {
                 return None;
             }
-            let wsid = self.windows.record(window)?.window_server_id()?;
+            let wsid = self.windows.window_server_id(window)?;
             let space = *self.space_state.active_window_spaces.get(&wsid)?;
             (Some(space) != start
                 && self.is_space_active(space)

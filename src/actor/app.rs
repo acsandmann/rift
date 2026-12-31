@@ -129,12 +129,6 @@ impl WindowId {
         }
     }
 
-    /// Parse a WindowId from its string representation (format: "WindowId { pid: 123, idx: 456 }")
-    pub fn from_debug_string(s: &str) -> Option<WindowId> {
-        let id: rift_protocol::WindowId = s.parse().ok()?;
-        Some(Self::new(id.pid, id.idx))
-    }
-
     pub fn to_debug_string(&self) -> String {
         rift_protocol::WindowId::from(*self).to_debug_string()
     }

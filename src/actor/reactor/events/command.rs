@@ -276,6 +276,8 @@ impl Reactor {
         changes.refresh_ffm |=
             self.config.settings.focus_follows_mouse != new_config.settings.focus_follows_mouse;
         self.config = new_config;
+        self.activation_intent = ActivationIntent::Restore;
+        self.activation_grant = None;
         self.layout_manager
             .layout_engine
             .set_layout_settings(&self.config.settings.layout);
@@ -409,10 +411,7 @@ impl Reactor {
     }
 
     fn focus_window_in_space(&mut self, changes: &mut Changes, space: SpaceId, window: WindowId) {
-        if !self.windows.is_admitted(window)
-            || self.windows.is_temporarily_unavailable(window)
-            || self.window_in_non_active_workspace(space, window)
-        {
+        if !self.can_select_window(space, window) {
             return;
         }
         self.cancel_focus();

@@ -1,6 +1,6 @@
 use tracing::{debug, warn};
 
-use super::{Changes, Presentation, Reactor, RefocusState, utils};
+use super::{Changes, Presentation, Reactor, utils};
 use crate::actor::app::{AppInfo, WindowId, WindowInfo, pid_t};
 use crate::layout_engine::{LayoutCommand, LayoutEvent};
 use crate::model::virtual_workspace::WorkspaceContext;
@@ -147,7 +147,7 @@ impl Reactor {
         self.cancel_window_presentations(vec![old]);
         self.discard_window_activity(old, obsolete_native);
         if obsolete_native.is_none()
-            && let Some(id) = self.windows.record(replacement).and_then(|r| r.window_server_id())
+            && let Some(id) = self.windows.window_server_id(replacement)
         {
             self.window_tx_store.clear_target(&id);
         }
@@ -171,10 +171,7 @@ impl Reactor {
                 changes.membership_for(Some(space));
                 changes.arrange(Some(space), Presentation::Animated);
             }
-            self.discard_window_activity(
-                wid,
-                self.windows.record(wid).and_then(|r| r.window_server_id()),
-            );
+            self.discard_window_activity(wid, self.windows.window_server_id(wid));
             self.layout_manager.layout_engine.retire_window(wid);
         }
         self.cancel_window_presentations(windows);
@@ -217,7 +214,7 @@ impl Reactor {
         wid: WindowId,
         info: WindowInfo,
     ) -> (bool, bool) {
-        if let Some(old) = self.windows.record(wid).and_then(|r| r.window_server_id())
+        if let Some(old) = self.windows.window_server_id(wid)
             && Some(old) != info.sys_id
         {
             self.cancel_window_presentations(vec![wid]);
@@ -494,7 +491,7 @@ impl Reactor {
         // Rejoin the tree even while the owner is dormant; arrange only a visible one.
         self.reconcile_window_membership(changes, window, Some(target));
         if available {
-            self.refocus_state = RefocusState::Pending(target);
+            self.refocus_state = Some(target);
             changes.arrange(Some(target), Presentation::Animated);
             changes.refresh_ffm = true;
         }
@@ -538,7 +535,7 @@ impl Reactor {
         // A claim holds the destination; release replays this reconciliation.
         if self.is_dragging_window(wid)
             || self.windows.is_claimed(wid)
-            || self.windows.record(wid).and_then(|record| record.pending_transfer()).is_some()
+            || self.windows.pending_transfer(wid).is_some()
         {
             return;
         }

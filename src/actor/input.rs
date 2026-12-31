@@ -21,8 +21,10 @@ use objc2_core_graphics::{
 };
 use tracing::{debug, error, trace, warn};
 
-use super::reactor::{self, Event};
+use super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
+use super::reactor::{self, Event, KeyIntent};
 use crate::actor;
+use crate::actor::drag::MouseButton;
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::{self, WmCommand, WmEvent};
 use crate::common::collections::HashMap;
@@ -154,7 +156,7 @@ struct State {
     layout_mode_by_space: HashMap<SpaceId, crate::common::config::LayoutMode>,
     mouse_features_enabled: bool,
     mouse_settings: DragDropSettings,
-    captured_button: Option<crate::actor::drag::MouseButton>,
+    captured_button: Option<MouseButton>,
     gesture_settings: super::gesture::Settings,
 }
 
@@ -984,26 +986,27 @@ impl Input {
                 if event::is_rift_synthetic_event(event) {
                     return true;
                 }
-                if event_type == CGEventType::KeyDown {
-                    self.events_tx.send(Event::KeyboardInput);
-                }
+                let flags = CGEvent::flags(Some(event));
+                let key_down = event_type == CGEventType::KeyDown;
                 if shortcut_recorder_is_frontmost() {
-                    self.state
-                        .borrow_mut()
-                        .reconcile_after_event_tap_reenabled(CGEvent::flags(Some(event)));
+                    if key_down {
+                        self.events_tx.send(Event::KeyboardInput(KeyIntent::Typing));
+                    }
+                    self.state.borrow_mut().reconcile_after_event_tap_reenabled(flags);
                     return true;
                 }
                 let forward =
                     self.handle_keyboard_event(event_type, event, &mut self.state.borrow_mut());
-                if forward
-                    && event_type == CGEventType::KeyDown
-                    && CGEvent::flags(Some(event)).contains(CGEventFlags::MaskCommand)
-                    && matches!(
-                        key_code_from_event(event),
-                        Some(KeyCode::Tab | KeyCode::Space | KeyCode::Backquote)
-                    )
-                {
-                    self.events_tx.send(Event::FocusInput);
+                if key_down && forward {
+                    let key = key_code_from_event(event);
+                    let intent = key_intent(flags, key);
+                    self.events_tx.send(Event::KeyboardInput(intent));
+                    if matches!(intent, KeyIntent::Switch { .. })
+                        || (flags.contains(CGEventFlags::MaskCommand)
+                            && key == Some(KeyCode::Space))
+                    {
+                        self.events_tx.send(Event::FocusInput(None));
+                    }
                 }
                 forward
             }
@@ -1049,33 +1052,23 @@ impl Input {
             }
             CGEventType::ScrollWheel => self.native_gesture_forward(event_type, event, proxy),
             CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => {
-                if self.mission_control_active.get() && event_type == CGEventType::LeftMouseDragged
-                {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::PointerDrag(CGEvent::location(Some(event))),
-                    ));
+                let button = mouse_button(event_type);
+                if self.mission_control_active.get() {
+                    let point = CGEvent::location(Some(event));
+                    self.send_overview(OverviewEvent::Input(match button {
+                        MouseButton::Left => OverviewInput::PointerDrag(point),
+                        MouseButton::Right => OverviewInput::Pan(point),
+                    }));
                     // Keep the hardware cursor moving without delivering a drag to apps.
                     CGEvent::set_type(Some(event), CGEventType::MouseMoved);
                     return true;
                 }
-                if self.mission_control_active.get() {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::Pan(CGEvent::location(Some(event))),
-                    ));
-                    CGEvent::set_type(Some(event), CGEventType::MouseMoved);
-                    return true;
-                }
-                let button = if event_type == CGEventType::LeftMouseDragged {
-                    crate::actor::drag::MouseButton::Left
-                } else {
-                    crate::actor::drag::MouseButton::Right
-                };
                 let point = self
                     .maybe_horizontal_mouse_warp(event)
                     .unwrap_or_else(|| CGEvent::location(Some(event)));
                 let captured = self.state.borrow().captured_button == Some(button);
                 if captured
-                    || (button == crate::actor::drag::MouseButton::Left
+                    || (button == MouseButton::Left
                         && self.native_motion_active.load(Ordering::Acquire))
                 {
                     let publisher = &self.drag_motion_publisher;
@@ -1090,27 +1083,18 @@ impl Input {
                 if state.hide_count > 0 {
                     state.show_mouse();
                 }
-                if self.mission_control_active.get() && event_type == CGEventType::LeftMouseDown {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::PointerDown(CGEvent::location(Some(event))),
-                    ));
-                    return false;
-                }
+                let button = mouse_button(event_type);
+                let point = CGEvent::location(Some(event));
                 if self.mission_control_active.get() {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::BeginPan(CGEvent::location(Some(event))),
-                    ));
+                    self.send_overview(OverviewEvent::Input(match button {
+                        MouseButton::Left => OverviewInput::PointerDown(point),
+                        MouseButton::Right => OverviewInput::BeginPan(point),
+                    }));
                     return false;
                 }
-                let button = if event_type == CGEventType::LeftMouseDown {
-                    crate::actor::drag::MouseButton::Left
-                } else {
-                    crate::actor::drag::MouseButton::Right
-                };
-                let action = if button == crate::actor::drag::MouseButton::Left {
-                    state.mouse_settings.action1
-                } else {
-                    state.mouse_settings.action2
+                let action = match button {
+                    MouseButton::Left => state.mouse_settings.action1,
+                    MouseButton::Right => state.mouse_settings.action2,
                 };
                 if state.event_processing_enabled
                     && state.mouse_features_enabled
@@ -1122,38 +1106,24 @@ impl Input {
                     )
                 {
                     state.captured_button = Some(button);
-                    self.events_tx.send(Event::ModifierMouseDown {
-                        button,
-                        point: CGEvent::location(Some(event)),
-                        action,
-                    });
+                    self.events_tx.send(Event::ModifierMouseDown { button, point, action });
                     return false;
                 }
-                if event_type == CGEventType::LeftMouseDown
-                    && !event::is_rift_synthetic_event(event)
-                {
-                    self.events_tx.send(Event::FocusInput);
+                if button == MouseButton::Left && !event::is_rift_synthetic_event(event) {
+                    self.events_tx.send(Event::FocusInput(Some(point)));
                 }
                 true
             }
             CGEventType::LeftMouseUp | CGEventType::RightMouseUp => {
-                if event_type == CGEventType::LeftMouseUp && self.mission_control_active.get() {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::PointerUp(CGEvent::location(Some(event))),
-                    ));
-                    return false;
-                }
+                let button = mouse_button(event_type);
                 if self.mission_control_active.get() {
-                    self.send_overview(super::mission_control::Event::Input(
-                        super::mission_control::Input::EndPan(CGEvent::location(Some(event))),
-                    ));
+                    let point = CGEvent::location(Some(event));
+                    self.send_overview(OverviewEvent::Input(match button {
+                        MouseButton::Left => OverviewInput::PointerUp(point),
+                        MouseButton::Right => OverviewInput::EndPan(point),
+                    }));
                     return false;
                 }
-                let button = if event_type == CGEventType::LeftMouseUp {
-                    crate::actor::drag::MouseButton::Left
-                } else {
-                    crate::actor::drag::MouseButton::Right
-                };
                 let captured = self.state.borrow().captured_button == Some(button);
                 // Native AX moves/resizes acquire drag state even with drag/drop disabled.
                 // Always deliver releases so that state cannot keep layout writes blocked.
@@ -1279,6 +1249,8 @@ impl Input {
         Some(CGEvent::location(Some(event)))
     }
 
+    /// Returns whether to forward the key. The caller reports a forwarded key's intent; a
+    /// consumed one is reported here, since a command must reach the reactor after its key.
     fn handle_keyboard_event(
         &self,
         event_type: CGEventType,
@@ -1309,11 +1281,12 @@ impl Input {
         }
 
         if event_type == CGEventType::KeyDown {
-            use super::mission_control::{Event as OverviewEvent, Input as OverviewInput};
+            let consumed = || self.events_tx.send(Event::KeyboardInput(KeyIntent::Typing));
             let overview_active = self.mission_control_active.get();
             if let Some(key_code) = key_code_opt {
                 let hotkey = Hotkey::new(specific_modifiers_from_flags(flags), key_code);
                 if overview_active && let Some(command) = self.overview_keys.borrow().get(&hotkey) {
+                    consumed();
                     self.send_overview(OverviewEvent::Input(match command {
                         OverviewCommand::ZoomIn => OverviewInput::ZoomStep(1),
                         OverviewCommand::ZoomOut => OverviewInput::ZoomStep(-1),
@@ -1338,6 +1311,7 @@ impl Input {
                     if is_repeat {
                         return false;
                     }
+                    consumed();
                     if commands.iter().any(|cmd| {
                         matches!(cmd, WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
                     }) {
@@ -1378,6 +1352,7 @@ impl Input {
                     flags,
                 )
             {
+                consumed();
                 if matches!(input, OverviewInput::Dismiss | OverviewInput::Activate) {
                     self.overview_hotkey.set(None);
                 }
@@ -1480,6 +1455,35 @@ impl Input {
         }
         trace!("Updated hotkey maps for current keyboard layout: {}", maps.len());
         *self.hotkeys.borrow_mut() = maps;
+    }
+}
+
+fn mouse_button(event_type: CGEventType) -> MouseButton {
+    match event_type {
+        CGEventType::LeftMouseDown | CGEventType::LeftMouseDragged | CGEventType::LeftMouseUp => {
+            MouseButton::Left
+        }
+        _ => MouseButton::Right,
+    }
+}
+
+/// Classifies a key press for workspace following. Runs in the event tap: no system calls.
+pub(crate) fn key_intent(flags: CGEventFlags, key: Option<KeyCode>) -> KeyIntent {
+    use KeyCode::*;
+    let cmd = flags.contains(CGEventFlags::MaskCommand);
+    let switcher = cmd || flags.contains(CGEventFlags::MaskAlternate);
+    let ctrl = flags.contains(CGEventFlags::MaskControl);
+    match key {
+        Some(Escape) => KeyIntent::Typing,
+        Some(Tab) if switcher && !ctrl => KeyIntent::Switch { held: true },
+        Some(Backquote) if switcher && !ctrl => KeyIntent::Switch { held: false },
+        // These only steer a switcher that is already open.
+        Some(ArrowLeft | ArrowRight | ArrowUp | ArrowDown | KeyH | KeyQ) if switcher => {
+            KeyIntent::SwitcherNav
+        }
+        Some(Enter | NumpadEnter) => KeyIntent::Submit,
+        Some(_) if cmd => KeyIntent::Submit,
+        _ => KeyIntent::Typing,
     }
 }
 
@@ -2410,9 +2414,131 @@ mod tests {
                 unexpected => panic!("unexpected overview action: {unexpected:?}"),
             }
             assert!(wm_rx.try_recv().is_err());
-            assert!(matches!(events_rx.try_recv().unwrap().1, Event::KeyboardInput));
+            assert!(matches!(
+                events_rx.try_recv().unwrap().1,
+                Event::KeyboardInput(KeyIntent::Typing)
+            ));
             assert!(events_rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn key_intent_classifies_app_switches() {
+        use KeyCode::*;
+        const NONE: CGEventFlags = CGEventFlags(0);
+        const CMD: CGEventFlags = CGEventFlags::MaskCommand;
+        const OPT: CGEventFlags = CGEventFlags::MaskAlternate;
+        const CTRL: CGEventFlags = CGEventFlags::MaskControl;
+        const HELD: KeyIntent = KeyIntent::Switch { held: true };
+        const TAP: KeyIntent = KeyIntent::Switch { held: false };
+        for (keys, any_of, expected) in [
+            (&[Tab][..], &[CMD, OPT, CMD | CGEventFlags::MaskShift][..], HELD),
+            (&[Backquote], &[CMD, OPT], TAP),
+            (
+                &[ArrowLeft, ArrowRight, ArrowUp, ArrowDown, KeyH, KeyQ],
+                &[CMD, OPT],
+                KeyIntent::SwitcherNav,
+            ),
+            (&[Enter, NumpadEnter], &[NONE, CMD, OPT], KeyIntent::Submit),
+            (&[Digit1, KeyC, Space], &[CMD], KeyIntent::Submit),
+            (&[Escape], &[NONE, CMD, OPT], KeyIntent::Typing),
+            (&[KeyA, Space], &[NONE, OPT, CTRL], KeyIntent::Typing),
+            (&[Tab, Backquote], &[NONE, CTRL, CTRL | OPT], KeyIntent::Typing),
+            (&[ArrowLeft, KeyH, KeyQ], &[NONE, CTRL], KeyIntent::Typing),
+        ] {
+            for &key in keys {
+                for &flags in any_of {
+                    assert_eq!(key_intent(flags, Some(key)), expected, "{flags:?} {key:?}");
+                }
+            }
+        }
+        assert_eq!(key_intent(CMD, None), KeyIntent::Typing);
+    }
+
+    #[test]
+    fn hotkeys_report_their_key_before_their_command() {
+        use super::super::reactor::{Command, ReactorCommand};
+        let (input, mut wm_rx, mut events_rx) = input();
+        input.hotkeys_active.set(true);
+        let exec = wm_controller::WmCmd::Exec(wm_controller::ExecCmd::String("true".into()));
+        *input.hotkeys.borrow_mut() = vec![HashMap::from_iter([
+            (Hotkey::new(Modifiers::ALT_LEFT, KeyCode::KeyA), vec![
+                WmCommand::ReactorCommand(Command::Reactor(ReactorCommand::Debug)),
+            ]),
+            (Hotkey::new(Modifiers::META_LEFT, KeyCode::KeyA), vec![
+                WmCommand::Wm(exec),
+            ]),
+        ])];
+        let src = test_event_source();
+        let mut press = |flags, repeat| {
+            let key = CGEvent::new_keyboard_event(Some(&src), 0, true).unwrap();
+            CGEvent::set_flags(Some(&key), flags);
+            CGEvent::set_integer_value_field(
+                Some(&key),
+                CGEventField::KeyboardEventAutorepeat,
+                repeat,
+            );
+            assert!(!input.on_event(CGEventType::KeyDown, &key, None));
+            std::iter::from_fn(|| events_rx.try_recv().ok().map(|(_, event)| event))
+                .collect::<Vec<_>>()
+        };
+        // Nothing may follow a command: it would undo what the command set.
+        assert!(matches!(press(CGEventFlags::MaskAlternate, 0)[..], [
+            Event::KeyboardInput(KeyIntent::Typing),
+            Event::Command(Command::Reactor(ReactorCommand::Debug)),
+        ]));
+        assert!(matches!(press(CGEventFlags::MaskCommand, 0)[..], [
+            Event::KeyboardInput(KeyIntent::Typing)
+        ]));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::Exec(_)))
+        ));
+        // A repeat must not discard the switch that running the command requested.
+        assert!(press(CGEventFlags::MaskCommand, 1).is_empty());
+    }
+
+    #[test]
+    fn focus_input_accompanies_switches_and_carries_click_location() {
+        let (input, _wm_rx, mut events_rx) = input();
+        let src = test_event_source();
+        // macOS key codes: Tab, Space, C.
+        for (code, flags, intent, focuses) in [
+            (
+                48,
+                CGEventFlags::MaskCommand,
+                KeyIntent::Switch { held: true },
+                true,
+            ),
+            (
+                48,
+                CGEventFlags::MaskAlternate,
+                KeyIntent::Switch { held: true },
+                true,
+            ),
+            (49, CGEventFlags::MaskCommand, KeyIntent::Submit, true),
+            (8, CGEventFlags::MaskCommand, KeyIntent::Submit, false),
+        ] {
+            let key = CGEvent::new_keyboard_event(Some(&src), code, true).unwrap();
+            CGEvent::set_flags(Some(&key), flags);
+            assert!(input.on_event(CGEventType::KeyDown, &key, None));
+            let event = events_rx.try_recv().unwrap().1;
+            assert!(matches!(event, Event::KeyboardInput(actual) if actual == intent));
+            if focuses {
+                assert!(matches!(
+                    events_rx.try_recv().unwrap().1,
+                    Event::FocusInput(None)
+                ));
+            }
+            assert!(events_rx.try_recv().is_err());
+        }
+        let point = CGPoint::new(30., 40.);
+        let button = objc2_core_graphics::CGMouseButton::Left;
+        let down = CGEvent::new_mouse_event(Some(&src), CGEventType::LeftMouseDown, point, button)
+            .unwrap();
+        assert!(input.on_event(CGEventType::LeftMouseDown, &down, None));
+        let event = events_rx.try_recv().unwrap().1;
+        assert!(matches!(event, Event::FocusInput(Some(at)) if at == point));
     }
 
     #[test]

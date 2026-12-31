@@ -91,7 +91,7 @@ impl Reactor {
         };
         let write = self.window_tx_store.get(&server);
         if !self.windows.can_place_window(wid)
-            || self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_some())
+            || self.windows.pending_transfer(wid).is_some()
             || write.is_some_and(|write| match last_seen {
                 Some(seen) => seen != write.txid,
                 None => !requested && write.target().is_some(),

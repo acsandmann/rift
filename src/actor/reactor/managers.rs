@@ -245,10 +245,7 @@ impl Reactor {
                             window_id,
                             title: info.map(|i| i.title.clone()).unwrap_or_default(),
                             bundle_id: info.and_then(|i| i.bundle_id.clone()),
-                            window_server_id: self
-                                .windows
-                                .record(window_id)
-                                .and_then(|record| record.window_server_id()),
+                            window_server_id: self.windows.window_server_id(window_id),
                         }
                     })
                     .collect(),
@@ -471,11 +468,10 @@ impl Reactor {
             else {
                 continue;
             };
-            if !self
+            if self
                 .windows
-                .record(window)
-                .and_then(|record| record.pending_transfer())
-                .is_some_and(|operation| operation.requested_space == target)
+                .pending_transfer(window)
+                .is_none_or(|operation| operation.requested_space != target)
                 || self.assigned_space_for_window_id(window) != Some(target)
             {
                 continue;

@@ -6,9 +6,10 @@ use crate::actor;
 use crate::actor::app::{AppThreadHandle, Quiet, Request, WindowId};
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::common::collections::BTreeMap;
-use crate::common::config::Config;
+use crate::common::config::{Config, WorkspaceSelector};
 use crate::layout_engine::{LayoutCommand, LayoutEngine, LayoutEvent};
 use crate::sys::app::{AppInfo, WindowInfo, pid_t};
+use crate::sys::event::MouseState;
 use crate::sys::geometry::SameAs;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::{WindowServerId, WindowServerInfo};
@@ -64,6 +65,21 @@ impl Reactor {
             space,
             wid,
         )
+    }
+
+    pub fn test_active_workspace(
+        &self,
+        space: SpaceId,
+    ) -> Option<crate::model::virtual_workspace::VirtualWorkspaceId> {
+        self.layout_manager.layout_engine.workspaces().active_workspace(space)
+    }
+
+    pub fn test_focused(&self) -> Option<WindowId> {
+        self.layout_manager.layout_engine.focused_window()
+    }
+
+    pub fn test_selected(&self, space: SpaceId) -> Option<WindowId> {
+        self.layout_manager.layout_engine.selected_window(space)
     }
 
     pub fn test_window_server_id(&self, wid: WindowId) -> WindowServerId {
@@ -722,6 +738,41 @@ impl Apps {
 }
 
 pub fn test_context() -> (Apps, Reactor) { (Apps::new(), test_reactor()) }
+
+/// A reactor whose tests put `SpaceId` 1 on one 1000x1000 screen. The screen is not reported yet.
+pub fn screen_context() -> (Apps, Reactor, SpaceId, CGRect) { on_screen(test_context()) }
+
+pub fn screen_context_with_workspaces(count: usize) -> (Apps, Reactor, SpaceId, CGRect) {
+    on_screen(test_context_with_workspace_count(count))
+}
+
+fn on_screen((apps, reactor): (Apps, Reactor)) -> (Apps, Reactor, SpaceId, CGRect) {
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    (apps, reactor, SpaceId::new(1), screen)
+}
+
+pub fn frame_changed(
+    window: WindowId,
+    frame: CGRect,
+    txid: Option<TransactionId>,
+    requested: bool,
+    mouse: MouseState,
+) -> Event {
+    Event::WindowFrameChanged(window, frame, txid, Requested(requested), Some(mouse))
+}
+
+pub fn main_changed(window: WindowId, quiet: Quiet) -> Event {
+    Event::ApplicationMainWindowChanged(window.pid, Some(window), quiet)
+}
+
+/// Runs the move command for the window with index `id`, or the focused one.
+pub fn move_window(reactor: &mut Reactor, workspace: usize, follow: bool, id: Option<u32>) {
+    reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(workspace),
+        follow,
+        window_id: id,
+    });
+}
 
 pub fn test_context_with_workspace_count(count: usize) -> (Apps, Reactor) {
     let mut settings = crate::common::config::VirtualWorkspaceSettings::default();

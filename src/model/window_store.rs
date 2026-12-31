@@ -846,6 +846,14 @@ impl WindowStore {
         self.windows.get(&window_id)
     }
 
+    pub(crate) fn pending_transfer(&self, wid: WindowId) -> Option<PendingWindowTransfer> {
+        self.record(wid)?.pending_transfer
+    }
+
+    pub(crate) fn window_server_id(&self, wid: WindowId) -> Option<WindowServerId> {
+        self.record(wid)?.window_server_id
+    }
+
     pub fn contains_window(&self, window_id: WindowId) -> bool { self.window(window_id).is_some() }
 
     pub fn tracked_window_count(&self) -> usize {

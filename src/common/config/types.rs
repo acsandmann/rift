@@ -833,6 +833,9 @@ pub struct Settings {
     #[setting(ignore)]
     pub focus_follows_mouse_disable_hotkey: Option<HotkeySpec>,
     /// Follow app activation and same-app window focus to another workspace.
+    /// When disabled, unsolicited activations keep the current workspace and return focus
+    /// to it, while explicit switches (such as Cmd-Tab, the Dock, or a launcher panel) are
+    /// still followed.
     #[serde(default = "yes")]
     #[setting(
         label = "Switch workspace on app activation",

@@ -6,7 +6,6 @@ use crate::actor::app::{AppInfo, AppThreadHandle, WindowId, pid_t};
 use crate::common::log::MetricsCommand;
 use crate::layout_engine::{LayoutCommand, WindowLayoutInfo};
 use crate::sys::app::WindowInfo;
-use crate::sys::screen::SpaceId;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Requested(pub bool);
@@ -35,12 +34,6 @@ pub enum MenuState {
 pub enum StaleCleanupState {
     Enabled,
     Suppressed,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RefocusState {
-    None,
-    Pending(SpaceId),
 }
 
 #[derive(Debug)]

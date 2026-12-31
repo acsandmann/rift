@@ -27,6 +27,7 @@ const KEYCODE_W: u16 = 0x0d;
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_MOUSE_STATE: std::cell::Cell<Option<MouseState>> = const { std::cell::Cell::new(None) };
+    static TEST_FLAGS_CHANGED_AGE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn get_mouse_state() -> MouseState { mouse_button_state(CGMouseButton::Left) }
@@ -46,6 +47,21 @@ fn mouse_button_state(button: CGMouseButton) -> MouseState {
         MouseState::Up
     }
 }
+
+/// Time since a modifier was last pressed or released, such as Command ending a held switcher.
+#[cfg(not(test))]
+pub fn seconds_since_flags_changed() -> Option<f64> {
+    Some(CGEventSource::seconds_since_last_event_type(
+        CGEventSourceStateID::CombinedSessionState,
+        objc2_core_graphics::CGEventType::FlagsChanged,
+    ))
+}
+
+#[cfg(test)]
+pub fn seconds_since_flags_changed() -> Option<f64> { TEST_FLAGS_CHANGED_AGE.get() }
+
+#[cfg(test)]
+pub fn set_flags_changed_age_override(age: Option<f64>) { TEST_FLAGS_CHANGED_AGE.set(age); }
 
 pub fn warp_mouse(point: CGPoint) -> Result<(), CGError> {
     let src = unsafe { CGEventSourceCreate(CGEventSourceStateID::CombinedSessionState) };

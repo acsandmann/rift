@@ -289,6 +289,16 @@ impl WmController {
         }
     }
 
+    fn send_layout(&self, command: layout::LayoutCommand) {
+        self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(command)));
+    }
+
+    fn send_overview(&self, event: mission_control::Event) {
+        if let Some(tx) = &self.mission_control_tx {
+            tx.send(event);
+        }
+    }
+
     #[instrument(name = "wm_controller::handle_event", skip(self))]
     pub fn handle_event(&mut self, event: WmEvent) {
         debug!("handle_event");
@@ -299,28 +309,17 @@ impl WmController {
 
         match event {
             OverviewActivationTarget(target) => {
-                if let Some(tx) = &self.mission_control_tx {
-                    tx.send(mission_control::Event::ActivationTarget(target));
-                }
+                self.send_overview(mission_control::Event::ActivationTarget(target))
             }
             OverviewFocusOutcome(stamp, focused) => {
-                if let Some(tx) = &self.mission_control_tx {
-                    tx.send(mission_control::Event::FocusOutcome(stamp, focused));
-                }
+                self.send_overview(mission_control::Event::FocusOutcome(stamp, focused))
             }
-            OverviewChanged => {
-                if let Some(tx) = &self.mission_control_tx {
-                    tx.send(mission_control::Event::RefreshCurrentWorkspace);
-                }
-            }
+            OverviewChanged => self.send_overview(mission_control::Event::RefreshCurrentWorkspace),
             SpaceStateUpdated(space_state, converter) => {
                 self.events_tx.send(Event::SpaceStateChanged(space_state.clone()));
-                if space_state.authoritative
-                    && let Some(tx) = &self.mission_control_tx
-                {
-                    tx.send(mission_control::Event::DesktopDisplays(
-                        space_state.screens.clone(),
-                    ));
+                if space_state.authoritative {
+                    let screens = space_state.screens.clone();
+                    self.send_overview(mission_control::Event::DesktopDisplays(screens));
                 }
                 self.input_tx
                     .send(input::Request::SpaceStateUpdated(space_state.clone(), converter));
@@ -401,13 +400,10 @@ impl WmController {
                 }
             }
             ConfigUpdated(new_cfg) => {
-                if let Some(tx) = &self.mission_control_tx {
-                    tx.send(mission_control::Event::Configure(
-                        new_cfg.settings.ui.mission_control.clone(),
-                        new_cfg.virtual_workspaces.mode
-                            == crate::common::config::WorkspaceMode::Global,
-                    ));
-                }
+                self.send_overview(mission_control::Event::Configure(
+                    new_cfg.settings.ui.mission_control.clone(),
+                    new_cfg.virtual_workspaces.mode == crate::common::config::WorkspaceMode::Global,
+                ));
                 if !new_cfg.settings.ui.mission_control.enabled {
                     self.mission_control_tx.take();
                     self.input_tx.send(input::Request::ReleaseMissionControl);
@@ -435,14 +431,10 @@ impl WmController {
                 )));
             }
             Command(Wm(NextWorkspace)) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::NextWorkspace(None),
-                )));
+                self.send_layout(layout::LayoutCommand::NextWorkspace(None))
             }
             Command(Wm(PrevWorkspace)) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::PrevWorkspace(None),
-                )));
+                self.send_layout(layout::LayoutCommand::PrevWorkspace(None))
             }
             Command(Wm(SwitchToWorkspace(ws_sel))) => {
                 let maybe_index: Option<usize> = match &ws_sel {
@@ -457,9 +449,7 @@ impl WmController {
                 };
 
                 if let Some(workspace_index) = maybe_index {
-                    self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                        layout::LayoutCommand::SwitchToWorkspace(workspace_index),
-                    )));
+                    self.send_layout(layout::LayoutCommand::SwitchToWorkspace(workspace_index));
                 } else {
                     tracing::warn!(
                         "Hotkey requested switch to workspace {:?} but it could not be resolved; ignoring",
@@ -468,33 +458,23 @@ impl WmController {
                 }
             }
             Command(Wm(MoveWindowToWorkspace(workspace))) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::MoveWindowToWorkspace {
-                        workspace,
-                        follow: false,
-                        window_id: None,
-                    },
-                )));
+                self.send_layout(layout::LayoutCommand::MoveWindowToWorkspace {
+                    workspace,
+                    follow: false,
+                    window_id: None,
+                })
             }
             Command(Wm(CreateWorkspace)) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::CreateWorkspace,
-                )));
+                self.send_layout(layout::LayoutCommand::CreateWorkspace)
             }
             Command(Wm(SwitchToLastWorkspace)) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::SwitchToLastWorkspace,
-                )));
+                self.send_layout(layout::LayoutCommand::SwitchToLastWorkspace)
             }
             Command(Wm(ShowMissionControlAll)) => {
-                if let Some(tx) = &self.mission_control_tx {
-                    let _ = tx.try_send(mission_control::Event::ShowAll);
-                }
+                self.send_overview(mission_control::Event::ShowAll)
             }
             Command(Wm(DismissMissionControl)) => {
-                if let Some(tx) = &self.mission_control_tx {
-                    let _ = tx.try_send(mission_control::Event::Dismiss);
-                }
+                self.send_overview(mission_control::Event::Dismiss)
             }
             Command(Wm(CloseWindow)) => {
                 self.events_tx.send(reactor::Event::Command(reactor::Command::Reactor(
@@ -502,17 +482,17 @@ impl WmController {
                 )));
             }
             Command(Wm(Exec(cmd))) => {
+                let intent = reactor::KeyIntent::Switch { held: false };
+                self.events_tx.send(reactor::Event::KeyboardInput(intent));
                 self.exec_cmd(cmd);
             }
             Command(ConfiguredLayout(ConfiguredLayoutCommand::ToggleWindowFloating(options))) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::ToggleWindowFloatingWithOptions(options),
-                )));
+                self.send_layout(layout::LayoutCommand::ToggleWindowFloatingWithOptions(options))
             }
             Command(ConfiguredLayout(ConfiguredLayoutCommand::SwitchPresetColumnWidth)) => {
-                self.events_tx.send(reactor::Event::Command(reactor::Command::Layout(
-                    layout::LayoutCommand::SwitchPresetColumnWidth { backwards: false },
-                )));
+                self.send_layout(layout::LayoutCommand::SwitchPresetColumnWidth {
+                    backwards: false,
+                });
             }
             Command(ReactorCommand(cmd)) => {
                 self.events_tx.send(reactor::Event::Command(cmd));
