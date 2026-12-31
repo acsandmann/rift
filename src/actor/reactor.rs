@@ -1938,12 +1938,9 @@ impl Reactor {
                     return Ok(());
                 }
                 let mut effective_mouse_state = mouse_state;
-                if requested.0 {
-                    self.retry_refused_park(changes, wid, new_frame, last_seen);
-                }
                 // A correction along a covered edge can settle the same parking write.
                 let parked_correction =
-                    self.observe_parked_frame(wid, new_frame, last_seen, requested.0)
+                    self.observe_parked_frame(changes, wid, new_frame, last_seen, requested.0)
                         && !requested.0
                         && mouse_state != Some(MouseState::Down);
                 // A delayed move from an app can invalidate a parked frame even when
