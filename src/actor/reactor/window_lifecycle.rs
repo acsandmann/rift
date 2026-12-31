@@ -1,6 +1,6 @@
 use tracing::{debug, warn};
 
-use super::{Changes, Presentation, Reactor, utils};
+use super::{Changes, Presentation, Reactor, WindowState, utils};
 use crate::actor::app::{AppInfo, WindowId, WindowInfo, pid_t};
 use crate::layout_engine::{LayoutCommand, LayoutEvent};
 use crate::model::virtual_workspace::WorkspaceContext;
@@ -235,13 +235,10 @@ impl Reactor {
             let geometry_changed = update_ax_snapshot(window, info, had_target);
             (false, restored, geometry_changed)
         } else {
-            if !self.config.settings.animate_window_open
-                && let Some(id) = info.sys_id
-            {
-                // A failed write is retried directly, so only the first placement skips animation.
-                self.window_tx_store.fail(id, self.window_tx_store.begin(id, None));
-            }
-            self.windows.insert_window(wid, info.into());
+            self.windows.insert_window(wid, WindowState {
+                direct_on_open: !self.config.settings.animate_window_open,
+                ..info.into()
+            });
             (true, false, false)
         };
         if minimized || restored {
@@ -602,11 +599,7 @@ impl Reactor {
     }
 }
 
-fn update_ax_snapshot(
-    window: &mut crate::model::reactor::WindowState,
-    mut info: WindowInfo,
-    had_target: bool,
-) -> bool {
+fn update_ax_snapshot(window: &mut WindowState, mut info: WindowInfo, had_target: bool) -> bool {
     let old_frame = window.frame_monotonic;
     if !had_target && (info.frame.size.width != 0.0 || info.frame.size.height != 0.0) {
         window.frame_monotonic = info.frame;

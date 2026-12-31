@@ -54,6 +54,7 @@ pub(crate) struct WindowState {
     /// override so every discovered window can remain tracked.
     pub(crate) is_manageable: bool,
     pub(crate) native_transient: bool,
+    pub(crate) direct_on_open: bool,
     pub(crate) manage_override: Option<bool>,
 }
 
@@ -64,6 +65,7 @@ impl From<WindowInfo> for WindowState {
             info,
             is_manageable: false,
             native_transient: false,
+            direct_on_open: false,
             manage_override: None,
         }
     }

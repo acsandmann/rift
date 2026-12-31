@@ -561,6 +561,9 @@ impl Reactor {
                     return None;
                 }
                 let window = self.windows.window(wid)?;
+                if semantic && window.direct_on_open {
+                    return None;
+                }
                 if semantic
                     && let Some(wsid) = window.info.sys_id
                     && let Some(write) = self.window_tx_store.get(&wsid)

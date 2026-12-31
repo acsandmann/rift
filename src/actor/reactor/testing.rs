@@ -290,27 +290,8 @@ impl Reactor {
         is_manageable: bool,
     ) {
         self.windows.insert_window(wid, super::WindowState {
-            native_transient: false,
-            info: WindowInfo {
-                has_native_tabs: false,
-                is_standard: true,
-                is_root: true,
-                is_minimized: false,
-                is_resizable: true,
-                min_size: None,
-                max_size: None,
-                title: format!("Window {wid:?}"),
-                frame,
-                sys_id,
-                bundle_id: None,
-                path: None,
-                ax_role: None,
-                ax_subrole: None,
-                ignores_mouse_events: false,
-            },
-            frame_monotonic: frame,
             is_manageable,
-            manage_override: None,
+            ..make_window_info(frame, sys_id, &format!("Window {wid:?}"), None).into()
         });
     }
 }
