@@ -7,7 +7,7 @@ use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
 use crate::model::WindowStore;
 use crate::model::hidden_window_placement::{HideCorner, ParkingLocation};
-use crate::sys::geometry::CGRectExt;
+use crate::sys::geometry::{CGRectExt, SameAs};
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
 use crate::sys::window_server::{self, WindowServerId};
 
@@ -17,6 +17,7 @@ struct ParkedWindow {
     location: ParkingLocation,
     target: CGRect,
     observed: Option<CGRect>,
+    retried: bool,
 }
 
 impl ParkedWindow {
@@ -153,11 +154,13 @@ impl ParkingOccluders {
         display.windows = windows
             .into_iter()
             .map(|(id, location, target)| {
-                let observed = previous
-                    .get(&id)
-                    .filter(|old| old.location.corner == location.corner)
-                    .and_then(|old| old.observed);
-                (id, ParkedWindow { location, target, observed })
+                let old = previous.get(&id).filter(|old| old.location.corner == location.corner);
+                (id, ParkedWindow {
+                    location,
+                    target,
+                    observed: old.and_then(|old| old.observed),
+                    retried: old.is_some_and(|old| old.retried),
+                })
             })
             .collect();
         display.update_covers(screen, physical);
@@ -167,31 +170,47 @@ impl ParkingOccluders {
     pub(super) fn observe(
         &mut self,
         screen: &ScreenInfo,
-        space: SpaceId,
         id: WindowId,
         server_id: WindowServerId,
         ax_frame: CGRect,
+        retry_target: Option<CGRect>,
         store: &WindowStore,
-    ) -> bool {
+    ) -> (bool, bool) {
         let physical = self.physical_bounds(screen);
-        let Some(display) = self.displays.get_mut(&(screen.id, space)) else {
-            return false;
+        let Some(display) =
+            screen.space.and_then(|space| self.displays.get_mut(&(screen.id, space)))
+        else {
+            return (false, false);
         };
         let Some(window) = display.windows.get_mut(&id) else {
-            return false;
+            return (false, false);
         };
         // AppKit and WindowServer can disagree after AX moves a window beyond a display edge.
         let frame = window_server::get_window_frame(server_id).unwrap_or(ax_frame);
         let corner = window.location.corner;
-        let is_parked = |f| {
-            at_edge(corner, f, physical)
-                && self
-                    .physical
-                    .values()
-                    .all(|other| *other == physical || f.intersection(other).area() == 0.0)
+        let clear = |f: CGRect| {
+            self.physical
+                .values()
+                .all(|other| *other == physical || f.intersection(other).area() == 0.0)
         };
-        let native_parked = is_parked(frame);
-        let accept = native_parked && is_parked(ax_frame);
+        let frame_at_edge = at_edge(corner, frame, physical);
+        let native_parked = frame_at_edge && clear(frame);
+        let accept = native_parked && at_edge(corner, ax_frame, physical) && clear(ax_frame);
+        let retry = retry_target.is_some_and(|target| {
+            !window.retried
+                && window.target.same_as(target)
+                && !native_parked
+                && (!frame_at_edge || clear(window.target))
+        });
+        if retry {
+            tracing::debug!(
+                ?id,
+                ?frame,
+                target = ?window.target,
+                "Parked window left visible; writing it again"
+            );
+            window.retried = true;
+        }
         let observed = native_parked.then_some(frame);
         if window.observed != observed {
             let (scale, bottom) = (screen.backing_scale.max(1.0), screen.frame.max().y);
@@ -206,7 +225,7 @@ impl ParkingOccluders {
                 self.reorder(server_id);
             }
         }
-        accept
+        (accept, retry)
     }
 }
 
@@ -295,6 +314,7 @@ mod tests {
                 location: corner,
                 target,
                 observed: Some(observed),
+                retried: false,
             });
         }
 
