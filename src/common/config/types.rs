@@ -737,7 +737,7 @@ pub struct Settings {
         aliases = "transition curve spring motion easing"
     )]
     pub animation_easing: AnimationEasing,
-    #[serde(default = "no")]
+    #[serde(default)]
     /// Animate a window into place when it first opens.
     #[setting(
         label = "Animate opening windows",
