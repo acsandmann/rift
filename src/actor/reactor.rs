@@ -298,6 +298,7 @@ pub enum Event {
         Option<MouseState>,
     ),
     WindowFrameWriteFailed(WindowId, TransactionId),
+    WindowFrameWriteRevoked(Vec<WindowId>, TransactionId),
     WindowTitleChanged(WindowId, String),
     MenuOpened(pid_t),
     MenuClosed(pid_t),
@@ -509,6 +510,7 @@ impl Reactor {
             layout_manager: managers::LayoutManager {
                 layout_engine,
                 parking_occluders: Default::default(),
+                deferred_layouts: Vec::new(),
             },
             windows: WindowStore::default(),
             space_state: ForwardedSpaceState::default(),
@@ -526,7 +528,6 @@ impl Reactor {
                 preview_enabled: config.settings.drag_drop.enabled
                     && config.settings.drag_drop.preview,
                 haptics_enabled: config.settings.drag_drop.haptics_enabled,
-                deferred_layouts: Vec::new(),
             },
             workspace_switch_manager: managers::WorkspaceSwitchManager::default(),
             record,
@@ -1499,6 +1500,7 @@ impl Reactor {
             event,
             Event::WindowFrameChanged(_, _, _, Requested(true), _)
                 | Event::WindowFrameWriteFailed(..)
+                | Event::WindowFrameWriteRevoked(..)
                 | Event::WindowTitleChanged(..)
                 | Event::MenuOpened(_)
                 | Event::MenuClosed(_)
@@ -1928,6 +1930,18 @@ impl Reactor {
                     self.window_tx_store.fail(server, txid);
                 }
                 // Retry on the next arrange pass. A busy app must not drive its own retry loop.
+                return Ok(());
+            }
+            Event::WindowFrameWriteRevoked(wids, txid) => {
+                let mut revoked = false;
+                for wid in wids {
+                    if let Some(server) = self.windows.window(wid).and_then(|w| w.info.sys_id) {
+                        revoked |= self.window_tx_store.fail(server, txid);
+                    }
+                }
+                if revoked {
+                    self.layout_manager.defer_layout(None, Presentation::Animated, false);
+                }
                 return Ok(());
             }
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
@@ -2929,33 +2943,20 @@ impl Reactor {
         }
         let dragging = self.is_in_drag();
         let layout_modes_may_have_changed = changes.has_layouts();
-        let blocked = self.refreshes_blocked() || self.is_mission_control_active();
         if dragging {
             changes.defer_drag_layouts(|space, policy, changed| {
-                self.drag_manager.defer_layout(space, policy, changed)
+                self.layout_manager.defer_layout(space, policy, changed)
             });
-            if !blocked && changes.has_layouts() {
-                // A permitted commit covers earlier work for this space at the same
-                // or a weaker presentation policy. Keep global requests deferred.
-                self.drag_manager.deferred_layouts.retain(|&(scope, policy, changed)| {
-                    let Some(space) = scope else { return true };
-                    if changes.for_space(space).presentation < Some(policy)
-                        || !self.active_spaces.contains(&space)
-                        || self.space_state.screen_by_space(space).is_none()
-                    {
-                        return true;
-                    }
-                    changes.space(space).layout_changed |= changed;
-                    false
-                });
-            }
-        } else if !blocked {
-            for (space, policy, changed) in self.drag_manager.deferred_layouts.drain(..) {
-                changes.arrange(space, policy).layout_changed |= changed;
-            }
         }
-        let arrange = !blocked && changes.has_layouts();
-        let layout_changed = arrange && self.commit_layouts(&mut changes);
+        let resume_deferred = !dragging
+            && self.pending_space_change.is_none()
+            && !self.layout_manager.deferred_layouts.is_empty();
+        let arrange = !self.refreshes_blocked()
+            && !self.is_mission_control_active()
+            && (changes.has_layouts() || resume_deferred);
+        let committed = arrange.then(|| self.commit_layouts(&mut changes)).flatten();
+        let arrange = committed.is_some();
+        let layout_changed = committed.unwrap_or(false);
         if arrange && dragging {
             self.refresh_active_drag_scene();
         }
