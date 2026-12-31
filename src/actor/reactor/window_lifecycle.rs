@@ -238,6 +238,12 @@ impl Reactor {
             let geometry_changed = update_ax_snapshot(window, info, had_target);
             (false, restored, geometry_changed)
         } else {
+            if !self.config.settings.animate_window_open
+                && let Some(id) = info.sys_id
+            {
+                // A failed write is retried directly, so only the first placement skips animation.
+                self.window_tx_store.fail(id, self.window_tx_store.begin(id, None));
+            }
             self.windows.insert_window(wid, info.into());
             (true, false, false)
         };

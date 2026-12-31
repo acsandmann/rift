@@ -737,6 +737,15 @@ pub struct Settings {
         aliases = "transition curve spring motion easing"
     )]
     pub animation_easing: AnimationEasing,
+    #[serde(default = "no")]
+    /// Animate a window into place when it first opens.
+    #[setting(
+        label = "Animate opening windows",
+        group = "animations",
+        enabled_by = "animate",
+        aliases = "animation new spawn"
+    )]
+    pub animate_window_open: bool,
     #[serde(default = "yes")]
     /// Keep layout animations off while macOS Reduce Motion is enabled, even when `animate` is on.
     #[setting(

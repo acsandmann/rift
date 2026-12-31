@@ -1869,6 +1869,26 @@ fn deferred_revocation_waits_for_blocking_lifecycle_and_re_invalidation() {
 }
 
 #[test]
+fn opening_window_skips_only_its_first_animation() {
+    let (mut apps, mut reactor) = test_context();
+    reactor.handle_loop_event(regrow_snapshot());
+    apps.make_app_and_settle(&mut reactor, 1, make_windows(2));
+    let (tx, _rx) = AnimationSender::channel();
+    reactor.animation_tx = Some(tx);
+    reactor.config.settings.animate = true;
+    reactor.config.settings.animate_window_open = false;
+    let opened = WindowId::new(2, 1);
+    for event in apps.make_app(2, make_windows(1)) {
+        reactor.handle_loop_event(event);
+    }
+    assert!(frame_writes(&mut apps).iter().any(|(wid, _)| *wid == opened));
+    let placed = reactor.windows.window(opened).unwrap().frame_monotonic;
+    reactor.handle_loop_event(Event::WindowDestroyed(WindowId::new(1, 1)));
+    assert!(!reactor.windows.window(opened).unwrap().frame_monotonic.same_as(placed));
+    assert!(frame_writes(&mut apps).is_empty(), "later changes must animate");
+}
+
+#[test]
 fn late_revocation_rewrites_directly_without_stopping_running_animation() {
     let (mut apps, mut reactor) = test_context();
     reactor.handle_loop_event(regrow_snapshot());
