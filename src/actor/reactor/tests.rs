@@ -10097,6 +10097,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
 
 mod claims;
 mod held_parks;
+mod stack_order;
 
 #[test]
 fn indexed_moves_reject_ambiguous_windows_and_prefer_the_command_space() {

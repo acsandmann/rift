@@ -191,6 +191,12 @@ pub enum Event {
     #[serde(skip)]
     WindowReordered(WindowServerId),
     #[serde(skip)]
+    StackOrderSample(u64, Vec<u32>),
+    #[serde(skip)]
+    StackRaiseFailed(u64),
+    #[serde(skip)]
+    StackRaiseSkipped(u64),
+    #[serde(skip)]
     OverviewSelectWorkspace {
         display: String,
         workspace: crate::model::VirtualWorkspaceId,
@@ -256,9 +262,9 @@ pub enum Event {
     FocusVerified(u64, SpaceId, Option<WindowId>, Instant),
     #[serde(skip)]
     StackFinished(u64),
-    /// A press that can move focus, with its location when it was a click.
+    /// A press that can move focus, with its target and location when it was a click.
     #[serde(skip)]
-    FocusInput(Option<CGPoint>),
+    FocusInput(Option<(Option<WindowServerId>, CGPoint)>),
     WindowCreated(
         WindowId,
         WindowInfo,
@@ -1029,6 +1035,7 @@ impl Reactor {
     }
 
     fn take_drag_authority(&mut self, window: WindowId, frame: CGRect) {
+        self.focus.cancel_stack_order();
         self.cancel_window_presentations(vec![window]);
         self.layout_manager
             .layout_engine
@@ -1110,6 +1117,9 @@ impl Reactor {
                     let now = Instant::now();
                     let mut reactor = reactor.borrow_mut();
                     reactor.expire_focus(now);
+                    if reactor.focus.check_stack_order {
+                        reactor.check_stack_order();
+                    }
                     reactor.release_parks(now);
                     continue;
                 }
@@ -1210,6 +1220,31 @@ impl Reactor {
             }
             Event::WindowReordered(id) => {
                 self.layout_manager.parking_occluders.reorder(id);
+                self.note_stack_reorder(id);
+                return;
+            }
+            Event::StackOrderSample(generation, order) => {
+                self.apply_stack_order(generation, order);
+                return;
+            }
+            Event::StackRaiseFailed(generation) => {
+                if self.focus.retire_stack_raise(generation).is_some() {
+                    self.sample_stack_order();
+                }
+                return;
+            }
+            Event::StackRaiseSkipped(generation) => {
+                self.focus.stack_raise_skipped(generation);
+                return;
+            }
+            Event::WindowServerFocusChanged(window, space, sampled_at)
+                if self.is_stack_reorder_sample(window, space) =>
+            {
+                if !sampled_at.is_some_and(|at| self.main_window_tracker.native_sample_is_stale(at))
+                {
+                    let _ = self.main_window_tracker.handle_event(&event);
+                    self.confirm_stack_reorder();
+                }
                 return;
             }
             Event::CameraFinished => {
@@ -1385,11 +1420,21 @@ impl Reactor {
         // This signal only releases the lifecycle guard. Ordinary typing must
         // not commit camera presentations or trigger layout/focus side effects.
         let track_intent = !self.config.settings.auto_switch_workspace_on_activation;
-        if let Event::FocusInput(point) = event {
-            self.focus_input();
+        if let Event::FocusInput(click) = event {
+            if let Some((target, point)) = click
+                && self.stack_click_on_focus(target, point)
+            {
+                let pending = self.focus.pending().is_some();
+                self.pointer_focus_input();
+                if pending {
+                    self.check_stack_order();
+                }
+            } else {
+                self.focus_input();
+            }
             self.suppress_auto_workspace_switch_until_input = false;
             self.workspace_switch_manager.clear_auto_rollback();
-            if track_intent && let Some(point) = point {
+            if track_intent && let Some((_, point)) = click {
                 self.activation_intent = self.classify_click(point);
                 self.activation_grant = None;
             }
@@ -1397,6 +1442,9 @@ impl Reactor {
         }
         self.expire_focus(Instant::now());
         if let Event::KeyboardInput(intent) = event {
+            if self.focus.check_stack_order {
+                self.check_stack_order();
+            }
             self.suppress_auto_workspace_switch_until_input = false;
             self.workspace_switch_manager.clear_auto_rollback();
             if track_intent {
@@ -1731,6 +1779,8 @@ impl Reactor {
                 // emit ApplicationActivated. Do not replay cached focus here.
             }
             Event::WindowServerFocusChanged(window, reported_space, sampled_at) => {
+                self.focus.check_stack_order |= std::mem::take(&mut self.focus.stack_reordered)
+                    || previous_native_focus != Some(window);
                 let selection = self.observe_focus(window, reported_space, sampled_at);
                 if self.window_needs_inventory(window) {
                     // Recover stale admission before the cached-layout-focus
@@ -1835,6 +1885,7 @@ impl Reactor {
                 }
             }
             Event::WindowClosed(wsid) => {
+                self.focus.check_stack_order |= self.focus.stack_blocked_by(wsid);
                 let Some(wid) = self.windows.tracked_window_id(wsid) else {
                     self.windows.remove_window_server_state(wsid);
                     return Ok(());
@@ -1852,12 +1903,18 @@ impl Reactor {
                 if let Some(pid) = self.windows.observe_native_visibility(wsid, visible) {
                     self.request_window_inventory(pid);
                 }
+                if (visible && self.stack_blocker_changed(wsid))
+                    || (!visible && self.focus.stack_blocked_by(wsid))
+                {
+                    self.focus.check_stack_order = true;
+                }
             }
             Event::WindowInvalidated(wid, source) => {
                 trace!(?wid, ?source, "AX identity invalidated");
                 self.invalidate_window_identity(changes, wid);
             }
             Event::WindowServerDestroyed(wsid, sid, kind) => {
+                self.focus.check_stack_order |= self.focus.stack_blocked_by(wsid);
                 let resolved = matches!(kind, SpaceEventKind::User)
                     .then(|| self.resolve_native_space(wsid, None))
                     .flatten();
@@ -1896,12 +1953,20 @@ impl Reactor {
                 if let Some((info, native, _)) = queried {
                     let space = resolved.unwrap_or(sid);
                     self.transient_focus.native(info.id, info.pid, space, native);
-                    if let Some(wid) = tracked_window {
+                    if tracked_window.is_some()
+                        || (self.focus.stack_blocked_by(wsid)
+                            && self
+                                .windows
+                                .get_window_server_info(wsid)
+                                .is_some_and(|old| old.pid == info.pid))
+                    {
                         self.windows.track_window_server_info(info);
-                        if let Some(window) = self.windows.window_mut(wid) {
-                            window.info.ignores_mouse_events = info.attributes.ignores_events();
-                            self.transient_focus.ax(wsid, info.pid, &window.info, space);
-                        }
+                    }
+                    if let Some(wid) = tracked_window
+                        && let Some(window) = self.windows.window_mut(wid)
+                    {
+                        window.info.ignores_mouse_events = info.attributes.ignores_events();
+                        self.transient_focus.ax(wsid, info.pid, &window.info, space);
                     }
                     self.transient_focus.visibility(wsid, true);
                 }
@@ -1927,6 +1992,9 @@ impl Reactor {
                     tiny_eligible: queried.is_some_and(|(_, _, eligible)| eligible),
                 };
                 self.reconcile_native_appearance(changes, wsid, sid, kind, observations);
+                if self.stack_blocker_changed(wsid) {
+                    self.focus.check_stack_order = true;
+                }
             }
             Event::WindowMinimized(wid) | Event::WindowDeminiaturized(wid) => {
                 self.observe_window_minimization(
@@ -2757,6 +2825,12 @@ impl Reactor {
                 .extend(self.window_inventory_manager.in_flight.keys().copied());
         }
         self.handle_authoritative_space_snapshot(changes, snapshot);
+        if let Some(space) = self.focus.stack_space()
+            && (self.refreshes_blocked() || !self.is_space_active(space))
+        {
+            self.focus.cancel_stack_order();
+        }
+
         if recovering {
             changes.flush_inventory = true;
             changes.inventory_all = false;
@@ -2947,6 +3021,9 @@ impl Reactor {
             {
                 warp_authority = self.focus.warp_authority();
             }
+        }
+        if self.focus.check_stack_order || (arrange && !dragging) {
+            self.check_stack_order();
         }
         if let Some(point) = changes.mouse_warp {
             self.queue_warp(point, warp_authority.clone());

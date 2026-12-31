@@ -1110,7 +1110,15 @@ impl Input {
                     return false;
                 }
                 if button == MouseButton::Left && !event::is_rift_synthetic_event(event) {
-                    self.events_tx.send(Event::FocusInput(Some(point)));
+                    let target = CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                    );
+                    let target = u32::try_from(target)
+                        .ok()
+                        .filter(|&id| id != 0)
+                        .map(window_server::WindowServerId::new);
+                    self.events_tx.send(Event::FocusInput(Some((target, point))));
                 }
                 true
             }
@@ -2538,7 +2546,7 @@ mod tests {
             .unwrap();
         assert!(input.on_event(CGEventType::LeftMouseDown, &down, None));
         let event = events_rx.try_recv().unwrap().1;
-        assert!(matches!(event, Event::FocusInput(Some(at)) if at == point));
+        assert!(matches!(event, Event::FocusInput(Some((_, at))) if at == point));
     }
 
     #[test]

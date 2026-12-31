@@ -425,7 +425,7 @@ impl AppThreadHandle {
             | Request::EndWindowAnimation(_, authority) => {
                 *authority = self.frame_authority.clone()
             }
-            Request::Focus(..) | Request::Stack(..) => {
+            Request::Focus(..) | Request::Stack(..) | Request::RaiseBehind { .. } => {
                 return self
                     .requests_tx
                     .try_send(req)
@@ -551,6 +551,12 @@ pub enum Request {
 
     Focus(WindowId, FocusAuthority, FocusMode),
     Stack(Vec<WindowId>, FocusAuthority),
+    RaiseBehind {
+        window: WindowId,
+        focused: WindowId,
+        space: crate::sys::screen::SpaceId,
+        authority: FocusAuthority,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1470,7 +1476,7 @@ impl State {
         let mut drained = batch.drain(..);
         while let Some((span, request)) = drained.next() {
             if matches!(&request,
-                Request::Stack(_, authority)
+                Request::Stack(_, authority) | Request::RaiseBehind { authority, .. }
                     if !authority.is_current()
             ) {
                 continue;
@@ -1997,6 +2003,34 @@ impl State {
                 self.flush_focus_frames(pending_frames, eui, &authority, &[window]);
                 let result = self.focus_window(window, &authority, mode);
                 self.send_event(Event::FocusExecuted(window, authority.generation, result));
+            }
+            Request::RaiseBehind {
+                window,
+                focused,
+                space,
+                authority,
+            } => {
+                let guard_start = Instant::now();
+                let key = window_server::key_focused_window(space);
+                trace!(?window, generation = authority.generation, elapsed = ?guard_start.elapsed(), ?key, "Stack focus guard");
+                if window.pid == focused.pid || key != Some(focused) {
+                    self.send_event(Event::StackRaiseSkipped(authority.generation));
+                } else if authority.try_issue() {
+                    let start = Instant::now();
+                    let result = self.window(window).and_then(|w| w.elem.raise_in_background());
+                    trace!(?window, generation = authority.generation, elapsed = ?start.elapsed(), ?result, "AX background raise");
+                    match result {
+                        Ok(()) => authority.acknowledge_raise(),
+                        Err(AxError::Ax(AXError::CannotComplete))
+                            if self.running_app.isTerminated() =>
+                        {
+                            self.send_event(Event::StackRaiseFailed(authority.generation));
+                            return Ok(true);
+                        }
+                        Err(AxError::Ax(AXError::CannotComplete)) => {}
+                        Err(_) => self.send_event(Event::StackRaiseFailed(authority.generation)),
+                    }
+                }
             }
             Request::Stack(windows, authority) => {
                 self.flush_focus_frames(pending_frames, eui, &authority, &windows);
